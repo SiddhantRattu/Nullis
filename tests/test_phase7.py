@@ -247,6 +247,151 @@ class TestPhase7(unittest.TestCase):
                     else:
                         os.environ[key] = val
 
+    def test_general_and_analyst_modes_empty_workspace_memory_and_chart_api(self) -> None:
+        from fastapi.testclient import TestClient
+        from rag_agent.agent import RagAgent
+        from rag_agent.config import RagConfig
+        from rag_agent.memory import MemoryStore
+        from rag_agent.providers.base import ChatResponse, StreamChunk
+        from rag_agent.server import ServerRuntime, create_app
+        from rag_agent.workspaces import WorkspaceManager
+        from test_phase1 import FakeEmbedder, FakeReranker
+
+        recorded_calls: list[dict] = []
+
+        class _CapturingProvider:
+            name = "capturing"
+
+            def list_models(self, include_capabilities: bool = False):
+                del include_capabilities
+                return []
+
+            def get_capabilities(self, model: str):
+                del model
+                from rag_agent.providers.base import ModelCapabilities
+
+                return ModelCapabilities(tools=True, thinking=False, vision=False)
+
+            def chat(self, model, messages, *, tools=None, temperature=0.15, num_ctx=8192, think=False):
+                del model, temperature, num_ctx, think
+                recorded_calls.append({"messages": messages, "tools": tools})
+                return ChatResponse(
+                    content='Chart ready.\n\n```chart\n{"type":"bar","title":"Q1 Sales","labels":["A","B"],"values":[10,25]}\n```',
+                    thinking="",
+                )
+
+            def stream_chat(self, model, messages, *, tools=None, temperature=0.15, num_ctx=8192, think=False):
+                del model, temperature, num_ctx, think
+                recorded_calls.append({"messages": messages, "tools": tools})
+                yield StreamChunk(kind="token", text="Drafted email with Python stack context.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_store = MemoryStore(root / "idx" / "memory.db")
+            cfg = RagConfig(index_dir=root / "idx", logs_dir=root / "logs")
+            store = WorkspaceManager(cfg.index_dir).open_store("default")
+            try:
+                agent = RagAgent(
+                    cfg,
+                    store=store,
+                    embedder=FakeEmbedder(dim=4),
+                    reranker=FakeReranker(),
+                    provider=_CapturingProvider(),
+                    memory_store=mem_store,
+                )
+                # Verify save_user_memory tool works directly
+                saved_out, _ = agent._execute_tool(
+                    "save_user_memory",
+                    {"content": "Prefer FastAPI + DuckDB examples", "category": "stack", "key": "backend"},
+                    [],
+                    set(),
+                )
+                self.assertIn("FastAPI + DuckDB", saved_out)
+                self.assertIn("FastAPI + DuckDB", mem_store.format_for_prompt())
+
+                # Empty workspace works cleanly in general and analyst modes
+                res_gen = agent.ask("Draft an architecture summary", assistant_mode="general")
+                self.assertEqual(res_gen.mode, "general")
+                sys_prompt = recorded_calls[-1]["messages"][0]["content"]
+                self.assertIn("FastAPI + DuckDB", sys_prompt)
+                tool_names = [t["function"]["name"] for t in (recorded_calls[-1]["tools"] or [])]
+                self.assertIn("save_user_memory", tool_names)
+                self.assertIn("run_python_calc", tool_names)
+                self.assertNotIn("search_documents", tool_names)
+
+                res_ana = agent.ask("Plot Q1 sales chart", assistant_mode="analyst")
+                self.assertEqual(res_ana.mode, "analyst")
+                self.assertIn("```chart", res_ana.answer)
+                self.assertIn("Data Analyst", recorded_calls[-1]["messages"][0]["content"])
+            finally:
+                store.close()
+                mem_store.close()
+
+            # Test FastAPI endpoints for /api/memory and empty-workspace general/analyst chat
+            old_env = {k: os.environ.get(k) for k in ("RAG_CONFIG_FILE", "RAG_INDEX_DIR", "RAG_LOGS_DIR")}
+            os.environ["RAG_CONFIG_FILE"] = str(root / "api_cfg" / "config.json")
+            os.environ["RAG_INDEX_DIR"] = str(root / "api_idx")
+            os.environ["RAG_LOGS_DIR"] = str(root / "api_logs")
+            try:
+                rt = ServerRuntime(
+                    config_path=Path(os.environ["RAG_CONFIG_FILE"]),
+                    embedder_factory=lambda _c: FakeEmbedder(dim=4),
+                    reranker_factory=lambda _c: FakeReranker(),
+                    provider_factory=lambda _c: _CapturingProvider(),
+                )
+                app = create_app(runtime=rt, enable_watcher=False)
+                with TestClient(app) as client:
+                    r_create = client.post(
+                        "/api/memory",
+                        json={"category": "profile", "key": "role", "content": "Staff ML Engineer"},
+                    )
+                    self.assertEqual(r_create.status_code, 200)
+                    mem_id = r_create.json()["memory_id"]
+
+                    r_list = client.get("/api/memory")
+                    self.assertEqual(len(r_list.json()["memories"]), 1)
+
+                    r_patch = client.patch(
+                        f"/api/memory/{mem_id}", json={"enabled": False}
+                    )
+                    self.assertEqual(r_patch.status_code, 200)
+                    self.assertFalse(r_patch.json()["enabled"])
+
+                    # Re-enable so general chat sees it
+                    client.patch(f"/api/memory/{mem_id}", json={"enabled": True})
+
+                    # Empty workspace still blocked in strict RAG mode
+                    r_rag_empty = client.post(
+                        "/api/chat",
+                        json={"question": "Hello", "assistant_mode": "rag"},
+                    )
+                    self.assertEqual(r_rag_empty.status_code, 400)
+
+                    # Empty workspace succeeds in General & Stream mode
+                    r_gen_api = client.post(
+                        "/api/chat",
+                        json={"question": "Help me brainstorm", "assistant_mode": "general"},
+                    )
+                    self.assertEqual(r_gen_api.status_code, 200)
+                    self.assertEqual(r_gen_api.json()["mode"], "general")
+                    self.assertIn("Staff ML Engineer", recorded_calls[-1]["messages"][0]["content"])
+
+                    r_stream = client.post(
+                        "/api/chat/stream",
+                        json={"question": "Draft quick reply", "assistant_mode": "general"},
+                    )
+                    self.assertEqual(r_stream.status_code, 200)
+                    self.assertIn("Drafted email with Python stack context.", r_stream.text)
+
+                    r_del = client.delete(f"/api/memory/{mem_id}")
+                    self.assertEqual(r_del.status_code, 200)
+            finally:
+                for key, val in old_env.items():
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,12 +204,58 @@ function createAssistantElement(modelLabel = "Nullis") {
   return botEl;
 }
 
-function emptyWelcomeHtml() {
+function emptyWelcomeHtml(mode = "rag") {
+  if (mode === "general") {
+    return `
+      <div class="empty-state">
+        <div class="hero-emblem">${icon("sparkles")}</div>
+        <h2>General Assistant Mode</h2>
+        <p>Brainstorm, draft emails &amp; reports, translate, debug code, run Python math, and save preferences into persistent <code>memory.db</code> — even in an empty workspace.</p>
+        <div class="starter-grid">
+          <button type="button" class="starter-card chip" data-prompt="Draft a clear, concise engineering update email summarizing milestones delivered this week.">
+            <div class="starter-title">Draft Email</div>
+            <div class="starter-desc">Write and refine polished emails, memos, and reports locally.</div>
+          </button>
+          <button type="button" class="starter-card chip" data-prompt="Write a Python function to compute CAGR and plot a sample 5-year revenue chart.">
+            <div class="starter-title">Code &amp; Chart</div>
+            <div class="starter-desc">Debug code, explain concepts, and render inline SVG charts.</div>
+          </button>
+          <button type="button" class="starter-card chip" data-prompt="Remember that my preferred coding stack is Python 3.12, FastAPI, DuckDB, and SQLite.">
+            <div class="starter-title">Save Memory</div>
+            <div class="starter-desc">Persist your role, tone, and stack across future chats.</div>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+  if (mode === "analyst") {
+    return `
+      <div class="empty-state">
+        <div class="hero-emblem">${icon("sparkles")}</div>
+        <h2>Data Analyst &amp; BI Mode</h2>
+        <p>Run exact read-only DuckDB SQL over workspace CSV/XLSX tables, compute statistics in Python, and render monochrome inline charts.</p>
+        <div class="starter-grid">
+          <button type="button" class="starter-card chip" data-prompt="Inspect all CSV/XLSX tables in this workspace and list their column names and row counts.">
+            <div class="starter-title">Inspect Tables</div>
+            <div class="starter-desc">Schema discovery via DuckDB DESCRIBE and list_documents.</div>
+          </button>
+          <button type="button" class="starter-card chip" data-prompt="Find the top 10 countries by wb_total_researchers_count and plot them as a horizontal bar chart.">
+            <div class="starter-title">Top 10 Chart</div>
+            <div class="starter-desc">Run exact SQL aggregations and render a bar/line/pie visual.</div>
+          </button>
+          <button type="button" class="starter-card chip" data-prompt="Calculate summary statistics (count, mean, min, max) across numeric columns using SQL and Python.">
+            <div class="starter-title">Summary Metrics</div>
+            <div class="starter-desc">Deterministic SQL + Python metrics with CSV export.</div>
+          </button>
+        </div>
+      </div>
+    `;
+  }
   return `
     <div class="empty-state">
       <div class="hero-emblem">${icon("sparkles")}</div>
       <h2>What would you like to discover?</h2>
-      <p>Two-stage Hybrid Dense + BM25 retrieval with ONNX <code>bge-reranker-v2-m3</code>, sandboxed Python math, and clickable page citations.</p>
+      <p>Two-stage Hybrid Dense + BM25 retrieval with ONNX <code>bge-reranker-v2-m3</code>, embedded DuckDB SQL, and clickable page citations.</p>
       <div class="starter-grid">
         <button type="button" class="starter-card chip" data-prompt="What documents are indexed and what key topics do they cover?">
           <div class="starter-title">Summarize Workspace</div>
@@ -229,6 +275,44 @@ function emptyWelcomeHtml() {
       </div>
     </div>
   `;
+}
+
+async function refreshMemoryList() {
+  const listEl = $("memory-list");
+  const badge = $("memory-count-badge");
+  if (!listEl) return;
+  try {
+    const data = await apiJson("/api/memory");
+    const items = data.memories || [];
+    const enabledCount = items.filter((m) => m.enabled).length;
+    if (badge) {
+      badge.textContent = String(enabledCount);
+      badge.classList.toggle("hidden", enabledCount === 0);
+    }
+    listEl.innerHTML = "";
+    if (!items.length) {
+      listEl.innerHTML = `<p class="muted small">No saved memories yet. Add your role, tone, or coding stack so every chat adapts automatically.</p>`;
+      return;
+    }
+    items.forEach((m) => {
+      const card = document.createElement("div");
+      card.className = "memory-item";
+      card.innerHTML = `
+        <div class="memory-item-head">
+          <div class="row-gap">
+            <input type="checkbox" class="mem-toggle" data-mem-id="${esc(m.memory_id)}" ${m.enabled ? "checked" : ""} title="Enable in system prompt">
+            <span class="badge">${esc(m.category)}</span>
+            ${m.key ? `<code class="small">${esc(m.key)}</code>` : ""}
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs mem-del" data-mem-id="${esc(m.memory_id)}" title="Delete memory">✕</button>
+        </div>
+        <div class="memory-item-text">${esc(m.content)}</div>
+      `;
+      listEl.appendChild(card);
+    });
+  } catch {
+    // Non-fatal
+  }
 }
 
 async function refreshThreadsList() {
@@ -473,8 +557,14 @@ async function sendChat(question) {
   const metaEl = botEl.querySelector(".msg-meta");
   const copyAnsBtn = botEl.querySelector(".btn-copy-ans");
 
+  const aMode = appState.assistantMode || "rag";
   setStepper("searching");
-  $("stream-status-text").textContent = "Searching workspace...";
+  $("stream-status-text").textContent =
+    aMode === "general"
+      ? "Thinking..."
+      : aMode === "analyst"
+        ? "Analyzing data..."
+        : "Searching workspace...";
 
   let thinkingText = "";
   let toolTrace = [];
@@ -492,6 +582,7 @@ async function sendChat(question) {
         history: appState.history.slice(-10),
         model: $("chat-model-select").value || null,
         rag_mode: $("chat-mode-select").value || "auto",
+        assistant_mode: aMode,
         think: $("chat-think-check").checked,
       }),
     });
@@ -614,6 +705,7 @@ export function registerChatView() {
     onActivate: () => {
       refreshOnboarding();
       refreshThreadsList();
+      refreshMemoryList();
     },
     render: (panel) => {
       panel.innerHTML = `
@@ -632,6 +724,9 @@ export function registerChatView() {
                 <button type="button" class="dropdown-item" data-export-fmt="pdf">PDF Report (.pdf)</button>
               </div>
             </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-memory" title="Persistent User Memory">
+              Memory <span class="badge hidden" id="memory-count-badge">0</span>
+            </button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-sources">
               Sources <span class="badge hidden" id="source-count-badge">0</span>
             </button>
@@ -660,7 +755,7 @@ export function registerChatView() {
 
             <div class="chat-messages" id="chat-messages">
               <div class="chat-feed-inner" id="chat-feed-inner">
-                ${emptyWelcomeHtml()}
+                ${emptyWelcomeHtml(appState.assistantMode || "rag")}
               </div>
             </div>
 
@@ -679,11 +774,16 @@ export function registerChatView() {
                 <textarea id="chat-input" rows="2" placeholder="Ask anything about your documents... (Enter to send, Shift+Enter for newline)"></textarea>
                 <div class="composer-toolbar">
                   <div class="composer-controls">
+                    <div class="mode-switch" id="assistant-mode-switch" role="group" aria-label="Assistant Mode">
+                      <button type="button" class="mode-btn ${(appState.assistantMode || "rag") === "rag" ? "active" : ""}" data-assistant-mode="rag">Workspace RAG</button>
+                      <button type="button" class="mode-btn ${appState.assistantMode === "general" ? "active" : ""}" data-assistant-mode="general">General</button>
+                      <button type="button" class="mode-btn ${appState.assistantMode === "analyst" ? "active" : ""}" data-assistant-mode="analyst">Data Analyst</button>
+                    </div>
                     <button type="button" class="composer-pill" id="btn-chat-attach" title="Upload files into active workspace">
                       ${icon("paperclip")} Attach
                     </button>
                     <input type="file" id="chat-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.csv" hidden>
-                    <span class="composer-pill">Mode:
+                    <span class="composer-pill">Engine:
                       <select id="chat-mode-select" aria-label="RAG Mode">
                         <option value="auto">auto</option>
                         <option value="agent">agent</option>
@@ -713,6 +813,30 @@ export function registerChatView() {
               <p class="muted small">Click any citation pill like <code>[file.pdf, p.1]</code> to inspect the retrieved passage.</p>
             </div>
           </aside>
+
+          <aside class="source-drawer hidden" id="memory-drawer">
+            <div class="drawer-header">
+              <h3>User Memory (memory.db)</h3>
+              <button class="btn btn-ghost btn-xs" id="btn-close-memory">${icon("close")}</button>
+            </div>
+            <div class="drawer-list">
+              <form id="memory-add-form" class="memory-form">
+                <div class="row-gap">
+                  <select id="mem-category" aria-label="Category">
+                    <option value="profile">profile</option>
+                    <option value="preferences">preferences</option>
+                    <option value="stack">stack</option>
+                    <option value="project">project</option>
+                    <option value="general" selected>general</option>
+                  </select>
+                  <input type="text" id="mem-key" placeholder="key (optional)">
+                </div>
+                <textarea id="mem-content" rows="2" placeholder="Role, preferred tone, tech stack, or recurring context..."></textarea>
+                <button type="submit" class="btn btn-primary btn-sm">Save Memory</button>
+              </form>
+              <div id="memory-list" class="drawer-list" style="padding:0;"></div>
+            </div>
+          </aside>
         </div>
 
         <div class="chat-drop-overlay hidden" id="chat-drop-overlay">
@@ -724,14 +848,40 @@ export function registerChatView() {
         </div>
       `;
 
+      const applyAssistantMode = (mode) => {
+        appState.assistantMode = mode;
+        $("assistant-mode-switch")
+          ?.querySelectorAll(".mode-btn")
+          .forEach((b) => b.classList.toggle("active", b.dataset.assistantMode === mode));
+        const inputEl = $("chat-input");
+        if (inputEl) {
+          inputEl.placeholder =
+            mode === "general"
+              ? "Ask anything, paste text to rewrite, brainstorm, or write code... (Enter to send)"
+              : mode === "analyst"
+                ? "Query CSV/XLSX tables with SQL or request charts... (Enter to send)"
+                : "Ask anything about your documents... (Enter to send, Shift+Enter for newline)";
+        }
+        const feed = $("chat-feed-inner");
+        if (feed && feed.querySelector(".empty-state")) {
+          feed.innerHTML = emptyWelcomeHtml(mode);
+        }
+      };
+
       const resetNewChat = () => {
         appState.threadId = null;
         appState.history = [];
         appState.lastSources = [];
-        $("chat-feed-inner").innerHTML = emptyWelcomeHtml();
+        $("chat-feed-inner").innerHTML = emptyWelcomeHtml(appState.assistantMode || "rag");
         renderSourceDrawer([]);
         refreshThreadsList();
       };
+
+      $("assistant-mode-switch")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-assistant-mode]");
+        if (!btn) return;
+        applyAssistantMode(btn.dataset.assistantMode);
+      });
 
       const inputEl = $("chat-input");
       inputEl.addEventListener("input", () => autoSizeInput(inputEl));
@@ -803,6 +953,26 @@ export function registerChatView() {
             await navigator.clipboard.writeText(pre.textContent || "");
             showToast("Code copied", "ok");
           }
+          return;
+        }
+        const csvBtn = e.target.closest(".btn-chart-csv");
+        if (csvBtn && csvBtn.dataset.chartCsv) {
+          await navigator.clipboard.writeText(decodeURIComponent(csvBtn.dataset.chartCsv));
+          showToast("Chart CSV copied", "ok");
+          return;
+        }
+        const svgBtn = e.target.closest(".btn-chart-svg");
+        if (svgBtn) {
+          const svgEl = svgBtn.closest(".chart-card")?.querySelector("svg");
+          if (svgEl) {
+            const blob = new Blob([svgEl.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = svgBtn.dataset.chartName || "chart.svg";
+            a.click();
+            URL.revokeObjectURL(url);
+          }
         }
       });
 
@@ -861,11 +1031,62 @@ export function registerChatView() {
       });
 
       $("btn-toggle-sources").addEventListener("click", () => {
+        $("memory-drawer").classList.add("hidden");
         $("source-drawer").classList.toggle("hidden");
         renderSourceDrawer(appState.lastSources);
       });
       $("btn-close-drawer").addEventListener("click", () => {
         $("source-drawer").classList.add("hidden");
+      });
+      $("btn-toggle-memory").addEventListener("click", () => {
+        $("source-drawer").classList.add("hidden");
+        $("memory-drawer").classList.toggle("hidden");
+        if (!$("memory-drawer").classList.contains("hidden")) refreshMemoryList();
+      });
+      $("btn-close-memory").addEventListener("click", () => {
+        $("memory-drawer").classList.add("hidden");
+      });
+      $("memory-add-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const content = $("mem-content").value.trim();
+        if (!content) return;
+        try {
+          await apiJson("/api/memory", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              category: $("mem-category").value || "general",
+              key: $("mem-key").value.trim(),
+              content,
+              enabled: true,
+            }),
+          });
+          $("mem-key").value = "";
+          $("mem-content").value = "";
+          showToast("Memory saved", "ok");
+          refreshMemoryList();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+      $("memory-list").addEventListener("change", async (e) => {
+        const chk = e.target.closest(".mem-toggle");
+        if (!chk) return;
+        await apiJson(`/api/memory/${encodeURIComponent(chk.dataset.memId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: chk.checked }),
+        });
+        refreshMemoryList();
+      });
+      $("memory-list").addEventListener("click", async (e) => {
+        const del = e.target.closest(".mem-del");
+        if (!del) return;
+        await apiJson(`/api/memory/${encodeURIComponent(del.dataset.memId)}`, {
+          method: "DELETE",
+        });
+        showToast("Memory removed", "ok");
+        refreshMemoryList();
       });
       $("chat-ws-select").addEventListener("change", (e) => {
         appState.workspace = e.target.value;

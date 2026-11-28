@@ -18,8 +18,12 @@
 
 ## Key Capabilities
 
-- **Agentic 7-Tool Research Loop (`search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table`, `run_python_calc`, `web_search`)**: Expands page/chunk windows, matches exact identifiers, queries CSV/XLSX files with read-only DuckDB SQL, runs sandboxed Python math, and attaches clickable `[filename, p.X]` citations.
-- **Single-File `sqlite-vec` Hybrid Retrieval + Pure ONNX Reranking**: Stores normalized `<f4` vectors inside `index/<workspace>/store.db` via `sqlite-vec` (`vec0` cosine metric with O(k) document deletion, automatic backfill migration from legacy `embeddings.npy`, and automatic NumPy fallback), fused with `BM25Okapi` via Reciprocal Rank Fusion (`RRF`) and reranked with `BAAI/bge-reranker-v2-m3` INT8 ONNX (`onnxruntime` + `tokenizers`).
+- **Agentic 8-Tool Research Loop (`search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table`, `run_python_calc`, `web_search`, `save_user_memory`)**: Expands page/chunk windows, matches exact identifiers, queries CSV/XLSX files with read-only DuckDB SQL, runs sandboxed Python math, saves recurring user preferences to `memory.db`, and attaches clickable `[filename, p.X]` citations.
+- **3-Mode Chat Switch (`Workspace RAG` / `General` / `Data Analyst`) + Persistent Memory & Inline Charts**:
+  - **Workspace RAG Mode:** Strict citation-grounded document & spreadsheet Q&A (`[file, p.X]`).
+  - **General Assistant Mode:** Works even on empty workspaces (`0` indexed files) for brainstorming, drafting emails/reports, translating, coding/debugging, and Python math, injecting editable preferences from `index/memory.db` (**Memory** drawer / `/api/memory`).
+  - **Data Analyst Mode + Inline SVG Charts:** Combines read-only DuckDB SQL, Python stats, and zero-dependency monochrome SVG charts (`bar`, `horizontal_bar`, `line`, `area`, `pie`, `donut`) rendered directly in chat with one-click **Copy CSV** and **Download SVG**.
+- **Single-File `sqlite-vec` Hybrid Retrieval + Delta Indexing**: Stores normalized `<f4` vectors inside `index/<workspace>/store.db` via `sqlite-vec` (`vec0` cosine metric, O(k) delete, auto-migration from `embeddings.npy`, NumPy fallback), paired with `BM25Okapi` via Reciprocal Rank Fusion (`RRF`), `BAAI/bge-reranker-v2-m3` INT8 ONNX reranking, and per-file Watchdog + per-page SHA-256 delta indexing (`document_pages`) that skips unchanged PDF pages on re-sync.
 - **Zero-VRAM-Swap CPU Pure-ONNX Embeddings**: Keep your chat LLM pinned in GPU VRAM (crucial on 8 GB cards) by running INT8/quantized ONNX embeddings on CPU (`embed_provider="onnx"`):
   - `nomic-ai/nomic-embed-text-v1.5` (768-dim, INT8)
   - `onnx-community/embeddinggemma-300m-ONNX` (768-dim, quantized)
@@ -30,7 +34,8 @@
 - **Modern Monochrome Desktop UI (Phases 1–7 & 9)**:
   - Native desktop window (`pywebview`) with system tray (`pystray`) or browser mode (`--browser`), backed by FastAPI at `http://127.0.0.1:8420`.
   - Minimalist **Auto / Light / Dark** monochrome design with 7 views: **Chat**, **Knowledge Base**, **Batch Extract**, **Self-Improve (HF)**, **Settings & Hardware**, **Benchmarks**, and **Templates & Admin**.
-  - Drag-and-drop upload directly into Chat, clickable inline `[file, p.X]` Source Inspector with rerank confidence bars, saved chat sessions, Markdown/DOCX/PDF export, and keyboard shortcuts (`Ctrl+K` Command Palette, `Ctrl+B` sidebar toggle, `Ctrl+Shift+L` theme cycle).
+  - Drag-and-drop upload directly into Chat, segmented **Workspace RAG / General / Data Analyst** mode switch, editable **User Memory** drawer, inline monochrome SVG chart rendering, clickable inline `[file, p.X]` Source Inspector with rerank confidence bars, saved chat sessions, Markdown/DOCX/PDF export, and keyboard shortcuts (`Ctrl+K` Command Palette, `Ctrl+B` sidebar toggle, `Ctrl+Shift+L` theme cycle).
+  - Automated `GET /api/hardware` check inspects `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`/`q4_0` (process env + Windows Registry) to safely unlock `16K–32K` context on 8 GB GPUs without CUDA crash `0xc0000409`.
 - **Self-Improving Loop & True Open-Core Enterprise Features**:
   - Rate answers (`1–5` stars), record grounded corrections, run `eval` benchmarks, and export ShareGPT / Alpaca / OpenAI / SFT / DPO / GRPO datasets (`finetune-export`) for Unsloth QLoRA fine-tuning.
   - Tamper-evident SHA-256 hash-chained audit logs (`audit list`, `audit verify`, `audit export`), asymmetric **Ed25519** offline licensing (`NULLIS2.<payload>.<sig>`), and public Community domain templates (`general`, `engineering`) extensible via the private `Nullis-Pro` plugin (`legal`, `financial`, `medical`, audit exports).
@@ -151,7 +156,7 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 
 ## Roadmap Status
 
-- **Phases 1–7 & Phase 9 (Completed):** Agentic 7-tool loop with read-only DuckDB SQL (`query_table`), single-file `sqlite-vec` vector index, CPU pure-ONNX embeddings + pure-ONNX reranker, next-gen OCR presets (`rapidocr`, `ibm/granite-docling:258m`, `glm-ocr`), deterministic CSV/XLSX schema headers & row-aligned chunking, native desktop app & tray, monochrome Auto/Light/Dark UI, batch extraction, Unsloth dataset export, workspace isolation & watcher, hash-chained audit logs, Ed25519 licensing, True Open-Core split (`Nullis-Pro`), and Windows packaging scripts.
+- **Phases 1–7 & Phase 9 (Completed):** Agentic 8-tool loop with read-only DuckDB SQL (`query_table`) and persistent user memory (`save_user_memory` / `memory.db`), 3-mode Chat switch (`Workspace RAG` / `General` / `Data Analyst`) with inline monochrome SVG charts, single-file `sqlite-vec` vector index, per-file/per-page SHA-256 delta indexing, `GET /api/hardware` KV cache auto-tuning check, CPU pure-ONNX embeddings + pure-ONNX reranker, next-gen OCR presets (`rapidocr`, `ibm/granite-docling:258m`, `glm-ocr`), deterministic CSV/XLSX schema headers & row-aligned chunking, native desktop app & tray, monochrome Auto/Light/Dark UI, batch extraction, Unsloth dataset export, workspace isolation & watcher, hash-chained audit logs, Ed25519 licensing, True Open-Core split (`Nullis-Pro`), and Windows packaging scripts.
 - **Phase 8 (Deferred / Future):** External MCP tool connectors and optional cloud connectors.
 
 ---
@@ -177,7 +182,7 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 ```
 
-Offline test coverage includes **31** unit & FastAPI integration tests across Phases 1–9 (no GPU or running Ollama required). CI runs automatically on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml), and tagged releases (`v*.*.*`) trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
+Offline test coverage includes **34** unit & FastAPI integration tests across Phases 1–9 (no GPU or running Ollama required). CI runs automatically on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml), and tagged releases (`v*.*.*`) trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## License
 

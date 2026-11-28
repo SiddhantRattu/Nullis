@@ -12,6 +12,7 @@ from rag_agent.config import RagConfig
 from rag_agent.embeddings import create_embedder
 from rag_agent.enterprise import AuditLog
 from rag_agent.ingestion import SyncResult, sync_paths
+from rag_agent.memory import MemoryStore
 from rag_agent.providers import create_provider
 from rag_agent.providers.base import LLMProvider
 from rag_agent.reranker import HfReranker
@@ -89,10 +90,14 @@ class ServerRuntime:
     def open_audit_log(self, cfg: RagConfig) -> AuditLog:
         return AuditLog(cfg.index_dir / "audit.db")
 
+    def open_memory_store(self, cfg: RagConfig) -> MemoryStore:
+        return MemoryStore(cfg.index_dir / "memory.db")
+
     def create_agent(
         self,
         cfg: RagConfig,
         store: HybridStore,
+        memory_store: MemoryStore | None = None,
     ) -> RagAgent:
         return RagAgent(
             config=cfg,
@@ -100,6 +105,7 @@ class ServerRuntime:
             embedder=self.create_embedder(cfg),
             reranker=self.get_reranker(cfg),
             provider=self.create_provider(cfg),
+            memory_store=memory_store,
         )
 
     def sync_workspace(

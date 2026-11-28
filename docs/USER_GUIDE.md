@@ -92,11 +92,11 @@ Nullis uses a minimalist monochrome **Auto / Light / Dark** interface served on 
 
 | View | Purpose |
 | --- | --- |
-| **Chat** | Cited streaming Q&A, drag-and-drop upload, live tool-call trace (including DuckDB `query_table`), Source Inspector, saved sessions & exports |
-| **Knowledge Base** | Workspace selector/creator, file upload, ingestion flags (OCR engine/model, Vision, Contextual), folder watcher toggle, indexed file list |
+| **Chat** | Cited streaming Q&A, **Workspace RAG / General / Data Analyst** mode switch, editable **User Memory** drawer, inline SVG charts, drag-and-drop upload, tool-call trace, Source Inspector, saved sessions & exports |
+| **Knowledge Base** | Workspace selector/creator, file upload, ingestion flags (OCR engine/model, Vision, Contextual), Watchdog delta sync status, indexed file list |
 | **Batch Extract** | Extract structured fields across every document in a workspace and export CSV tables |
 | **Self-Improve (HF)** | Inspect user ratings/corrections, filter by star threshold, and export JSONL datasets for Unsloth |
-| **Settings & Hardware** | Switch Ollama vs. OpenAI-compatible endpoints, toggle Ollama vs CPU ONNX embeddings, pick OCR presets, tune `num_ctx`, toggle `reranker_device`, change theme & license |
+| **Settings & Hardware** | Switch Ollama vs. OpenAI-compatible endpoints, toggle Ollama vs CPU ONNX embeddings, pick OCR presets, inspect **Ollama KV Cache** tuning (`q8_0`/`q4_0` + Flash Attention) & safe `num_ctx`, change theme & license |
 | **Benchmarks** | Run grounded accuracy and latency evaluations directly against workspace test sets |
 | **Templates & Admin** | Switch system prompt domain templates, verify/export SHA-256 audit logs, check updates |
 
@@ -136,7 +136,10 @@ Nullis isolates indices into named **workspaces** (such as `default`, `legal`, o
    ```
 2. **Vision Descriptions (`--vision`)**: Sends pages/images to a configured multimodal vision model (such as `qwen2.5vl`) to index embedded charts and figures.
 3. **Contextual Chunking (`--contextual`)**: Prepends a short document-level summary header to each chunk before embedding, improving recall on ambiguous pronoun/section references.
-4. **SHA-256 Deduplication & `--prune`**: Re-running `ingest` skips unchanged files via content hash. Pass `--prune` to remove deleted source files from the index, or `--force` to rebuild everything.
+4. **Per-File & Per-Page Delta Indexing (`--prune`, Watchdog):**
+   - Watchdog tracks per-file SHA-256 digests (`skipped_events` in `/api/watcher/status`) so no-op saves or unchanged files never schedule redundant sync jobs.
+   - When a multi-page PDF changes, `document_pages` compares per-page SHA-256 hashes (incorporating text and incoming heading hierarchy) so only edited pages are re-chunked and re-embedded while untouched pages reuse stored `sqlite-vec` vectors (`pages_skipped` vs `pages_indexed`).
+   - Pass `--prune` to remove deleted source files from the index, or `--force` to rebuild everything.
 
 ### Drag-and-Drop, Explorer Menu & Folder Watchers
 - **In Chat or Knowledge Base:** Drag files straight onto the Chat pane or drop zone to ingest into the active workspace immediately.
@@ -148,12 +151,33 @@ Nullis isolates indices into named **workspaces** (such as `default`, `legal`, o
 
 ---
 
-## 4. Chatting, Citations, Bookmarks & Exports
+## 4. Chat Modes, User Memory, Inline Charts & Citations
+
+### 3-Mode Chat Switch (`Workspace RAG` / `General` / `Data Analyst`)
+Select your mode directly in the Chat composer toolbar (`assistant_mode`):
+1. **Workspace RAG (Default):** Strict document/table grounding with inline `[filename, p.X]` citations; requires at least one indexed chunk in the workspace.
+2. **General:** Works immediately even on an **empty workspace (`0` chunks)** for brainstorming, drafting emails/reports, translating, summarizing pasted text, coding/debugging, Python calculations, and saving preferences—never refusing general prompts due to missing files.
+3. **Data Analyst:** Dedicated local BI mode prioritizing DuckDB SQL (`query_table`), `list_documents`, Python statistics, and automatic inline visualizations.
+
+### Persistent User Memory (`memory.db`)
+- Open the **Memory** drawer from the Chat top bar (or use `/api/memory` CRUD endpoints) to add, toggle on/off, or delete persistent entries across `profile`, `preferences`, `stack`, `project`, and `general` categories.
+- Enabled memories are injected into the system prompt across sessions. In `General` and `Data Analyst` modes, the agent can also save facts on request using the `save_user_memory` tool.
+
+### Inline Monochrome SVG Charts (`chart`)
+- Replies containing fenced ```` ```chart ```` (or ```` ```nullis-chart ````) JSON blocks render interactive zero-dependency monochrome SVG charts (`bar`, `horizontal_bar`, `line`, `area`, `pie`, `donut`, single or multi-series `datasets`).
+- Every chart includes **Copy CSV** (copies tabular data to clipboard) and **Download SVG** actions.
 
 ### Asking Grounded Questions & Inspecting Sources
-- Ask natural-language questions in **Chat**. Nullis displays live agent tool steps (`search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table`, `run_python_calc`) as it verifies evidence.
+- Ask natural-language questions in **Chat**. Nullis displays live agent tool steps (`search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table`, `run_python_calc`, `save_user_memory`) as it verifies evidence.
 - Every factual claim from indexed documents includes clickable inline citations such as `[nebula_architecture_spec.pdf, p.1]`. Clicking a citation opens the **Source Inspector** drawer with the exact retrieved text, page number, and ONNX rerank confidence bar.
-- If the corpus does not support an answer, Nullis explicitly states that the documents do not contain the information instead of guessing.
+- In `Workspace RAG` mode, if the corpus does not support an answer, Nullis explicitly states that the documents do not contain the information instead of guessing.
+
+### Saved Sessions, Bookmarks & Export
+- Conversations are saved locally in SQLite (`index/chats.db`) with full-text search so you can revisit or resume threads.
+- Bookmark high-value answers for fast retrieval later.
+- Export any conversation as **Markdown (`.md`)**, **Word (`.docx`)**, or **PDF (`.pdf`)** with a Cited Sources appendix.
+
+---
 
 ### Saved Sessions, Bookmarks & Export
 - Conversations are saved locally in SQLite (`index/chats.db`) with full-text search so you can revisit or resume threads.
@@ -164,7 +188,7 @@ Nullis isolates indices into named **workspaces** (such as `default`, `legal`, o
 
 ## 5. Agent Tools, Read-Only DuckDB SQL, Templates & Batch Extraction
 
-### Built-In 7-Tool Agent Loop
+### Built-In 8-Tool Agent Loop
 1. `search_documents(query, top_k)` — Hybrid `sqlite-vec` + `BM25Okapi` + RRF + pure-ONNX Cross-Encoder retrieval (emits a low-confidence retry hint below `min_rerank_score`).
 2. `read_surrounding_context(doc_id, chunk_index, window)` — Expands adjacent chunks before/after when tables or procedures span chunk boundaries.
 3. `exact_text_search(pattern)` — Exact case-insensitive substring or regex match across chunks for error codes, constants, and SKUs.
@@ -172,6 +196,7 @@ Nullis isolates indices into named **workspaces** (such as `default`, `legal`, o
 5. `query_table(sql, max_rows)` — **(Active automatically when CSV/XLSX/XLSM files exist in the workspace)** Executes read-only DuckDB SQL for exact column counts, `SUM`/`AVG`/`MIN`/`MAX`, `WHERE` filters, and `GROUP BY` aggregations.
 6. `run_python_calc(code)` — Dual-sandboxed Python evaluator (`python -I` + AST allowlist) for general numerical calculations.
 7. `web_search(query, max_results)` — Opt-in DuckDuckGo fallback (disabled by default via `enable_web_search`).
+8. `save_user_memory(content, category, key)` — Persists user preferences, role, coding stack, or project facts into `index/memory.db` (`General` and `Data Analyst` modes).
 
 ### Exact Spreadsheet Analytics (`query_table` via Embedded DuckDB)
 Text-chunking wide CSVs or Excel workbooks breaks exact aggregations and column counts. Whenever your workspace contains `.csv`, `.xlsx`, or `.xlsm` files on disk, Nullis automatically registers them into an in-memory DuckDB session:
@@ -235,14 +260,15 @@ CLI switch commands (note that switching embedding model/dimensions requires `--
 .\.venv\Scripts\python.exe -m rag_agent ingest --workspace default --force
 ```
 
-### Recommended Settings for 8 GB VRAM GPUs (e.g., RTX 5060 Laptop)
+### Recommended Settings for 8 GB VRAM GPUs & KV Cache Auto-Tuning (e.g., RTX 5060 Laptop)
 - **`reranker_model = "BAAI/bge-reranker-v2-m3"`** (`onnx_model` INT8) and **`reranker_device = "cpu"`**: Offloads the ~570 MB ONNX cross-encoder to system RAM so your entire 8 GB GPU stays dedicated to Ollama KV cache and weights.
 - **`embed_provider = "onnx"`** and **`embed_device = "cpu"`**: Eliminates GPU model-swap latency during indexing and retrieval.
-- **`num_ctx = 8192`**: Safe default context window alongside `qwen3.5:4b`.
-- **Running `16384+` context:** Enable quantized KV cache in your environment before starting Ollama:
+- **`num_ctx = 8192` default, up to `16384–32768` when KV cache tuned**: `GET /api/hardware` (and the **Ollama KV Cache** card in **Settings & Hardware**) checks both process environment variables and Windows User/System Registry (`HKCU\Environment` / `HKLM`) for `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`).
+  - When **not configured**: `guidance.safe_max_num_ctx` stays capped at `8192` with a warning to prevent CUDA crash `0xc0000409`.
+  - When **active**: automatically unlocks `recommended_num_ctx = 16384` (`q8_0`) or `24576` (`q4_0`) and `safe_max_num_ctx = 32768`.
   ```powershell
   $env:OLLAMA_FLASH_ATTENTION = "1"
-  $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
+  $env:OLLAMA_KV_CACHE_TYPE = "q8_0"   # or q4_0; restart Ollama after setting persistently
   ```
 
 ---

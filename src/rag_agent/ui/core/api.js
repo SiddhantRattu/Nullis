@@ -1,3 +1,5 @@
+import { renderChartBlock } from "./charts.js";
+
 export const $ = (id) => document.getElementById(id);
 
 export function esc(str) {
@@ -69,9 +71,14 @@ export function renderMarkdown(raw) {
     const codeMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
     if (codeMatch) {
       const blk = codeBlocks[Number(codeMatch[1])];
-      htmlParts.push(
-        `<div class="code-wrap"><div class="code-head"><span>${esc(blk.lang || "code")}</span><button type="button" class="btn-copy-code">Copy</button></div><pre><code>${esc(blk.code)}</code></pre></div>`
-      );
+      const lang = (blk.lang || "").toLowerCase();
+      if (lang === "chart" || lang === "nullis-chart") {
+        htmlParts.push(renderChartBlock(blk.code));
+      } else {
+        htmlParts.push(
+          `<div class="code-wrap"><div class="code-head"><span>${esc(blk.lang || "code")}</span><button type="button" class="btn-copy-code">Copy</button></div><pre><code>${esc(blk.code)}</code></pre></div>`
+        );
+      }
       i++;
       continue;
     }

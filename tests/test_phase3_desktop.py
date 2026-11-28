@@ -71,6 +71,7 @@ class TestPhase3Desktop(unittest.TestCase):
                 "/static/favicon.svg",
                 "/static/core/registry.js",
                 "/static/core/api.js",
+                "/static/core/charts.js",
                 "/static/core/icons.js",
                 "/static/views/chat.js",
                 "/static/views/knowledge.js",

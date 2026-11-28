@@ -84,7 +84,22 @@ class ChatRequest(BaseModel):
     provider: str | None = None
     model: str | None = None
     rag_mode: str | None = None
+    assistant_mode: str = "rag"
     think: bool | None = None
+
+
+class MemoryCreateRequest(BaseModel):
+    content: str
+    category: str = "general"
+    key: str = ""
+    enabled: bool = True
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: str | None = None
+    category: str | None = None
+    key: str | None = None
+    enabled: bool | None = None
 
 
 class ThreadCreateRequest(BaseModel):
@@ -821,6 +836,77 @@ def create_app(
         finally:
             store.close()
 
+    # ---- Persistent User Memory ----
+
+    @app.get("/api/memory")
+    def list_memories_endpoint() -> dict[str, Any]:
+        cfg = rt.load_config()
+        mem_store = rt.open_memory_store(cfg)
+        try:
+            return {"memories": mem_store.list_memories()}
+        finally:
+            mem_store.close()
+
+    @app.post("/api/memory")
+    def create_memory_endpoint(req: MemoryCreateRequest) -> dict[str, Any]:
+        cfg = rt.load_config()
+        mem_store = rt.open_memory_store(cfg)
+        try:
+            item = mem_store.add_memory(
+                req.content,
+                category=req.category,
+                key=req.key,
+                enabled=req.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            mem_store.close()
+        _record_audit(
+            "memory_add",
+            workspace=cfg.active_workspace,
+            details={"category": item["category"], "key": item["key"]},
+        )
+        return item
+
+    @app.patch("/api/memory/{memory_id}")
+    def update_memory_endpoint(
+        memory_id: str, req: MemoryUpdateRequest
+    ) -> dict[str, Any]:
+        cfg = rt.load_config()
+        mem_store = rt.open_memory_store(cfg)
+        try:
+            item = mem_store.update_memory(
+                memory_id,
+                content=req.content,
+                category=req.category,
+                key=req.key,
+                enabled=req.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            mem_store.close()
+        if item is None:
+            raise HTTPException(
+                status_code=404, detail=f"Memory '{memory_id}' not found."
+            )
+        return item
+
+    @app.delete("/api/memory/{memory_id}")
+    def delete_memory_endpoint(memory_id: str) -> dict[str, Any]:
+        cfg = rt.load_config()
+        mem_store = rt.open_memory_store(cfg)
+        try:
+            deleted = mem_store.delete_memory(memory_id)
+        finally:
+            mem_store.close()
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"Memory '{memory_id}' not found."
+            )
+        return {"deleted": True, "memory_id": memory_id}
+
     # ---- Chat (Sync & SSE Streaming) ----
 
     @app.post("/api/chat")
@@ -834,10 +920,15 @@ def create_app(
             rag_mode=req.rag_mode,
             think=req.think,
         )
+        a_mode = (req.assistant_mode or "rag").strip().lower()
+        if a_mode not in {"rag", "general", "analyst"}:
+            a_mode = "rag"
+
         store = rt.open_store(cfg, cfg.active_workspace)
         chat_store = rt.open_chat_store(cfg)
+        mem_store = rt.open_memory_store(cfg)
         try:
-            if store.total_chunks() == 0:
+            if a_mode == "rag" and store.total_chunks() == 0:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Workspace '{cfg.active_workspace}' has no indexed chunks.",
@@ -849,8 +940,10 @@ def create_app(
                 )["thread_id"]
             chat_store.add_message(thread_id, "user", req.question)
 
-            agent = rt.create_agent(cfg, store)
-            res = agent.ask(req.question, history=req.history)
+            agent = rt.create_agent(cfg, store, memory_store=mem_store)
+            res = agent.ask(
+                req.question, history=req.history, assistant_mode=a_mode
+            )
             sources = serialize_sources(res.retrieved_chunks)
             saved_msg = chat_store.add_message(
                 thread_id,
@@ -872,6 +965,7 @@ def create_app(
                     "thread_id": thread_id,
                     "model": cfg.llm_model,
                     "mode": res.mode,
+                    "assistant_mode": a_mode,
                     "source_count": len(sources),
                 },
             )
@@ -892,6 +986,7 @@ def create_app(
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         finally:
+            mem_store.close()
             chat_store.close()
             store.close()
 
@@ -906,12 +1001,16 @@ def create_app(
             rag_mode=req.rag_mode,
             think=req.think,
         )
+        a_mode = (req.assistant_mode or "rag").strip().lower()
+        if a_mode not in {"rag", "general", "analyst"}:
+            a_mode = "rag"
 
         def event_generator():
             store = rt.open_store(cfg, cfg.active_workspace)
             chat_store = rt.open_chat_store(cfg)
+            mem_store = rt.open_memory_store(cfg)
             try:
-                if store.total_chunks() == 0:
+                if a_mode == "rag" and store.total_chunks() == 0:
                     yield _sse_frame(
                         "error",
                         {
@@ -927,8 +1026,10 @@ def create_app(
                     )["thread_id"]
                 chat_store.add_message(thread_id, "user", req.question)
 
-                agent = rt.create_agent(cfg, store)
-                for ev in agent.ask_stream(req.question, history=req.history):
+                agent = rt.create_agent(cfg, store, memory_store=mem_store)
+                for ev in agent.ask_stream(
+                    req.question, history=req.history, assistant_mode=a_mode
+                ):
                     ev_type = ev["type"]
                     if ev_type == "done":
                         res = ev["result"]
@@ -967,6 +1068,7 @@ def create_app(
                                 "thread_id": thread_id,
                                 "model": cfg.llm_model,
                                 "mode": res.mode,
+                                "assistant_mode": a_mode,
                                 "source_count": len(sources),
                             },
                         )
@@ -979,6 +1081,7 @@ def create_app(
             except Exception as exc:
                 yield _sse_frame("error", {"detail": str(exc)})
             finally:
+                mem_store.close()
                 chat_store.close()
                 store.close()
 

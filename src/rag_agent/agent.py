@@ -36,6 +36,23 @@ Rules:
 2. Never guess or invent numbers, commands, versions, or policies.
 3. If the provided excerpts do not contain enough evidence to answer the question, state clearly that the information is not found in the indexed documents."""
 
+GENERAL_SYSTEM_PROMPT = """You are Nullis, a capable local-first AI assistant running privately on the user's machine.
+
+Rules:
+1. Help with brainstorming, writing, editing emails or reports, summarizing pasted text, explaining concepts, coding/debugging, and calculations cleanly and directly.
+2. Never refuse general requests just because no workspace documents are indexed.
+3. When exact calculations, stats, or data transformations are needed, use `run_python_calc` if available.
+4. Use `save_user_memory` only when the user asks you to remember a preference, role, tech stack, or recurring detail for future chats.
+5. When a visual comparison or trend chart helps (or when asked for a chart), output a fenced ```chart JSON block using schema: {"type":"bar|horizontal_bar|line|pie|donut","title":"...","labels":[...],"values":[...]}. Use `datasets:[{"label":"...","values":[...]}]` for multi-series."""
+
+ANALYST_SYSTEM_PROMPT = """You are Nullis Data Analyst, a local-first BI and spreadsheet analyst running privately on the user's machine.
+
+Rules:
+1. For workspace CSV/XLSX tables, inspect schemas via `list_documents` (check `duckdb_tables`) or `DESCRIBE <table>` and run exact SQL queries (`SELECT`, `WITH`, `GROUP BY`, `SUM`, `AVG`, `COUNT`) via `query_table`.
+2. Use `run_python_calc` for statistical modeling or multi-step derived metrics.
+3. Whenever results show trends, rankings, proportions, or comparisons, include a clean fenced ```chart JSON block right after your table/summary using schema: {"type":"bar|horizontal_bar|line|pie|donut","title":"...","labels":[...],"values":[...],"x_label":"...","y_label":"..."} (or `datasets:[{"label":"...","values":[...]}]`).
+4. Report exact numbers directly from SQL/Python tool output and never fabricate figures."""
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -203,6 +220,37 @@ TABLE_QUERY_TOOL: dict[str, Any] = {
     },
 }
 
+SAVE_MEMORY_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "save_user_memory",
+        "description": (
+            "Save a concise, persistent user preference, role, coding stack, or recurring "
+            "project detail into local memory.db for future conversations."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "Concise fact or preference to remember across sessions.",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Category: profile, preferences, stack, project, or general.",
+                    "default": "general",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Optional short key so updating the same topic replaces prior memory.",
+                    "default": "",
+                },
+            },
+            "required": ["content"],
+        },
+    },
+}
+
 
 @dataclass
 class AgentResult:
@@ -270,12 +318,14 @@ class RagAgent:
         embedder: OllamaEmbedder,
         reranker: HfReranker,
         provider: LLMProvider,
+        memory_store: Any | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.embedder = embedder
         self.reranker = reranker
         self.provider = provider
+        self.memory_store = memory_store
 
     def retrieve_with_stages(
         self, query: str, top_k: int | None = None
@@ -312,18 +362,64 @@ class RagAgent:
         caps = self.provider.get_capabilities(self.config.llm_model)
         return "agent" if caps.tools else "direct"
 
-    def _system_prompt(self, *, direct: bool = False) -> str:
-        base = DIRECT_SYSTEM_PROMPT if direct else SYSTEM_PROMPT
-        tmpl = get_template(
-            self.config.active_template,
-            license_key=self.config.license_key,
-        )
-        addendum = str(tmpl.get("system_prompt_addendum") or "").strip()
-        if addendum:
-            return f"{base}\n\n{addendum}"
-        return base
+    @staticmethod
+    def _normalize_assistant_mode(assistant_mode: str | None) -> str:
+        raw = (assistant_mode or "rag").strip().lower()
+        return raw if raw in {"rag", "general", "analyst"} else "rag"
 
-    def _active_tools(self) -> list[dict[str, Any]]:
+    def _system_prompt(
+        self, *, direct: bool = False, assistant_mode: str = "rag"
+    ) -> str:
+        mode = self._normalize_assistant_mode(assistant_mode)
+        if mode == "general":
+            prompt = GENERAL_SYSTEM_PROMPT
+        elif mode == "analyst":
+            prompt = ANALYST_SYSTEM_PROMPT
+        else:
+            base = DIRECT_SYSTEM_PROMPT if direct else SYSTEM_PROMPT
+            tmpl = get_template(
+                self.config.active_template,
+                license_key=self.config.license_key,
+            )
+            addendum = str(tmpl.get("system_prompt_addendum") or "").strip()
+            prompt = f"{base}\n\n{addendum}" if addendum else base
+
+        if self.memory_store is not None:
+            mem_block = str(self.memory_store.format_for_prompt() or "").strip()
+            if mem_block:
+                prompt = f"{prompt}\n\n{mem_block}"
+        return prompt
+
+    def _active_tools(self, assistant_mode: str = "rag") -> list[dict[str, Any]]:
+        mode = self._normalize_assistant_mode(assistant_mode)
+        if mode == "general":
+            tools: list[dict[str, Any]] = []
+            if self.config.enable_python_tool:
+                tools.append(PYTHON_TOOL)
+            if self.config.enable_web_search:
+                tools.append(WEB_SEARCH_TOOL)
+            if self.memory_store is not None:
+                tools.append(SAVE_MEMORY_TOOL)
+            return tools
+
+        if mode == "analyst":
+            tools = []
+            if self.store.total_chunks() > 0:
+                tools.extend(
+                    [t for t in TOOLS if t["function"]["name"] in {"list_documents", "search_documents"}]
+                )
+            else:
+                tools.extend([t for t in TOOLS if t["function"]["name"] == "list_documents"])
+            if list_workspace_tables(self.store):
+                tools.append(TABLE_QUERY_TOOL)
+            if self.config.enable_python_tool:
+                tools.append(PYTHON_TOOL)
+            if self.config.enable_web_search:
+                tools.append(WEB_SEARCH_TOOL)
+            if self.memory_store is not None:
+                tools.append(SAVE_MEMORY_TOOL)
+            return tools
+
         tools = list(TOOLS)
         if list_workspace_tables(self.store):
             tools.append(TABLE_QUERY_TOOL)
@@ -446,6 +542,20 @@ class RagAgent:
                 for i, h in enumerate(hits, start=1)
             ), 0.0
 
+        if name == "save_user_memory":
+            if self.memory_store is None:
+                return "Memory store is not available in this session.", 0.0
+            content = str(args.get("content", "")).strip()
+            category = str(args.get("category", "general")).strip()
+            key = str(args.get("key", "")).strip()
+            try:
+                saved = self.memory_store.add_memory(
+                    content, category=category, key=key, enabled=True
+                )
+            except ValueError as exc:
+                return f"Memory error: {exc}", 0.0
+            return json.dumps({"saved": saved}, indent=2), 0.0
+
         return f"Error: Unknown tool '{name}'.", 0.0
 
     def _build_direct_messages(
@@ -509,16 +619,80 @@ class RagAgent:
             provider=self.provider.name,
         )
 
+    def _build_non_rag_messages(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None,
+        *,
+        assistant_mode: str,
+    ) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": self._system_prompt(direct=True, assistant_mode=assistant_mode),
+            }
+        ]
+        if history:
+            messages.extend(history)
+        user_content = question
+        if assistant_mode == "analyst":
+            tables = list_workspace_tables(self.store)
+            if tables:
+                tbl_desc = ", ".join(t["table_name"] for t in tables)
+                user_content = (
+                    f"[Available workspace DuckDB tables: {tbl_desc}]\n\n{question}"
+                )
+        messages.append({"role": "user", "content": user_content})
+        return messages
+
+    def _ask_direct_non_rag(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        t0: float | None = None,
+        *,
+        assistant_mode: str = "general",
+    ) -> AgentResult:
+        start = t0 if t0 is not None else time.perf_counter()
+        messages = self._build_non_rag_messages(
+            question, history, assistant_mode=assistant_mode
+        )
+        resp = self.provider.chat(
+            self.config.llm_model,
+            messages,
+            tools=None,
+            temperature=self.config.temperature,
+            num_ctx=self.config.num_ctx,
+            think=self.config.think,
+        )
+        return AgentResult(
+            answer=resp.content,
+            thinking=resp.thinking,
+            tool_calls=[],
+            retrieved_chunks=[],
+            top_rerank_score=0.0,
+            latency_s=time.perf_counter() - start,
+            mode=assistant_mode,
+            provider=self.provider.name,
+        )
+
     def _ask_agent(
         self,
         question: str,
         history: list[dict[str, str]] | None = None,
         t0: float | None = None,
+        *,
+        assistant_mode: str = "rag",
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
-        self.store.validate_embed_compatibility(self.config.embed_model)
+        a_mode = self._normalize_assistant_mode(assistant_mode)
+        if a_mode == "rag" or (a_mode == "analyst" and self.store.total_chunks() > 0):
+            self.store.validate_embed_compatibility(self.config.embed_model)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt(direct=False)}
+            {
+                "role": "system",
+                "content": self._system_prompt(direct=False, assistant_mode=a_mode),
+            }
         ]
         if history:
             messages.extend(history)
@@ -531,12 +705,12 @@ class RagAgent:
         max_rerank_score = 0.0
         final_answer = ""
 
-        active_tools = self._active_tools()
+        active_tools = self._active_tools(assistant_mode=a_mode)
         for step in range(self.config.max_agent_steps):
             resp = self.provider.chat(
                 self.config.llm_model,
                 messages,
-                tools=active_tools,
+                tools=active_tools or None,
                 temperature=self.config.temperature,
                 num_ctx=self.config.num_ctx,
                 think=self.config.think,
@@ -581,16 +755,16 @@ class RagAgent:
                 )
 
         if not final_answer:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "Summarize your final answer now using only the retrieved evidence, "
-                        "with inline `[filename, p.X]` citations. If evidence is missing, "
-                        "state that it was not found in the indexed documents."
-                    ),
-                }
+            synth_prompt = (
+                "Summarize your final answer clearly using the gathered results and analysis."
+                if a_mode != "rag"
+                else (
+                    "Summarize your final answer now using only the retrieved evidence, "
+                    "with inline `[filename, p.X]` citations. If evidence is missing, "
+                    "state that it was not found in the indexed documents."
+                )
             )
+            messages.append({"role": "user", "content": synth_prompt})
             resp = self.provider.chat(
                 self.config.llm_model,
                 messages,
@@ -610,7 +784,7 @@ class RagAgent:
             retrieved_chunks=collected_chunks,
             top_rerank_score=max_rerank_score,
             latency_s=time.perf_counter() - start,
-            mode="agent",
+            mode=a_mode if a_mode != "rag" else "agent",
             provider=self.provider.name,
         )
 
@@ -619,15 +793,34 @@ class RagAgent:
         question: str,
         history: list[dict[str, str]] | None = None,
         log_trace: bool = True,
+        *,
+        assistant_mode: str = "rag",
     ) -> AgentResult:
-        """Run agentic RAG (or direct Hybrid+Rerank fallback if tools are unsupported)."""
+        """Run agentic RAG, Data Analyst, or General Assistant mode."""
         t0 = time.perf_counter()
-        mode = self._resolve_mode()
-        if mode == "direct":
+        a_mode = self._normalize_assistant_mode(assistant_mode)
+        exec_mode = self._resolve_mode()
+        if a_mode != "rag":
+            if exec_mode == "direct":
+                result = self._ask_direct_non_rag(
+                    question, history=history, t0=t0, assistant_mode=a_mode
+                )
+            else:
+                try:
+                    result = self._ask_agent(
+                        question, history=history, t0=t0, assistant_mode=a_mode
+                    )
+                except ToolUnsupportedError:
+                    result = self._ask_direct_non_rag(
+                        question, history=history, t0=t0, assistant_mode=a_mode
+                    )
+        elif exec_mode == "direct":
             result = self._ask_direct(question, history=history, t0=t0)
         else:
             try:
-                result = self._ask_agent(question, history=history, t0=t0)
+                result = self._ask_agent(
+                    question, history=history, t0=t0, assistant_mode="rag"
+                )
             except ToolUnsupportedError:
                 result = self._ask_direct(question, history=history, t0=t0)
 
@@ -705,19 +898,86 @@ class RagAgent:
         yield {"type": "sources", "sources": serialize_sources(hits)}
         yield {"type": "done", "result": result}
 
+    def _stream_direct_non_rag(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None,
+        t0: float,
+        *,
+        assistant_mode: str = "general",
+    ) -> Iterator[dict[str, Any]]:
+        yield {"type": "mode", "mode": assistant_mode}
+        messages = self._build_non_rag_messages(
+            question, history, assistant_mode=assistant_mode
+        )
+        yield {
+            "type": "status",
+            "stage": "generating",
+            "text": f"Generating response ({self.config.llm_model})...",
+        }
+        thinking_buf: list[str] = []
+        answer_buf: list[str] = []
+        thinking_notified = False
+        for chunk in self.provider.stream_chat(
+            self.config.llm_model,
+            messages,
+            tools=None,
+            temperature=self.config.temperature,
+            num_ctx=self.config.num_ctx,
+            think=self.config.think,
+        ):
+            if chunk.kind == "thinking":
+                if not thinking_notified:
+                    thinking_notified = True
+                    yield {"type": "status", "stage": "thinking", "text": "Thinking..."}
+                thinking_buf.append(chunk.text)
+                yield {"type": "thinking", "text": chunk.text}
+            elif chunk.kind == "token":
+                answer_buf.append(chunk.text)
+                yield {"type": "token", "text": chunk.text}
+
+        result = AgentResult(
+            answer="".join(answer_buf).strip(),
+            thinking="".join(thinking_buf).strip(),
+            tool_calls=[],
+            retrieved_chunks=[],
+            top_rerank_score=0.0,
+            latency_s=time.perf_counter() - t0,
+            mode=assistant_mode,
+            provider=self.provider.name,
+        )
+        yield {"type": "sources", "sources": []}
+        yield {"type": "done", "result": result}
+
     def ask_stream(
         self,
         question: str,
         history: list[dict[str, str]] | None = None,
         log_trace: bool = True,
+        *,
+        assistant_mode: str = "rag",
     ) -> Iterator[dict[str, Any]]:
         """Stream structured status, thinking, tool, and token events for UIs."""
         t0 = time.perf_counter()
-        self.store.validate_embed_compatibility(self.config.embed_model)
+        a_mode = self._normalize_assistant_mode(assistant_mode)
+        if a_mode == "rag" or (a_mode == "analyst" and self.store.total_chunks() > 0):
+            self.store.validate_embed_compatibility(self.config.embed_model)
         mode = self._resolve_mode()
 
-        if mode == "direct":
+        if a_mode != "rag" and mode == "direct":
             final_res: AgentResult | None = None
+            for ev in self._stream_direct_non_rag(
+                question, history, t0, assistant_mode=a_mode
+            ):
+                if ev["type"] == "done":
+                    final_res = ev["result"]
+                yield ev
+            if log_trace and final_res is not None:
+                self._append_trace(question, final_res)
+            return
+
+        if mode == "direct":
+            final_res = None
             for ev in self._stream_direct(question, history, t0):
                 if ev["type"] == "done":
                     final_res = ev["result"]
@@ -726,9 +986,12 @@ class RagAgent:
                 self._append_trace(question, final_res)
             return
 
-        yield {"type": "mode", "mode": "agent"}
+        yield {"type": "mode", "mode": a_mode if a_mode != "rag" else "agent"}
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt(direct=False)}
+            {
+                "role": "system",
+                "content": self._system_prompt(direct=False, assistant_mode=a_mode),
+            }
         ]
         if history:
             messages.extend(history)
@@ -742,6 +1005,7 @@ class RagAgent:
         final_answer = ""
 
         try:
+            active_tools = self._active_tools(assistant_mode=a_mode)
             for step in range(self.config.max_agent_steps):
                 yield {
                     "type": "status",
@@ -756,7 +1020,7 @@ class RagAgent:
                 for chunk in self.provider.stream_chat(
                     self.config.llm_model,
                     messages,
-                    tools=self._active_tools(),
+                    tools=active_tools or None,
                     temperature=self.config.temperature,
                     num_ctx=self.config.num_ctx,
                     think=self.config.think,
@@ -885,16 +1149,16 @@ class RagAgent:
                     "stage": "generating",
                     "text": f"Synthesizing final answer ({self.config.llm_model})...",
                 }
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Summarize your final answer now using only the retrieved evidence, "
-                            "with inline `[filename, p.X]` citations. If evidence is missing, "
-                            "state that it was not found in the indexed documents."
-                        ),
-                    }
+                synth_prompt = (
+                    "Summarize your final answer clearly using the gathered results and analysis."
+                    if a_mode != "rag"
+                    else (
+                        "Summarize your final answer now using only the retrieved evidence, "
+                        "with inline `[filename, p.X]` citations. If evidence is missing, "
+                        "state that it was not found in the indexed documents."
+                    )
                 )
+                messages.append({"role": "user", "content": synth_prompt})
                 step_thinking = []
                 step_tokens = []
                 for chunk in self.provider.stream_chat(
@@ -922,7 +1186,7 @@ class RagAgent:
                 retrieved_chunks=collected_chunks,
                 top_rerank_score=max_rerank_score,
                 latency_s=time.perf_counter() - t0,
-                mode="agent",
+                mode=a_mode if a_mode != "rag" else "agent",
                 provider=self.provider.name,
             )
             if log_trace:
@@ -932,7 +1196,12 @@ class RagAgent:
 
         except ToolUnsupportedError:
             final_res = None
-            for ev in self._stream_direct(question, history, t0):
+            stream_it = (
+                self._stream_direct_non_rag(question, history, t0, assistant_mode=a_mode)
+                if a_mode != "rag"
+                else self._stream_direct(question, history, t0)
+            )
+            for ev in stream_it:
                 if ev["type"] == "done":
                     final_res = ev["result"]
                 yield ev

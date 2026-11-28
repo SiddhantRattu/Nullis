@@ -9,11 +9,16 @@ async function loadSettingsAndHardware() {
       apiJson("/api/settings"),
     ]);
     const gpu = hw.gpus && hw.gpus[0];
+    const kv = hw.ollama_kv_cache || {};
+    const kvText = kv.auto_tuned
+      ? `Active (${esc(kv.kv_cache_type)} · max ${hw.guidance.safe_max_num_ctx} ctx)`
+      : `${kv.status === "partial" ? "Partial" : "Not tuned"} (cap ${hw.guidance.safe_max_num_ctx} ctx)`;
     $("hardware-summary").innerHTML = `
       <div class="hw-stat"><div class="label">CPU</div><div class="val">${hw.cpu.physical_cores}C / ${hw.cpu.logical_cores}T</div></div>
       <div class="hw-stat"><div class="label">System RAM</div><div class="val">${hw.ram.available_gb} / ${hw.ram.total_gb} GB free</div></div>
       <div class="hw-stat"><div class="label">GPU</div><div class="val">${gpu ? `${esc(gpu.name)} (${gpu.vram_total_gb} GB)` : "None detected"}</div></div>
       <div class="hw-stat"><div class="label">Recommended ONNX / Context</div><div class="val">${esc(hw.guidance.recommended_reranker_device)} · ctx=${hw.guidance.recommended_num_ctx}</div></div>
+      <div class="hw-stat"><div class="label">Ollama KV Cache</div><div class="val">${kvText}</div></div>
     `;
     $("hardware-tips").innerHTML = (hw.guidance.tips || [])
       .map((t) => `<li>• ${esc(t)}</li>`)

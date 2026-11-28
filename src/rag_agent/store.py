@@ -83,6 +83,13 @@ class HybridStore:
 
             CREATE INDEX IF NOT EXISTS idx_chunks_doc_chunk
             ON chunks (doc_id, chunk_index);
+
+            CREATE TABLE IF NOT EXISTS document_pages (
+                doc_id TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                page_sha256 TEXT NOT NULL,
+                PRIMARY KEY (doc_id, page)
+            );
             """
         )
         self.conn.commit()
@@ -159,6 +166,7 @@ class HybridStore:
             if self._vec_enabled:
                 self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
             self.conn.execute("DELETE FROM chunks")
+            self.conn.execute("DELETE FROM document_pages")
             self.conn.execute("DELETE FROM documents")
             self.conn.execute("DELETE FROM collection_meta")
         if self.emb_path.exists():
@@ -240,6 +248,73 @@ class HybridStore:
             "SELECT sha256 FROM documents WHERE doc_id = ?", (doc_id,)
         ).fetchone()
         return str(row["sha256"]) if row else None
+
+    def get_document_page_hashes(self, doc_id: str) -> dict[int, str]:
+        """Return mapping of 1-based page number -> stored per-page SHA-256 hash."""
+        rows = self.conn.execute(
+            "SELECT page, page_sha256 FROM document_pages WHERE doc_id = ?",
+            (doc_id,),
+        ).fetchall()
+        return {int(r["page"]): str(r["page_sha256"]) for r in rows}
+
+    def get_document_chunks_and_vectors_by_page(
+        self, doc_id: str
+    ) -> dict[int, list[tuple[ChunkRecord, np.ndarray]]]:
+        """Return stored (ChunkRecord, float32 vector) pairs grouped by 1-based page."""
+        if self._vec_enabled:
+            self._ensure_vec_migrated()
+
+        rows = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            FROM chunks
+            WHERE doc_id = ?
+            ORDER BY page ASC, chunk_index ASC
+            """,
+            (doc_id,),
+        ).fetchall()
+        if not rows:
+            return {}
+
+        vec_by_row: dict[int, np.ndarray] = {}
+        row_indices = [int(r["row_idx"]) for r in rows]
+        if self._vec_enabled and self._has_vec_table():
+            placeholders = ",".join("?" for _ in row_indices)
+            vrows = self.conn.execute(
+                f"SELECT row_idx, embedding FROM vec_chunks WHERE row_idx IN ({placeholders})",
+                tuple(row_indices),
+            ).fetchall()
+            for vr in vrows:
+                blob = vr["embedding"]
+                if blob:
+                    vec_by_row[int(vr["row_idx"])] = np.frombuffer(
+                        blob, dtype="<f4"
+                    ).copy()
+        else:
+            embs = self._load_embeddings()
+            if embs.ndim == 2 and embs.shape[0] > 0:
+                for idx in row_indices:
+                    if 0 <= idx < embs.shape[0]:
+                        vec_by_row[idx] = np.asarray(embs[idx], dtype=np.float32).copy()
+
+        grouped: dict[int, list[tuple[ChunkRecord, np.ndarray]]] = {}
+        for r in rows:
+            idx = int(r["row_idx"])
+            vec = vec_by_row.get(idx)
+            if vec is None:
+                continue
+            page = int(r["page"])
+            rec = ChunkRecord(
+                doc_id=str(r["doc_id"]),
+                filename=str(r["filename"]),
+                page=page,
+                section=str(r["section"]),
+                chunk_index=int(r["chunk_index"]),
+                text=str(r["text"]),
+                contextual_text=str(r["contextual_text"]),
+            )
+            grouped.setdefault(page, []).append((rec, vec))
+        return grouped
 
     def list_documents(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -400,6 +475,10 @@ class HybridStore:
                     tuple(found_ids),
                 )
                 self.conn.execute(
+                    f"DELETE FROM document_pages WHERE doc_id IN ({del_placeholders})",
+                    tuple(found_ids),
+                )
+                self.conn.execute(
                     f"DELETE FROM documents WHERE doc_id IN ({del_placeholders})",
                     tuple(found_ids),
                 )
@@ -410,6 +489,10 @@ class HybridStore:
 
         with self.conn:
             kept_emb = self._compact_without_docs(found_ids)
+            self.conn.execute(
+                f"DELETE FROM document_pages WHERE doc_id IN ({del_placeholders})",
+                tuple(found_ids),
+            )
             self.conn.execute(
                 f"DELETE FROM documents WHERE doc_id IN ({del_placeholders})",
                 tuple(found_ids),
@@ -428,6 +511,7 @@ class HybridStore:
         meta: DocumentMeta,
         chunks: list[ChunkRecord],
         embeddings: np.ndarray,
+        page_hashes: dict[int, str] | None = None,
     ) -> None:
         """Insert or replace a document's chunks and keep vectors synchronized."""
         if len(chunks) != len(embeddings):
@@ -514,6 +598,16 @@ class HybridStore:
                     ),
                 )
 
+                if page_hashes is not None:
+                    self.conn.execute(
+                        "DELETE FROM document_pages WHERE doc_id = ?", (meta.doc_id,)
+                    )
+                    if page_hashes:
+                        self.conn.executemany(
+                            "INSERT INTO document_pages (doc_id, page, page_sha256) VALUES (?, ?, ?)",
+                            [(meta.doc_id, int(p), str(h)) for p, h in page_hashes.items()],
+                        )
+
             self._invalidate_caches()
             return
 
@@ -577,6 +671,16 @@ class HybridStore:
                     meta.indexed_at,
                 ),
             )
+
+            if page_hashes is not None:
+                self.conn.execute(
+                    "DELETE FROM document_pages WHERE doc_id = ?", (meta.doc_id,)
+                )
+                if page_hashes:
+                    self.conn.executemany(
+                        "INSERT INTO document_pages (doc_id, page, page_sha256) VALUES (?, ?, ?)",
+                        [(meta.doc_id, int(p), str(h)) for p, h in page_hashes.items()],
+                    )
 
         if embeddings.size > 0:
             if existing_emb.size > 0:

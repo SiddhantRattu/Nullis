@@ -292,6 +292,153 @@ class TestPhase2Api(unittest.TestCase):
         finally:
             watcher.stop()
 
+    def test_hardware_kv_cache_auto_tuning_8gb_unlock(self) -> None:
+        from unittest.mock import patch
+        from rag_agent.server.hardware import inspect_hardware
+
+        fake_gpu = [{"name": "NVIDIA GeForce RTX 5060 Laptop GPU", "vram_total_gb": 7.96, "vram_used_gb": 0.5, "vram_free_gb": 7.46}]
+        with patch("rag_agent.server.hardware._query_nvidia_gpus", return_value=fake_gpu):
+            # 1. Unconfigured -> capped at 8192 to avoid CUDA crash 0xc0000409
+            hw_default = inspect_hardware(env={})
+            self.assertEqual(hw_default["guidance"]["vram_tier"], "mid_vram_8gb")
+            self.assertEqual(hw_default["guidance"]["recommended_num_ctx"], 8192)
+            self.assertEqual(hw_default["guidance"]["safe_max_num_ctx"], 8192)
+            self.assertFalse(hw_default["guidance"]["extended_context_unlocked"])
+            self.assertFalse(hw_default["ollama_kv_cache"]["auto_tuned"])
+            self.assertEqual(hw_default["ollama_kv_cache"]["status"], "not_configured")
+            self.assertTrue(any("0xc0000409" in t for t in hw_default["guidance"]["tips"]))
+
+            # 2. Partial env -> still capped at 8192
+            hw_partial = inspect_hardware(env={"OLLAMA_FLASH_ATTENTION": "1"})
+            self.assertEqual(hw_partial["ollama_kv_cache"]["status"], "partial")
+            self.assertFalse(hw_partial["guidance"]["extended_context_unlocked"])
+            self.assertEqual(hw_partial["guidance"]["safe_max_num_ctx"], 8192)
+
+            # 3. Tuned env (Flash Attention + q8_0 KV cache) -> unlocks 16K-32K cleanly
+            hw_tuned = inspect_hardware(
+                env={"OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
+            )
+            self.assertEqual(hw_tuned["ollama_kv_cache"]["status"], "active")
+            self.assertTrue(hw_tuned["ollama_kv_cache"]["auto_tuned"])
+            self.assertTrue(hw_tuned["guidance"]["extended_context_unlocked"])
+            self.assertEqual(hw_tuned["guidance"]["recommended_num_ctx"], 16384)
+            self.assertEqual(hw_tuned["guidance"]["safe_max_num_ctx"], 32768)
+
+            # 4. Also verify GET /api/hardware HTTP response with os.environ overrides
+            with patch.dict(
+                os.environ,
+                {"OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"},
+                clear=False,
+            ):
+                with TestClient(self.app) as client:
+                    r_hw = client.get("/api/hardware")
+                    self.assertEqual(r_hw.status_code, 200)
+                    payload = r_hw.json()
+                    self.assertTrue(payload["ollama_kv_cache"]["auto_tuned"])
+                    self.assertTrue(payload["guidance"]["extended_context_unlocked"])
+                    self.assertEqual(payload["guidance"]["safe_max_num_ctx"], 32768)
+
+    def test_delta_indexing_per_page_sha256_and_watchdog_skip(self) -> None:
+        import time
+        import pymupdf
+
+        class _CountingEmbedder:
+            def __init__(self) -> None:
+                self.inner = FakeEmbedder(dim=4)
+                self.embed_calls: list[list[str]] = []
+
+            def embed_documents(self, texts: list[str]):
+                self.embed_calls.append(list(texts))
+                return self.inner.embed_documents(texts)
+
+            def embed_query(self, text: str):
+                return self.inner.embed_query(text)
+
+        def _make_pdf(path: Path, page_texts: list[str]) -> None:
+            doc = pymupdf.open()
+            for txt in page_texts:
+                page = doc.new_page()
+                page.insert_text((72, 72), txt)
+            doc.save(path)
+            doc.close()
+
+        pdf_path = self.root / "manual.pdf"
+        _make_pdf(
+            pdf_path,
+            [
+                "Alpha retention SLA is 30 days.",
+                "Initial rate limit is 100 requests per second.",
+                "Omega backup window starts at 02:00 UTC.",
+            ],
+        )
+
+        cfg = RagConfig(
+            index_dir=self.root / "delta_idx",
+            logs_dir=self.root / "delta_logs",
+            embed_model="nomic-embed-text:latest",
+        )
+        embedder = _CountingEmbedder()
+        store = WorkspaceManager(cfg.index_dir).open_store("default")
+        try:
+            res1 = sync_paths([pdf_path], store, embedder, cfg)
+            self.assertEqual(res1.indexed, 1)
+            self.assertEqual(res1.pages_indexed, 3)
+            self.assertEqual(res1.pages_skipped, 0)
+            self.assertEqual(sum(len(c) for c in embedder.embed_calls), 3)
+
+            # Edit ONLY page 2 while keeping pages 1 and 3 identical
+            embedder.embed_calls.clear()
+            _make_pdf(
+                pdf_path,
+                [
+                    "Alpha retention SLA is 30 days.",
+                    "Updated rate limit is 250 requests per second.",
+                    "Omega backup window starts at 02:00 UTC.",
+                ],
+            )
+            res2 = sync_paths([pdf_path], store, embedder, cfg)
+            self.assertEqual(res2.indexed, 1)
+            self.assertEqual(res2.pages_indexed, 1)
+            self.assertEqual(res2.pages_skipped, 2)
+            # Only page 2's chunk should have been re-embedded
+            self.assertEqual(sum(len(c) for c in embedder.embed_calls), 1)
+            self.assertIn("250", embedder.embed_calls[0][0])
+
+            # All 3 pages must remain searchable in vector + keyword index
+            hits_p1 = store.dense_search(embedder.embed_query("Alpha retention SLA"), top_k=3)
+            hits_p2 = store.dense_search(embedder.embed_query("250 requests"), top_k=3)
+            hits_p3 = store.dense_search(embedder.embed_query("Omega backup"), top_k=3)
+            self.assertTrue(any("30 days" in h["text"] for h in hits_p1))
+            self.assertTrue(any("250 requests" in h["text"] for h in hits_p2))
+            self.assertTrue(any("02:00 UTC" in h["text"] for h in hits_p3))
+        finally:
+            store.close()
+
+        # Verify Watchdog SHA-256 pre-filter skips redundant unchanged events
+        watch_dir = self.root / "delta_watch"
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        note = watch_dir / "unchanged.md"
+        note.write_text("# Note\nStatic content.", encoding="utf-8")
+
+        callback_count = 0
+
+        def _noop_sync(_ws: str, _folders: list[Path]) -> dict:
+            nonlocal callback_count
+            callback_count += 1
+            return {"indexed": 1}
+
+        watcher = FolderWatcherManager(sync_callback=_noop_sync, debounce_seconds=0.1)
+        watcher.start({"default": [str(watch_dir)]})
+        try:
+            # Triggering modified event without content change must skip scheduling sync
+            watcher._schedule_sync("default", "modified", str(note))
+            time.sleep(0.25)
+            st = watcher.status()
+            self.assertEqual(st["skipped_events"], 1)
+            self.assertEqual(callback_count, 0)
+        finally:
+            watcher.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

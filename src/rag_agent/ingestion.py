@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
+import numpy as np
 import pymupdf
 import pymupdf4llm
 
@@ -169,6 +170,8 @@ class SyncResult:
     empty: int
     total_chunks: int
     ocr_warning: str | None = None
+    pages_indexed: int = 0
+    pages_skipped: int = 0
 
 
 def ocr_available() -> bool:
@@ -185,6 +188,22 @@ def compute_sha256(path: Path) -> str:
         for block in iter(lambda: f.read(65536), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def compute_page_sha256(
+    page_text: str,
+    *,
+    section_prefix: str = "Overview",
+    chunk_size_chars: int = 1600,
+    chunk_overlap_chars: int = 240,
+    enable_contextual_summaries: bool = False,
+) -> str:
+    """Compute a deterministic SHA-256 digest for one normalized page and its chunking context."""
+    payload = (
+        f"sec={section_prefix}|sz={chunk_size_chars}|ov={chunk_overlap_chars}"
+        f"|ctx={int(enable_contextual_summaries)}\n{page_text}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def discover_files(target: Path) -> list[Path]:
@@ -704,6 +723,19 @@ def _segment_page_by_headings(
         yield _current_section(), trailing
 
 
+def _advance_heading_stack(page_text: str, heading_stack: list[tuple[int, str]]) -> None:
+    """Update heading_stack across a skipped page so later pages keep exact section paths."""
+    for line in page_text.splitlines():
+        match = _HEADING_RE.match(line.strip())
+        if not match:
+            continue
+        level = len(match.group(1))
+        title = match.group(2).strip(" *`_")
+        while heading_stack and heading_stack[-1][0] >= level:
+            heading_stack.pop()
+        heading_stack.append((level, title))
+
+
 def parse_and_chunk_file(
     path: Path,
     chunk_size_chars: int = 1600,
@@ -817,36 +849,157 @@ def sync_paths(
     indexed = 0
     skipped = 0
     empty = 0
+    total_pages_indexed = 0
+    total_pages_skipped = 0
 
     for resolved_path in sorted(discovered_map.values()):
         sha256 = compute_sha256(resolved_path)
         doc_id = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:12]
-        if not force and store.get_document_sha256(doc_id) == sha256:
+        prev_file_sha = None if force else store.get_document_sha256(doc_id)
+        if prev_file_sha == sha256:
             skipped += 1
+            total_pages_skipped += len(store.get_document_page_hashes(doc_id))
             continue
 
-        meta, chunks = parse_and_chunk_file(
+        pages = extract_pages(
             resolved_path,
-            chunk_size_chars=config.chunk_size_chars,
-            chunk_overlap_chars=config.chunk_overlap_chars,
             enable_ocr=config.enable_ocr,
             ocr_engine=config.ocr_engine,
             ocr_model=config.ocr_model,
             enable_vision_parsing=config.enable_vision_parsing,
-            enable_contextual_summaries=config.enable_contextual_summaries,
             provider=provider,
             llm_model=config.llm_model,
         )
-        if not chunks:
+        if not pages:
             empty += 1
             continue
 
-        vectors = embedder.embed_documents([c.contextual_text for c in chunks])
+        stored_page_hashes = (
+            store.get_document_page_hashes(doc_id) if prev_file_sha is not None else {}
+        )
+        stored_by_page = (
+            store.get_document_chunks_and_vectors_by_page(doc_id)
+            if stored_page_hashes
+            else {}
+        )
+
+        doc_preview = "\n\n".join(text for _, text in pages)[:1500]
+        filename = resolved_path.name
+        heading_stack: list[tuple[int, str]] = []
+        new_page_hashes: dict[int, str] = {}
+        assembled: list[tuple[ChunkRecord, np.ndarray | None]] = []
+        pending_texts: list[str] = []
+
+        for page_num, page_text in pages:
+            incoming_section = (
+                " > ".join(title for _, title in heading_stack) if heading_stack else "Overview"
+            )
+            page_sha = compute_page_sha256(
+                page_text,
+                section_prefix=incoming_section,
+                chunk_size_chars=config.chunk_size_chars,
+                chunk_overlap_chars=config.chunk_overlap_chars,
+                enable_contextual_summaries=config.enable_contextual_summaries,
+            )
+            new_page_hashes[page_num] = page_sha
+
+            cached_pairs = (
+                stored_by_page.get(page_num)
+                if stored_page_hashes.get(page_num) == page_sha
+                else None
+            )
+            if cached_pairs:
+                for old_rec, old_vec in cached_pairs:
+                    reused = ChunkRecord(
+                        doc_id=doc_id,
+                        filename=filename,
+                        page=old_rec.page,
+                        section=old_rec.section,
+                        chunk_index=len(assembled),
+                        text=old_rec.text,
+                        contextual_text=old_rec.contextual_text,
+                    )
+                    assembled.append((reused, old_vec))
+                _advance_heading_stack(page_text, heading_stack)
+                total_pages_skipped += 1
+                continue
+
+            total_pages_indexed += 1
+            for section_path, blocks in _segment_page_by_headings(page_text, heading_stack):
+                packed = _pack_blocks_with_overlap(
+                    blocks, config.chunk_size_chars, config.chunk_overlap_chars
+                )
+                for text in packed:
+                    header = f"[Document: {filename} | Page: {page_num} | Section: {section_path}]"
+                    if config.enable_contextual_summaries and provider is not None:
+                        summary = _generate_chunk_context(
+                            filename,
+                            doc_preview,
+                            section_path,
+                            text,
+                            provider,
+                            config.llm_model,
+                        )
+                        contextual = (
+                            f"{header}\n[Context: {summary}]\n{text}"
+                            if summary
+                            else f"{header}\n{text}"
+                        )
+                    else:
+                        contextual = f"{header}\n{text}"
+
+                    rec = ChunkRecord(
+                        doc_id=doc_id,
+                        filename=filename,
+                        page=page_num,
+                        section=section_path,
+                        chunk_index=len(assembled),
+                        text=text,
+                        contextual_text=contextual,
+                    )
+                    assembled.append((rec, None))
+                    pending_texts.append(contextual)
+
+        if not assembled:
+            empty += 1
+            continue
+
+        all_chunks = [rec for rec, _ in assembled]
+        if pending_texts:
+            new_vectors = embedder.embed_documents(pending_texts)
+            new_idx = 0
+            ordered_vecs: list[np.ndarray] = []
+            for _, old_vec in assembled:
+                if old_vec is not None:
+                    ordered_vecs.append(np.asarray(old_vec, dtype=np.float32).reshape(-1))
+                else:
+                    ordered_vecs.append(np.asarray(new_vectors[new_idx], dtype=np.float32).reshape(-1))
+                    new_idx += 1
+            dims = {v.shape[0] for v in ordered_vecs}
+            if len(dims) != 1:
+                vectors = embedder.embed_documents([c.contextual_text for c in all_chunks])
+            else:
+                vectors = np.vstack(ordered_vecs).astype(np.float32, copy=False)
+        else:
+            vectors = np.vstack(
+                [np.asarray(vec, dtype=np.float32).reshape(-1) for _, vec in assembled if vec is not None]
+            ).astype(np.float32, copy=False)
+
         embed_dim = int(vectors.shape[1]) if vectors.ndim == 2 and vectors.shape[0] > 0 else 0
         if embed_dim > 0:
             store.validate_embed_compatibility(config.embed_model, embed_dim=embed_dim)
             store.record_embed_info(config.embed_model, embed_dim)
-        store.upsert_document(meta, chunks, vectors)
+
+        meta = DocumentMeta(
+            doc_id=doc_id,
+            filename=filename,
+            path=str(resolved_path),
+            sha256=sha256,
+            page_count=len(pages),
+            chunk_count=len(all_chunks),
+            indexed_at=datetime.now(timezone.utc).isoformat(),
+        )
+        store.upsert_document(meta, all_chunks, vectors, page_hashes=new_page_hashes)
         indexed += 1
 
     deleted = 0
@@ -869,4 +1022,6 @@ def sync_paths(
         empty=empty,
         total_chunks=store.total_chunks(),
         ocr_warning=ocr_warning,
+        pages_indexed=total_pages_indexed,
+        pages_skipped=total_pages_skipped,
     )

@@ -1,4 +1,4 @@
-"""Debounced Watchdog folder watcher for automatic workspace syncing."""
+"""Debounced Watchdog folder watcher with per-file SHA-256 delta pre-filtering."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any, Callable
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from rag_agent.ingestion import SUPPORTED_EXTENSIONS
+from rag_agent.ingestion import SUPPORTED_EXTENSIONS, compute_sha256, discover_files
 
 _IGNORED_PREFIXES = ("~$", ".")
 _IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".swp")
@@ -51,7 +51,7 @@ class _WorkspaceEventHandler(FileSystemEventHandler):
 
 
 class FolderWatcherManager:
-    """Manages Watchdog observers and debounced sync triggers across workspaces."""
+    """Manages Watchdog observers, SHA-256 delta filtering, and debounced workspace syncs."""
 
     def __init__(
         self,
@@ -63,10 +63,26 @@ class FolderWatcherManager:
         self._lock = threading.Lock()
         self._observer: Observer | None = None
         self._watched: dict[str, list[str]] = {}
+        self._file_hashes: dict[str, dict[str, str]] = {}
+        self._skipped_events = 0
         self._timers: dict[str, threading.Timer] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self._last_sync: dict[str, dict[str, Any]] = {}
         self._active = False
+
+    def _seed_hashes_unlocked(self) -> None:
+        seeded: dict[str, dict[str, str]] = {}
+        for ws, folders in self._watched.items():
+            ws_map: dict[str, str] = {}
+            for folder in folders:
+                for fpath in discover_files(Path(folder)):
+                    try:
+                        resolved = str(fpath.resolve())
+                        ws_map[resolved] = compute_sha256(fpath)
+                    except OSError:
+                        continue
+            seeded[ws] = ws_map
+        self._file_hashes = seeded
 
     def start(self, watched_folders: dict[str, list[str]]) -> None:
         with self._lock:
@@ -75,6 +91,7 @@ class FolderWatcherManager:
                 ws: [str(Path(f).resolve()) for f in folders if Path(f).exists()]
                 for ws, folders in watched_folders.items()
             }
+            self._seed_hashes_unlocked()
             has_targets = any(self._watched.values())
             if not has_targets:
                 self._active = False
@@ -108,14 +125,41 @@ class FolderWatcherManager:
 
     def _schedule_sync(self, workspace: str, event_type: str, file_path: str) -> None:
         with self._lock:
+            ws_hashes = self._file_hashes.setdefault(workspace, {})
+            skipped = False
+            try:
+                resolved_path = Path(file_path).resolve()
+                key = str(resolved_path)
+            except OSError:
+                resolved_path = Path(file_path)
+                key = file_path
+
+            if event_type == "deleted":
+                ws_hashes.pop(key, None)
+            elif resolved_path.is_file():
+                try:
+                    new_sha = compute_sha256(resolved_path)
+                    if ws_hashes.get(key) == new_sha:
+                        skipped = True
+                    else:
+                        ws_hashes[key] = new_sha
+                except OSError:
+                    # File may be transiently locked right after write; let sync retry cleanly
+                    pass
+
             self._recent_events.appendleft(
                 {
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "workspace": workspace,
                     "event_type": event_type,
                     "path": file_path,
+                    "skipped": skipped,
                 }
             )
+            if skipped:
+                self._skipped_events += 1
+                return
+
             prev = self._timers.pop(workspace, None)
             if prev is not None:
                 prev.cancel()
@@ -155,4 +199,6 @@ class FolderWatcherManager:
                 "watched_folders": dict(self._watched),
                 "recent_events": list(self._recent_events),
                 "last_sync": dict(self._last_sync),
+                "skipped_events": self._skipped_events,
+                "tracked_files": {ws: len(h) for ws, h in self._file_hashes.items()},
             }

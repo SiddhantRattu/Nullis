@@ -42,6 +42,8 @@ class HybridStore:
 
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
+        self._vec_enabled = self._try_load_sqlite_vec()
+        self.vector_backend = "sqlite-vec" if self._vec_enabled else "numpy"
         self._init_schema()
 
         self._embeddings: np.ndarray | None = None
@@ -115,6 +117,12 @@ class HybridStore:
         model = self.get_meta("embed_model")
         raw_dim = self.get_meta("embed_dim")
         dim = int(raw_dim) if raw_dim is not None else None
+        if dim is None and self._vec_enabled and self._has_vec_table():
+            row = self.conn.execute(
+                "SELECT length(embedding) AS nbytes FROM vec_chunks LIMIT 1"
+            ).fetchone()
+            if row and row["nbytes"]:
+                dim = int(row["nbytes"]) // 4
         if dim is None:
             emb = self._load_embeddings()
             if emb.ndim == 2 and emb.shape[0] > 0:
@@ -148,12 +156,84 @@ class HybridStore:
     def clear(self) -> None:
         """Remove all indexed documents, chunks, metadata, and embeddings."""
         with self.conn:
+            if self._vec_enabled:
+                self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
             self.conn.execute("DELETE FROM chunks")
             self.conn.execute("DELETE FROM documents")
             self.conn.execute("DELETE FROM collection_meta")
         if self.emb_path.exists():
             self.emb_path.unlink()
         self._invalidate_caches()
+
+    def _try_load_sqlite_vec(self) -> bool:
+        try:
+            import sqlite_vec
+
+            self.conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(self.conn)
+            finally:
+                try:
+                    self.conn.enable_load_extension(False)
+                except Exception:
+                    pass
+            self.conn.execute("SELECT vec_version()").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def _has_vec_table(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
+        ).fetchone()
+        return row is not None
+
+    def _ensure_vec_table(self, dim: int) -> None:
+        if not self._vec_enabled or dim <= 0 or self._has_vec_table():
+            return
+        self.conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
+            f"row_idx INTEGER PRIMARY KEY, embedding float[{int(dim)}] distance_metric=cosine)"
+        )
+
+    @staticmethod
+    def _serialize_vec(vec: np.ndarray) -> bytes:
+        arr = np.asarray(vec, dtype=np.float32)
+        if arr.ndim != 1:
+            arr = arr.reshape(-1)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0.0:
+            arr = arr / norm
+        return np.asarray(arr, dtype="<f4").tobytes()
+
+    def _ensure_vec_migrated(self) -> None:
+        """Backfill legacy embeddings.npy into sqlite-vec vec_chunks inside store.db."""
+        if not self._vec_enabled or self._has_vec_table() or not self.emb_path.exists():
+            return
+        embs = self._load_embeddings()
+        if embs.ndim != 2 or embs.shape[0] == 0:
+            return
+        rows = self.conn.execute("SELECT row_idx FROM chunks ORDER BY row_idx ASC").fetchall()
+        row_indices = [int(r["row_idx"]) for r in rows]
+        if not row_indices or any(idx < 0 or idx >= embs.shape[0] for idx in row_indices):
+            return
+
+        dim = int(embs.shape[1])
+        with self.conn:
+            self._ensure_vec_table(dim)
+            payload = [(idx, self._serialize_vec(embs[idx])) for idx in row_indices]
+            self.conn.executemany(
+                "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
+                payload,
+            )
+            if self.get_meta("embed_dim") is None:
+                self.set_meta("embed_dim", str(dim))
+
+        try:
+            self.emb_path.unlink()
+        except OSError:
+            pass
+        self._embeddings = None
 
     def get_document_sha256(self, doc_id: str) -> str | None:
         row = self.conn.execute(
@@ -188,6 +268,14 @@ class HybridStore:
     def _load_embeddings(self) -> np.ndarray:
         if self._embeddings is not None:
             return self._embeddings
+        if self._vec_enabled and self._has_vec_table():
+            rows = self.conn.execute(
+                "SELECT embedding FROM vec_chunks ORDER BY row_idx ASC"
+            ).fetchall()
+            if rows:
+                vecs = [np.frombuffer(r["embedding"], dtype="<f4").copy() for r in rows]
+                self._embeddings = np.vstack(vecs).astype(np.float32, copy=False)
+                return self._embeddings
         if self.emb_path.exists():
             arr = np.load(self.emb_path)
             self._embeddings = arr.astype(np.float32, copy=False)
@@ -277,10 +365,13 @@ class HybridStore:
         return kept_emb
 
     def delete_documents(self, doc_ids: list[str]) -> int:
-        """Delete documents and compact chunks + embeddings.npy atomically."""
+        """Delete documents and their chunks/vectors atomically."""
         targets = {d for d in doc_ids if d}
         if not targets:
             return 0
+
+        if self._vec_enabled:
+            self._ensure_vec_migrated()
 
         placeholders = ",".join("?" for _ in targets)
         existing_docs = self.conn.execute(
@@ -291,9 +382,34 @@ class HybridStore:
         if not found_ids:
             return 0
 
+        del_placeholders = ",".join("?" for _ in found_ids)
+        if self._vec_enabled:
+            with self.conn:
+                if self._has_vec_table():
+                    old_rows = self.conn.execute(
+                        f"SELECT row_idx FROM chunks WHERE doc_id IN ({del_placeholders})",
+                        tuple(found_ids),
+                    ).fetchall()
+                    if old_rows:
+                        self.conn.executemany(
+                            "DELETE FROM vec_chunks WHERE row_idx = ?",
+                            [(int(r["row_idx"]),) for r in old_rows],
+                        )
+                self.conn.execute(
+                    f"DELETE FROM chunks WHERE doc_id IN ({del_placeholders})",
+                    tuple(found_ids),
+                )
+                self.conn.execute(
+                    f"DELETE FROM documents WHERE doc_id IN ({del_placeholders})",
+                    tuple(found_ids),
+                )
+                if self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0:
+                    self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+            self._invalidate_caches()
+            return len(found_ids)
+
         with self.conn:
             kept_emb = self._compact_without_docs(found_ids)
-            del_placeholders = ",".join("?" for _ in found_ids)
             self.conn.execute(
                 f"DELETE FROM documents WHERE doc_id IN ({del_placeholders})",
                 tuple(found_ids),
@@ -313,11 +429,93 @@ class HybridStore:
         chunks: list[ChunkRecord],
         embeddings: np.ndarray,
     ) -> None:
-        """Insert or replace a document's chunks and keep row_idx aligned with embeddings.npy."""
+        """Insert or replace a document's chunks and keep vectors synchronized."""
         if len(chunks) != len(embeddings):
             raise ValueError(
                 f"Chunk count ({len(chunks)}) != embedding count ({len(embeddings)})"
             )
+
+        if self._vec_enabled:
+            self._ensure_vec_migrated()
+            dim = (
+                int(embeddings.shape[1])
+                if embeddings.ndim == 2 and embeddings.shape[0] > 0
+                else 0
+            )
+            old_rows = self.conn.execute(
+                "SELECT row_idx FROM chunks WHERE doc_id = ?", (meta.doc_id,)
+            ).fetchall()
+
+            with self.conn:
+                if old_rows:
+                    if self._has_vec_table():
+                        self.conn.executemany(
+                            "DELETE FROM vec_chunks WHERE row_idx = ?",
+                            [(int(r["row_idx"]),) for r in old_rows],
+                        )
+                    self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (meta.doc_id,))
+
+                row = self.conn.execute(
+                    "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
+                ).fetchone()
+                base_idx = int(row["m"]) + 1
+
+                for offset, chunk in enumerate(chunks):
+                    self.conn.execute(
+                        """
+                        INSERT INTO chunks (
+                            row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            base_idx + offset,
+                            chunk.doc_id,
+                            chunk.filename,
+                            chunk.page,
+                            chunk.section,
+                            chunk.chunk_index,
+                            chunk.text,
+                            chunk.contextual_text,
+                        ),
+                    )
+
+                if dim > 0 and chunks:
+                    self._ensure_vec_table(dim)
+                    vec_rows = [
+                        (base_idx + offset, self._serialize_vec(embeddings[offset]))
+                        for offset in range(len(chunks))
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
+                        vec_rows,
+                    )
+
+                self.conn.execute(
+                    """
+                    INSERT INTO documents (
+                        doc_id, filename, path, sha256, page_count, chunk_count, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(doc_id) DO UPDATE SET
+                        filename = excluded.filename,
+                        path = excluded.path,
+                        sha256 = excluded.sha256,
+                        page_count = excluded.page_count,
+                        chunk_count = excluded.chunk_count,
+                        indexed_at = excluded.indexed_at
+                    """,
+                    (
+                        meta.doc_id,
+                        meta.filename,
+                        meta.path,
+                        meta.sha256,
+                        meta.page_count,
+                        meta.chunk_count,
+                        meta.indexed_at,
+                    ),
+                )
+
+            self._invalidate_caches()
+            return
 
         existing_emb = self._load_embeddings()
         old_rows = self.conn.execute(
@@ -395,9 +593,41 @@ class HybridStore:
         self._invalidate_caches()
 
     def dense_search(self, query_vec: np.ndarray, top_k: int) -> list[dict[str, Any]]:
-        """Cosine similarity search over L2-normalized embeddings."""
+        """Cosine similarity search via sqlite-vec (fallback to L2-normalized NumPy)."""
+        if top_k <= 0:
+            return []
+
+        if self._vec_enabled:
+            self._ensure_vec_migrated()
+            if not self._has_vec_table():
+                return []
+            total = self.total_chunks()
+            if total == 0:
+                return []
+            k = min(int(top_k), total)
+            q_bytes = self._serialize_vec(query_vec)
+            rows = self.conn.execute(
+                """
+                SELECT row_idx, distance
+                FROM vec_chunks
+                WHERE embedding MATCH ?
+                  AND k = ?
+                ORDER BY distance ASC
+                """,
+                (q_bytes, k),
+            ).fetchall()
+            results: list[dict[str, Any]] = []
+            for rank, row in enumerate(rows, start=1):
+                chunk = self._get_chunk_by_row(int(row["row_idx"]))
+                if chunk is None:
+                    continue
+                chunk["dense_score"] = float(1.0 - float(row["distance"]))
+                chunk["dense_rank"] = rank
+                results.append(chunk)
+            return results
+
         emb = self._load_embeddings()
-        if emb.size == 0 or top_k <= 0:
+        if emb.size == 0:
             return []
 
         scores = emb @ query_vec.astype(np.float32, copy=False)
@@ -408,7 +638,7 @@ class HybridStore:
             part = np.argpartition(-scores, k - 1)[:k]
             top_indices = part[np.argsort(-scores[part])]
 
-        results: list[dict[str, Any]] = []
+        results = []
         for rank, idx in enumerate(top_indices, start=1):
             chunk = self._get_chunk_by_row(int(idx))
             if chunk is None:

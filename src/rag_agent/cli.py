@@ -16,7 +16,7 @@ from rag_agent import __version__
 from rag_agent.agent import RagAgent
 from rag_agent.chat_store import ChatStore
 from rag_agent.config import RagConfig
-from rag_agent.embeddings import OllamaEmbedder
+from rag_agent.embeddings import create_embedder
 from rag_agent.enterprise import (
     AuditLog,
     export_audit_log_report,
@@ -76,7 +76,7 @@ def _build_runtime(
     no_think: bool = False,
     reranker_device: str | None = None,
     ocr: bool | None = None,
-) -> tuple[RagConfig, WorkspaceManager, HybridStore, OllamaEmbedder, HfReranker, RagAgent]:
+) -> tuple[RagConfig, WorkspaceManager, HybridStore, Any, HfReranker, RagAgent]:
     cfg = RagConfig.load(
         active_workspace=normalize_workspace_name(workspace) if workspace else None,
         provider=provider,
@@ -90,7 +90,7 @@ def _build_runtime(
 
     ws_mgr = WorkspaceManager(cfg.index_dir)
     store = ws_mgr.open_store(cfg.active_workspace)
-    embedder = OllamaEmbedder(cfg)
+    embedder = create_embedder(cfg)
     reranker = HfReranker(cfg)
     llm_provider = create_provider(cfg)
     agent = RagAgent(cfg, store, embedder, reranker, llm_provider)
@@ -133,10 +133,14 @@ def status(
         table.add_row("OpenAI Base URL", cfg.openai_base_url)
     table.add_row("LLM Model", cfg.llm_model)
     table.add_row("RAG Mode", cfg.rag_mode)
+    table.add_row("Embedding Provider", f"{cfg.embed_provider} (device={cfg.embed_device})")
     table.add_row("Embedding Model", cfg.embed_model)
     if stored_embed:
         table.add_row("Workspace Index Embed", f"{stored_embed} (dim={stored_dim})")
+    table.add_row("Vector Backend", store.vector_backend)
     table.add_row("HF Reranker", f"{cfg.reranker_model} (device={cfg.reranker_device})")
+    ocr_desc = cfg.ocr_model if cfg.ocr_engine == "ollama" else "rapidocr-onnxruntime"
+    table.add_row("OCR Engine", f"{cfg.ocr_engine} ({ocr_desc})")
     table.add_row("Context / Temp / Think / OCR", f"{cfg.num_ctx} / {cfg.temperature} / {cfg.think} / {cfg.enable_ocr}")
     table.add_row("Watched Folders", ", ".join(watched) if watched else "(none)")
     console.print(table)
@@ -246,10 +250,14 @@ def ingest(
     cfg.ensure_dirs()
     ws_mgr = WorkspaceManager(cfg.index_dir)
     store = ws_mgr.open_store(cfg.active_workspace)
-    embedder = OllamaEmbedder(cfg)
+    embedder = create_embedder(cfg)
     llm_provider = (
         create_provider(cfg)
-        if (cfg.enable_vision_parsing or cfg.enable_contextual_summaries)
+        if (
+            cfg.enable_vision_parsing
+            or cfg.enable_contextual_summaries
+            or (cfg.enable_ocr and cfg.ocr_engine == "ollama")
+        )
         else None
     )
 
@@ -324,10 +332,14 @@ def sync(
 
     ws_mgr = WorkspaceManager(cfg.index_dir)
     store = ws_mgr.open_store(cfg.active_workspace)
-    embedder = OllamaEmbedder(cfg)
+    embedder = create_embedder(cfg)
     llm_provider = (
         create_provider(cfg)
-        if (cfg.enable_vision_parsing or cfg.enable_contextual_summaries)
+        if (
+            cfg.enable_vision_parsing
+            or cfg.enable_contextual_summaries
+            or (cfg.enable_ocr and cfg.ocr_engine == "ollama")
+        )
         else None
     )
     try:

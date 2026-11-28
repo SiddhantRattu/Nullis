@@ -22,7 +22,121 @@ if TYPE_CHECKING:
 
 SUPPORTED_EXTENSIONS = {".pdf", ".md", ".txt", ".docx", ".pptx", ".xlsx", ".csv"}
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+$")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+OCR_PRESETS: dict[str, dict[str, str]] = {
+    "rapidocr": {
+        "engine": "rapidocr",
+        "model": "rapidocr-onnxruntime",
+        "label": "RapidOCR (CPU · Zero VRAM)",
+        "postprocess": "none",
+        "prompt": "",
+    },
+    "ibm/granite-docling:258m": {
+        "engine": "ollama",
+        "model": "ibm/granite-docling:258m",
+        "label": "Granite Docling 258M (Layout & Complex Tables)",
+        "postprocess": "doctags",
+        "prompt": "Convert this page to docling.",
+    },
+    "glm-ocr": {
+        "engine": "ollama",
+        "model": "glm-ocr",
+        "label": "GLM-OCR (Invoices, Forms & Tables)",
+        "postprocess": "markdown",
+        "prompt": (
+            "Extract all text, key-value fields, and tables from this page into clean "
+            "GitHub-flavored Markdown tables using | delimiters. Preserve every number, "
+            "date, code, and label verbatim."
+        ),
+    },
+}
+
+
+def resolve_ocr_preset(ocr_engine: str, ocr_model: str) -> dict[str, str]:
+    """Resolve configured OCR engine + model to a structured OCR preset."""
+    engine = ocr_engine.strip().lower()
+    if engine == "rapidocr":
+        return dict(OCR_PRESETS["rapidocr"])
+
+    cleaned = ocr_model.strip() or "ibm/granite-docling:258m"
+    if cleaned in OCR_PRESETS:
+        return dict(OCR_PRESETS[cleaned])
+
+    low = cleaned.lower()
+    if "granite-docling" in low:
+        preset = dict(OCR_PRESETS["ibm/granite-docling:258m"])
+        preset["model"] = cleaned
+        return preset
+    if "glm-ocr" in low:
+        preset = dict(OCR_PRESETS["glm-ocr"])
+        preset["model"] = cleaned
+        return preset
+
+    return {
+        "engine": "ollama",
+        "model": cleaned,
+        "label": f"Ollama OCR ({cleaned})",
+        "postprocess": "markdown",
+        "prompt": OCR_PRESETS["glm-ocr"]["prompt"],
+    }
+
+
+def doctags_to_markdown(raw: str) -> str:
+    """Convert DocTags XML/OTSL output from granite-docling into clean Markdown."""
+    if not any(
+        marker in raw
+        for marker in ("<doctag>", "<otsl>", "<fcel>", "<ched>", "<section_header", "<title>")
+    ):
+        return raw.strip()
+
+    cleaned = re.sub(r"<loc_\d+>", "", raw)
+
+    def _convert_otsl(match: re.Match[str]) -> str:
+        body = match.group(1)
+        rows: list[list[str]] = []
+        for row_raw in body.split("<nl>"):
+            cells = [
+                re.sub(r"\s+", " ", val).strip()
+                for val in re.findall(r"<(?:ched|rhed|fcel|ecel)>\s*([^<]*)", row_raw)
+            ]
+            if any(c != "" for c in cells) or "<ecel>" in row_raw:
+                rows.append(cells)
+        md_tbl = _rows_to_markdown_table(rows)
+        return f"\n\n{md_tbl}\n\n" if md_tbl else "\n"
+
+    cleaned = re.sub(r"<otsl>(.*?)</otsl>", _convert_otsl, cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<title>(.*?)</title>", r"\n# \1\n\n", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(
+        r"<section_header_level_1>(.*?)</section_header_level_1>",
+        r"\n# \1\n\n",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<section_header_level_2>(.*?)</section_header_level_2>",
+        r"\n## \1\n\n",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<section_header_level_3>(.*?)</section_header_level_3>",
+        r"\n### \1\n\n",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<section_header>(.*?)</section_header>",
+        r"\n## \1\n\n",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(r"<list_item>(.*?)</list_item>", r"\n- \1", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"</?(?:doctag|text|caption|page_header|page_footer|otsl|nl)>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 @dataclass
@@ -182,6 +296,32 @@ def _extract_pptx(path: Path) -> list[tuple[int, str]]:
     return pages
 
 
+def _is_markdown_table(block: str) -> bool:
+    """Return True if block is a pipe-delimited Markdown table with a separator line."""
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    return (
+        lines[0].startswith("|")
+        and lines[0].endswith("|")
+        and _MD_TABLE_SEP_RE.match(lines[1]) is not None
+    )
+
+
+def _build_tabular_summary(rows: list[list[str]]) -> str:
+    """Build a deterministic schema header so small LLMs never have to count columns."""
+    headers = [str(c).replace("\n", " ").strip() for c in rows[0]]
+    col_count = len(headers)
+    data_row_count = max(0, len(rows) - 1)
+    numbered = " | ".join(
+        f"{idx}. {h or f'col_{idx}'}" for idx, h in enumerate(headers, start=1)
+    )
+    return (
+        f"Dataset Summary: {col_count} columns, {data_row_count} data rows.\n"
+        f"Columns ({col_count} total): {numbered}"
+    )
+
+
 def _extract_xlsx(path: Path) -> list[tuple[int, str]]:
     from openpyxl import load_workbook
 
@@ -197,8 +337,9 @@ def _extract_xlsx(path: Path) -> list[tuple[int, str]]:
                     rows.append(cells)
             if not rows:
                 continue
+            summary = _build_tabular_summary(rows)
             md_tbl = _rows_to_markdown_table(rows)
-            pages.append((idx, f"# Sheet: {sheet_name}\n\n{md_tbl}"))
+            pages.append((idx, f"# Sheet: {sheet_name}\n\n{summary}\n\n{md_tbl}"))
     finally:
         wb.close()
     return pages
@@ -213,8 +354,9 @@ def _extract_csv(path: Path) -> list[tuple[int, str]]:
     ]
     if not rows:
         return []
+    summary = _build_tabular_summary(rows)
     md_tbl = _rows_to_markdown_table(rows)
-    return [(1, f"# {path.stem}\n\n{md_tbl}")]
+    return [(1, f"# {path.stem}\n\n{summary}\n\n{md_tbl}")]
 
 
 def _describe_pdf_visuals(
@@ -317,10 +459,61 @@ def _generate_chunk_context(
         return ""
 
 
+def _ocr_pdf_with_ollama(
+    path: Path,
+    existing_pages: list[tuple[int, str]],
+    provider: LLMProvider,
+    ocr_model: str,
+) -> list[tuple[int, str]]:
+    """Run dedicated Ollama OCR (e.g. granite-docling or glm-ocr) across rendered PDF pages."""
+    preset = resolve_ocr_preset("ollama", ocr_model)
+    existing_map = dict(existing_pages)
+    doc = pymupdf.open(str(path))
+    pages: list[tuple[int, str]] = []
+    try:
+        for page_num in range(1, len(doc) + 1):
+            page = doc[page_num - 1]
+            ocr_md = ""
+            try:
+                png_bytes = page.get_pixmap(dpi=150).tobytes("png")
+                resp = provider.chat(
+                    preset["model"],
+                    [
+                        {
+                            "role": "user",
+                            "content": preset["prompt"],
+                            "images": [png_bytes],
+                        }
+                    ],
+                    tools=None,
+                    temperature=0.0,
+                    num_ctx=4096,
+                    think=False,
+                )
+                raw_out = resp.content.strip()
+                ocr_md = (
+                    doctags_to_markdown(raw_out)
+                    if preset["postprocess"] == "doctags"
+                    else raw_out
+                )
+            except Exception:
+                ocr_md = ""
+
+            if ocr_md:
+                pages.append((page_num, ocr_md))
+            elif existing_map.get(page_num):
+                pages.append((page_num, existing_map[page_num]))
+    finally:
+        doc.close()
+    return pages
+
+
 def extract_pages(
     path: Path,
     enable_ocr: bool = False,
     *,
+    ocr_engine: str = "rapidocr",
+    ocr_model: str = "ibm/granite-docling:258m",
     enable_vision_parsing: bool = False,
     provider: LLMProvider | None = None,
     llm_model: str = "qwen3.5:4b",
@@ -328,14 +521,18 @@ def extract_pages(
     """Extract clean Markdown text per 1-based page across supported file formats."""
     suffix = path.suffix.lower()
     if suffix == ".pdf":
+        norm_ocr_engine = ocr_engine.strip().lower()
+        use_rapidocr = bool(enable_ocr and norm_ocr_engine == "rapidocr")
         raw_pages = pymupdf4llm.to_markdown(
-            str(path), page_chunks=True, use_ocr=enable_ocr
+            str(path), page_chunks=True, use_ocr=use_rapidocr
         )
         pages: list[tuple[int, str]] = []
         for idx, page_obj in enumerate(raw_pages, start=1):
             text = (page_obj.get("text") or "").strip()
             if text:
                 pages.append((idx, text))
+        if enable_ocr and norm_ocr_engine == "ollama" and provider is not None:
+            pages = _ocr_pdf_with_ollama(path, pages, provider, ocr_model)
         if enable_vision_parsing and provider is not None:
             pages = _describe_pdf_visuals(path, pages, provider, llm_model)
         return pages
@@ -353,10 +550,41 @@ def extract_pages(
     return [(1, content)] if content else []
 
 
+def _split_markdown_table(block: str, max_chars: int) -> list[str]:
+    """Split a Markdown table on row boundaries while repeating the header in each chunk."""
+    lines = [line for line in block.splitlines() if line.strip()]
+    if len(lines) <= 3:
+        return [block]
+
+    header_block = f"{lines[0]}\n{lines[1]}"
+    data_lines = lines[2:]
+    chunks: list[str] = []
+    current_rows: list[str] = []
+    current_len = len(header_block)
+
+    for row_line in data_lines:
+        row_cost = 1 + len(row_line)
+        if current_rows and current_len + row_cost > max_chars:
+            chunks.append(header_block + "\n" + "\n".join(current_rows))
+            current_rows = [row_line]
+            current_len = len(header_block) + row_cost
+        else:
+            current_rows.append(row_line)
+            current_len += row_cost
+
+    if current_rows:
+        chunks.append(header_block + "\n" + "\n".join(current_rows))
+
+    return chunks or [block]
+
+
 def _split_oversized_block(block: str, max_chars: int) -> list[str]:
-    """Split a block larger than max_chars on sentence then whitespace boundaries."""
+    """Split a block larger than max_chars on row, sentence, or whitespace boundaries."""
     if len(block) <= max_chars:
         return [block]
+
+    if _is_markdown_table(block):
+        return _split_markdown_table(block, max_chars)
 
     sentences = _SENTENCE_SPLIT_RE.split(block)
     pieces: list[str] = []
@@ -400,7 +628,7 @@ def _pack_blocks_with_overlap(
     chunk_size_chars: int,
     chunk_overlap_chars: int,
 ) -> list[str]:
-    """Pack paragraph blocks into chunks with tail overlap."""
+    """Pack paragraph blocks into chunks with tail overlap (skipped for self-contained tables)."""
     expanded: list[str] = []
     for block in blocks:
         expanded.extend(_split_oversized_block(block, chunk_size_chars))
@@ -417,7 +645,7 @@ def _pack_blocks_with_overlap(
             if chunk_text:
                 chunks.append(chunk_text)
 
-            if chunk_overlap_chars > 0 and chunk_text:
+            if chunk_overlap_chars > 0 and chunk_text and not _is_markdown_table(part):
                 tail = chunk_text[-chunk_overlap_chars:].lstrip()
                 if len(chunk_text) > chunk_overlap_chars and " " in tail:
                     tail = tail.split(" ", 1)[1].lstrip()
@@ -482,6 +710,8 @@ def parse_and_chunk_file(
     chunk_overlap_chars: int = 240,
     enable_ocr: bool = False,
     *,
+    ocr_engine: str = "rapidocr",
+    ocr_model: str = "ibm/granite-docling:258m",
     enable_vision_parsing: bool = False,
     enable_contextual_summaries: bool = False,
     provider: LLMProvider | None = None,
@@ -495,6 +725,8 @@ def parse_and_chunk_file(
     pages = extract_pages(
         resolved,
         enable_ocr=enable_ocr,
+        ocr_engine=ocr_engine,
+        ocr_model=ocr_model,
         enable_vision_parsing=enable_vision_parsing,
         provider=provider,
         llm_model=llm_model,
@@ -563,11 +795,16 @@ def sync_paths(
         store.validate_embed_compatibility(config.embed_model)
 
     ocr_warning: str | None = None
-    if config.enable_ocr and not ocr_available():
-        ocr_warning = (
-            "OCR requested (`enable_ocr=True`) but `rapidocr-onnxruntime` is not installed. "
-            "Scanned image PDFs may yield empty text until `rapidocr-onnxruntime` is installed."
-        )
+    if config.enable_ocr:
+        if config.ocr_engine == "rapidocr" and not ocr_available():
+            ocr_warning = (
+                "OCR requested (`enable_ocr=True`) but `rapidocr-onnxruntime` is not installed. "
+                "Scanned image PDFs may yield empty text until `rapidocr-onnxruntime` is installed."
+            )
+        elif config.ocr_engine == "ollama" and provider is None:
+            ocr_warning = (
+                f"Ollama OCR requested (`ocr_model={config.ocr_model}`), but no LLM provider instance was supplied."
+            )
 
     discovered_map: dict[Path, Path] = {}
     dir_roots: list[Path] = []
@@ -593,6 +830,8 @@ def sync_paths(
             chunk_size_chars=config.chunk_size_chars,
             chunk_overlap_chars=config.chunk_overlap_chars,
             enable_ocr=config.enable_ocr,
+            ocr_engine=config.ocr_engine,
+            ocr_model=config.ocr_model,
             enable_vision_parsing=config.enable_vision_parsing,
             enable_contextual_summaries=config.enable_contextual_summaries,
             provider=provider,

@@ -2,6 +2,16 @@
 
 All notable changes to **Nullis** are documented in this file.
 
+## [Unreleased]
+
+### Added & Improved
+* **Read-Only Embedded DuckDB SQL Tool (`duckdb_tool.py`, `query_table`):** Automatically registers workspace `.csv`, `.xlsx`, and `.xlsm` files into in-memory DuckDB and attaches `duckdb_tables` hints in `list_documents`. Enforces single-statement read-only SQL validation (`SELECT`, `WITH`, `DESCRIBE`, `SHOW`, `SUMMARIZE`, `EXPLAIN`), blocks mutating DDL/DML and file-scan functions, locks sessions (`SET enable_external_access = false`, `SET lock_configuration = true`), enforces `5.0`s interrupt timeouts, and caps output rows (`default=100`, `max=500`).
+* **Single-File Embedded `sqlite-vec` Vector Storage (`store.py`):** Stores L2-normalized `<f4` chunk embeddings inside `vec_chunks` (`vec0`, cosine distance) inside each workspace's `store.db` with O(k) document deletion, automatic migration from legacy `embeddings.npy`, empty-table cleanup on full delete, `/api/health` + `status` reporting of `vector_backend`, and automatic NumPy fallback when extension loading is unavailable.
+* **Zero-VRAM-Swap CPU Pure-ONNX Embeddings (`embeddings.py`):** Added `OnnxEmbedder` (`embed_provider="onnx"`) with INT8/quantized presets (`nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-300m-ONNX`, `onnx-community/Qwen3-Embedding-0.6B-ONNX`, `Xenova/bge-base-en-v1.5`) running on CPU `onnxruntime` + `tokenizers` so chat LLMs stay pinned in GPU VRAM.
+* **Next-Gen Local Ollama OCR Presets (`ingestion.py`):** Added native Ollama OCR presets alongside CPU `rapidocr`: `ibm/granite-docling:258m` (with `doctags_to_markdown()` for OTSL tables and multi-column layouts) and `glm-ocr` (for invoices, receipts, and structured forms).
+* **Deterministic CSV/XLSX Schema Summaries & Row-Aligned Chunking (`ingestion.py`):** Prepends exact `Dataset Summary` row/column counts and non-null counts before emitting row-aligned record chunks for `.csv` and `.xlsx` files.
+* **True Open-Core Separation & Headless Linux CI Fixes:** Separated public Community templates (`general`, `engineering`) from commercial `Nullis-Pro` (`legal`, `financial`, `medical`, audit exporters, hardened `NULLIS2`), installed headless OpenCV deps (`libgl1`, `libglib2.0-0`) in CI, and updated PyInstaller specs (`duckdb`, `sqlite_vec`).
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

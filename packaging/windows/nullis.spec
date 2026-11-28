@@ -23,6 +23,8 @@ a = Analysis(
         "onnxruntime",
         "tokenizers",
         "rapidocr_onnxruntime",
+        "duckdb",
+        "sqlite_vec",
     ],
     hookspath=[],
     hooksconfig={},

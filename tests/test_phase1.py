@@ -251,7 +251,9 @@ class TestWorkspacesAndSync(unittest.TestCase):
                 self.assertEqual(emb.shape, (2, 4))
                 dense_hits = store.dense_search(embedder.embed_query("Beta timeout"), top_k=5)
                 self.assertEqual(len(dense_hits), 2)
-                self.assertEqual({h["row_idx"] for h in dense_hits}, {0, 1})
+                self.assertEqual({h["filename"] for h in dense_hits}, {"beta.md", "gamma.md"})
+                if store.vector_backend == "numpy":
+                    self.assertEqual({h["row_idx"] for h in dense_hits}, {0, 1})
 
                 bm25_hits = store.bm25_search("Beta timeout", top_k=5)
                 self.assertGreaterEqual(len(bm25_hits), 1)

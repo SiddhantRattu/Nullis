@@ -9,7 +9,7 @@ from typing import Any, Callable
 from rag_agent.agent import RagAgent
 from rag_agent.chat_store import ChatStore
 from rag_agent.config import RagConfig
-from rag_agent.embeddings import OllamaEmbedder
+from rag_agent.embeddings import create_embedder
 from rag_agent.enterprise import AuditLog
 from rag_agent.ingestion import SyncResult, sync_paths
 from rag_agent.providers import create_provider
@@ -31,9 +31,13 @@ class ServerRuntime:
         provider_factory: Callable[[RagConfig], LLMProvider] | None = None,
     ) -> None:
         self.config_path = config_path
-        self._embedder_factory = embedder_factory or OllamaEmbedder
+        self._embedder_factory = embedder_factory or create_embedder
         self._reranker_factory = reranker_factory or HfReranker
         self._provider_factory = provider_factory or create_provider
+
+        self._embedder_lock = threading.Lock()
+        self._embedder: Any | None = None
+        self._embedder_key: tuple[str, str, str] | None = None
 
         self._reranker_lock = threading.Lock()
         self._reranker: Any | None = None
@@ -63,7 +67,14 @@ class ServerRuntime:
             return self._reranker
 
     def create_embedder(self, cfg: RagConfig) -> Any:
-        return self._embedder_factory(cfg)
+        if self._embedder_factory is not create_embedder:
+            return self._embedder_factory(cfg)
+        key = (cfg.embed_provider, cfg.embed_model, cfg.embed_device)
+        with self._embedder_lock:
+            if self._embedder is None or self._embedder_key != key:
+                self._embedder = create_embedder(cfg)
+                self._embedder_key = key
+            return self._embedder
 
     def create_provider(self, cfg: RagConfig) -> LLMProvider:
         return self._provider_factory(cfg)
@@ -116,7 +127,11 @@ class ServerRuntime:
                 embedder = self.create_embedder(cfg)
                 provider = (
                     self.create_provider(cfg)
-                    if (cfg.enable_vision_parsing or cfg.enable_contextual_summaries)
+                    if (
+                        cfg.enable_vision_parsing
+                        or cfg.enable_contextual_summaries
+                        or (cfg.enable_ocr and cfg.ocr_engine == "ollama")
+                    )
                     else None
                 )
                 return sync_paths(

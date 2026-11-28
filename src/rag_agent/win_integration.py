@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from rag_agent.config import RagConfig
-from rag_agent.embeddings import OllamaEmbedder
+from rag_agent.embeddings import create_embedder
 from rag_agent.ingestion import sync_paths
 from rag_agent.workspaces import WorkspaceManager, normalize_workspace_name
 
@@ -270,7 +270,7 @@ def quick_add_path(
     ws_mgr = WorkspaceManager(cfg.index_dir)
     store = ws_mgr.open_store(target_ws)
     try:
-        embedder = (embedder_factory or OllamaEmbedder)(cfg)
+        embedder = (embedder_factory or create_embedder)(cfg)
         res = sync_paths([resolved], store, embedder, cfg, force=False, prune=False)
         return {
             "mode": "direct",

@@ -24,7 +24,9 @@ _ENV_MAP: dict[str, str] = {
     "openai_base_url": "RAG_OPENAI_BASE_URL",
     "openai_api_key": "RAG_OPENAI_API_KEY",
     "llm_model": "RAG_LLM_MODEL",
+    "embed_provider": "RAG_EMBED_PROVIDER",
     "embed_model": "RAG_EMBED_MODEL",
+    "embed_device": "RAG_EMBED_DEVICE",
     "reranker_model": "RAG_RERANKER_MODEL",
     "reranker_device": "RAG_RERANKER_DEVICE",
     "num_ctx": "RAG_NUM_CTX",
@@ -32,6 +34,8 @@ _ENV_MAP: dict[str, str] = {
     "think": "RAG_THINK",
     "rag_mode": "RAG_RAG_MODE",
     "enable_ocr": "RAG_ENABLE_OCR",
+    "ocr_engine": "RAG_OCR_ENGINE",
+    "ocr_model": "RAG_OCR_MODEL",
     "enable_vision_parsing": "RAG_ENABLE_VISION_PARSING",
     "enable_contextual_summaries": "RAG_ENABLE_CONTEXTUAL_SUMMARIES",
     "enable_python_tool": "RAG_ENABLE_PYTHON_TOOL",
@@ -73,8 +77,14 @@ class RagConfig:
     llm_model: str = field(
         default_factory=lambda: os.getenv("RAG_LLM_MODEL", "qwen3.5:4b")
     )
+    embed_provider: str = field(
+        default_factory=lambda: os.getenv("RAG_EMBED_PROVIDER", "ollama")
+    )
     embed_model: str = field(
         default_factory=lambda: os.getenv("RAG_EMBED_MODEL", "nomic-embed-text:latest")
+    )
+    embed_device: str = field(
+        default_factory=lambda: os.getenv("RAG_EMBED_DEVICE", "cpu")
     )
     reranker_model: str = field(
         default_factory=lambda: os.getenv("RAG_RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
@@ -96,6 +106,12 @@ class RagConfig:
     )
     enable_ocr: bool = field(
         default_factory=lambda: _env_bool("RAG_ENABLE_OCR", False)
+    )
+    ocr_engine: str = field(
+        default_factory=lambda: os.getenv("RAG_OCR_ENGINE", "rapidocr")
+    )
+    ocr_model: str = field(
+        default_factory=lambda: os.getenv("RAG_OCR_MODEL", "ibm/granite-docling:258m")
     )
     enable_vision_parsing: bool = field(
         default_factory=lambda: _env_bool("RAG_ENABLE_VISION_PARSING", False)

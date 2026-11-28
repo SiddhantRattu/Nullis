@@ -11,6 +11,7 @@ from typing import Any
 
 from rag_agent.config import RagConfig
 from rag_agent.embeddings import OllamaEmbedder
+from rag_agent.duckdb_tool import execute_table_query, list_workspace_tables
 from rag_agent.enterprise import get_template
 from rag_agent.providers.base import LLMProvider, ToolCall, ToolUnsupportedError
 from rag_agent.reranker import HfReranker
@@ -23,7 +24,7 @@ Rules:
 1. Always call `search_documents` (or `exact_text_search` for error codes/IDs) before answering factual questions about the indexed documents.
 2. For multi-part questions, run focused searches for each distinct sub-topic. If a snippet looks cut off, call `read_surrounding_context`.
 3. If `search_documents` returns a LOW CONFIDENCE MATCH warning or misses the answer, rewrite the query with alternative keywords or use `exact_text_search` before concluding.
-4. For numerical calculations, statistics, or table/CSV aggregations, use `run_python_calc` instead of doing arithmetic in your head.
+4. For counting, filtering, sorting, grouping, sums, or averages over CSV/XLSX datasets, use `query_table` with read-only SQL (check `list_documents` for `duckdb_tables` names if needed) instead of counting text chunks or doing arithmetic in your head; use `run_python_calc` for general math.
 5. Only use `web_search` (if enabled) when local documents clearly lack the answer, and cite web facts as `[Web: URL]`.
 6. Cite every document claim inline using the exact format `[filename, p.X]` (for example, `[nebula_architecture_spec.pdf, p.2]`).
 7. Never guess or invent numbers, commands, versions, or policies. If the evidence is missing after searching, state clearly that the information is not found."""
@@ -172,6 +173,36 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
     },
 }
 
+TABLE_QUERY_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "query_table",
+        "description": (
+            "Run a read-only DuckDB SQL query (SELECT, WITH, DESCRIBE, SHOW, SUMMARIZE) "
+            "against CSV/XLSX spreadsheets in the active workspace for exact filtering, "
+            "counts, sums, averages, and groupings."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sql": {
+                    "type": "string",
+                    "description": (
+                        "Single read-only SQL statement referencing registered workspace table "
+                        "names (run DESCRIBE <table> or check list_documents for table names)."
+                    ),
+                },
+                "max_rows": {
+                    "type": "integer",
+                    "description": "Maximum rows to return (default 100, max 500).",
+                    "default": 100,
+                },
+            },
+            "required": ["sql"],
+        },
+    },
+}
+
 
 @dataclass
 class AgentResult:
@@ -294,6 +325,8 @@ class RagAgent:
 
     def _active_tools(self) -> list[dict[str, Any]]:
         tools = list(TOOLS)
+        if list_workspace_tables(self.store):
+            tools.append(TABLE_QUERY_TOOL)
         if self.config.enable_python_tool:
             tools.append(PYTHON_TOOL)
         if self.config.enable_web_search:
@@ -357,18 +390,34 @@ class RagAgent:
             docs = self.store.list_documents()
             if not docs:
                 return "No documents are currently indexed.", 0.0
-            return json.dumps(
-                [
-                    {
-                        "doc_id": d["doc_id"],
-                        "filename": d["filename"],
-                        "page_count": d["page_count"],
-                        "chunk_count": d["chunk_count"],
-                    }
-                    for d in docs
-                ],
-                indent=2,
-            ), 0.0
+            tables = list_workspace_tables(self.store)
+            tables_by_path: dict[str, list[dict[str, str]]] = {}
+            for t in tables:
+                entry = {"table_name": t["table_name"]}
+                if t.get("sheet"):
+                    entry["sheet"] = t["sheet"]
+                tables_by_path.setdefault(t["filepath"], []).append(entry)
+            payload = []
+            for d in docs:
+                item: dict[str, Any] = {
+                    "doc_id": d["doc_id"],
+                    "filename": d["filename"],
+                    "page_count": d["page_count"],
+                    "chunk_count": d["chunk_count"],
+                }
+                doc_tables = tables_by_path.get(str(d.get("path") or d.get("filepath") or ""))
+                if doc_tables:
+                    item["duckdb_tables"] = doc_tables
+                payload.append(item)
+            return json.dumps(payload, indent=2), 0.0
+
+        if name == "query_table":
+            sql = str(args.get("sql", ""))
+            try:
+                max_rows = int(args.get("max_rows", 100))
+            except (TypeError, ValueError):
+                max_rows = 100
+            return execute_table_query(self.store, sql=sql, max_rows=max_rows), 0.0
 
         if name == "run_python_calc":
             if not self.config.enable_python_tool:

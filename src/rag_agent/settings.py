@@ -55,6 +55,20 @@ def _coerce_rag_mode(value: Any) -> str:
     return norm
 
 
+def _coerce_embed_provider(value: Any) -> str:
+    norm = str(value).strip().lower()
+    if norm not in {"ollama", "onnx"}:
+        raise ValueError("embed_provider must be 'ollama' or 'onnx'")
+    return norm
+
+
+def _coerce_ocr_engine(value: Any) -> str:
+    norm = str(value).strip().lower()
+    if norm not in {"rapidocr", "ollama"}:
+        raise ValueError("ocr_engine must be 'rapidocr' or 'ollama'")
+    return norm
+
+
 def _coerce_watched_folders(value: Any) -> dict[str, list[str]]:
     if isinstance(value, str):
         value = json.loads(value)
@@ -74,7 +88,9 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "openai_base_url": _coerce_str,
     "openai_api_key": _coerce_str,
     "llm_model": _coerce_str,
+    "embed_provider": _coerce_embed_provider,
     "embed_model": _coerce_str,
+    "embed_device": _coerce_str,
     "reranker_model": _coerce_str,
     "reranker_device": _coerce_str,
     "num_ctx": int,
@@ -82,6 +98,8 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "think": _coerce_bool,
     "rag_mode": _coerce_rag_mode,
     "enable_ocr": _coerce_bool,
+    "ocr_engine": _coerce_ocr_engine,
+    "ocr_model": _coerce_str,
     "enable_vision_parsing": _coerce_bool,
     "enable_contextual_summaries": _coerce_bool,
     "enable_python_tool": _coerce_bool,

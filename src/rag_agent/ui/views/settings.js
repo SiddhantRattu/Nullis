@@ -87,11 +87,16 @@ export function registerSettingsView() {
 
         <div class="card">
           <div class="row-between mb-sm">
-            <h3>Provider, ONNX Reranker &amp; Ingestion Configuration</h3>
+            <h3>Provider, ONNX Embeddings, Reranker &amp; Ingestion Configuration</h3>
             <div class="topbar-group">
+              <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="nomic-ai/nomic-embed-text-v1.5">nomic-v1.5 (ONNX CPU · 131 MB)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/embeddinggemma-300m-ONNX">embeddinggemma-300m (CPU · 295 MB)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/Qwen3-Embedding-0.6B-ONNX">Qwen3-Embed-0.6B (CPU · 585 MB)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="BAAI/bge-reranker-v2-m3">bge-reranker-v2-m3 (INT8)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ms-marco-MiniLM-L-6-v2">ms-marco-MiniLM (Fast)</button>
-              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="Xenova/bge-reranker-base">bge-reranker-base (INT8)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="rapidocr" data-model="rapidocr-onnxruntime">RapidOCR (CPU)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="ollama" data-model="ibm/granite-docling:258m">granite-docling:258m (Tables)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="ollama" data-model="glm-ocr">glm-ocr (Invoices/Forms)</button>
             </div>
           </div>
           <div class="muted small mb-sm" id="settings-path"></div>
@@ -107,7 +112,19 @@ export function registerSettingsView() {
             <label>OpenAI-Compatible Base URL <input type="text" name="openai_base_url"></label>
             <label>OpenAI API Key (optional) <input type="password" name="openai_api_key" placeholder="Leave blank if unchanged"></label>
             <label>Default LLM Model <input type="text" name="llm_model"></label>
+            <label>Embedding Provider (Zero VRAM Swap = onnx)
+              <select name="embed_provider">
+                <option value="ollama">ollama</option>
+                <option value="onnx">onnx (CPU Zero-VRAM Swap)</option>
+              </select>
+            </label>
             <label>Embedding Model <input type="text" name="embed_model"></label>
+            <label>Embedding Device
+              <select name="embed_device">
+                <option value="cpu">cpu</option>
+                <option value="cuda">cuda</option>
+              </select>
+            </label>
 
             <div class="settings-group-title">ONNX Reranker &amp; Retrieval Tuning</div>
             <label>ONNX Reranker Model <input type="text" name="reranker_model"></label>
@@ -129,6 +146,15 @@ export function registerSettingsView() {
             <label>Chunk Size (chars) <input type="number" name="chunk_size_chars" min="400" step="100"></label>
 
             <div class="settings-group-title">Agent Capabilities &amp; Document Parsing</div>
+            <label>OCR Engine
+              <select name="ocr_engine">
+                <option value="rapidocr">rapidocr (CPU · Zero VRAM)</option>
+                <option value="ollama">ollama (VLM Layout / Tables)</option>
+              </select>
+            </label>
+            <label>Ollama OCR Model
+              <input type="text" name="ocr_model" placeholder="ibm/granite-docling:258m or glm-ocr">
+            </label>
             <label class="toggle-row">
               <span class="toggle-copy">
                 <span class="toggle-title">Thinking Mode</span>
@@ -138,8 +164,8 @@ export function registerSettingsView() {
             </label>
             <label class="toggle-row">
               <span class="toggle-copy">
-                <span class="toggle-title">RapidOCR (Scanned PDFs)</span>
-                <span class="toggle-desc">Extract text from image-only pages offline</span>
+                <span class="toggle-title">Local OCR (Scanned PDFs &amp; Tables)</span>
+                <span class="toggle-desc">Extract scanned pages using RapidOCR, granite-docling, or glm-ocr</span>
               </span>
               <span class="toggle-switch"><input type="checkbox" name="enable_ocr"><span class="toggle-slider"></span></span>
             </label>
@@ -176,10 +202,33 @@ export function registerSettingsView() {
         </div>
       `;
 
+      panel.querySelectorAll(".preset-embed").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const form = $("settings-form");
+          form.elements.namedItem("embed_provider").value = "onnx";
+          form.elements.namedItem("embed_device").value = "cpu";
+          form.elements.namedItem("embed_model").value = btn.dataset.model;
+          showToast(`Selected CPU ONNX embedder: ${btn.dataset.model} (re-index workspace if changing dims)`, "info");
+        });
+      });
+
       panel.querySelectorAll(".preset-reranker").forEach((btn) => {
         btn.addEventListener("click", () => {
           $("settings-form").elements.namedItem("reranker_model").value = btn.dataset.model;
           showToast(`Selected ONNX preset: ${btn.dataset.model}`, "info");
+        });
+      });
+
+      panel.querySelectorAll(".preset-ocr").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const form = $("settings-form");
+          form.elements.namedItem("enable_ocr").checked = true;
+          form.elements.namedItem("ocr_engine").value = btn.dataset.engine;
+          if (btn.dataset.engine === "ollama") {
+            form.elements.namedItem("ocr_model").value = btn.dataset.model;
+          }
+          const label = btn.dataset.engine === "ollama" ? btn.dataset.model : "RapidOCR CPU";
+          showToast(`Selected OCR preset: ${label} (Save Settings to apply)`, "info");
         });
       });
 

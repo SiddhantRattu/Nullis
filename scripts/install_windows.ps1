@@ -40,13 +40,17 @@ try {
         Write-Host "  Tip: Pull starter LLM with: ollama pull qwen3.5:4b" -ForegroundColor Yellow
     }
     if (-not ($installed -contains "nomic-embed-text:latest") -and -not ($installed -contains "nomic-embed-text")) {
-        Write-Host "  Tip: Pull embedding model with: ollama pull nomic-embed-text" -ForegroundColor Yellow
+        Write-Host "  Tip: Pull Ollama embedder (ollama pull nomic-embed-text) or use zero-VRAM CPU ONNX embeddings:" -ForegroundColor Yellow
+        Write-Host "       .\.venv\Scripts\python.exe -m rag_agent config set embed_provider onnx" -ForegroundColor DarkGray
     }
+    Write-Host "  Optional next-gen OCR models: ollama pull ibm/granite-docling:258m ; ollama pull glm-ocr" -ForegroundColor DarkGray
 } catch {
     Write-Host "  Ollama is not running or not installed yet." -ForegroundColor Yellow
     Write-Host "  Download Ollama from https://ollama.com/download/windows, start it, then pull:"
     Write-Host "    ollama pull qwen3.5:4b"
-    Write-Host "    ollama pull nomic-embed-text"
+    Write-Host "    ollama pull nomic-embed-text   # (optional if using embed_provider=onnx on CPU)"
+    Write-Host "    ollama pull ibm/granite-docling:258m   # (optional layout/table OCR)"
+    Write-Host "    ollama pull glm-ocr                    # (optional invoice/form OCR)"
 }
 
 # 3. Optional Desktop Shortcut

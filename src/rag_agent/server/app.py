@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from rag_agent import __version__, win_integration
 from rag_agent.agent import serialize_sources
+from rag_agent.embeddings import ONNX_EMBED_PRESETS
 from rag_agent.enterprise import (
     export_audit_log_report,
     get_template,
@@ -284,6 +285,7 @@ def create_app(
         try:
             doc_count = len(store.list_documents())
             chunk_count = store.total_chunks()
+            vector_backend = store.vector_backend
         finally:
             store.close()
         return {
@@ -291,11 +293,16 @@ def create_app(
             "version": __version__,
             "provider": cfg.provider,
             "llm_model": cfg.llm_model,
+            "embed_provider": cfg.embed_provider,
             "embed_model": cfg.embed_model,
+            "embed_device": cfg.embed_device,
             "reranker_model": cfg.reranker_model,
+            "ocr_engine": cfg.ocr_engine,
+            "ocr_model": cfg.ocr_model,
             "active_workspace": cfg.active_workspace,
             "doc_count": doc_count,
             "chunk_count": chunk_count,
+            "vector_backend": vector_backend,
             "watcher_active": watcher.status()["active"],
         }
 
@@ -322,10 +329,18 @@ def create_app(
             provider_ok = False
 
         has_llm = _model_present(cfg.llm_model, model_names) if provider_ok else False
+        using_onnx_embed = (
+            cfg.embed_provider.strip().lower() == "onnx"
+            or cfg.embed_model.strip() in ONNX_EMBED_PRESETS
+        )
         has_embed = (
-            _model_present(cfg.embed_model, model_names)
-            if (provider_ok and cfg.provider == "ollama")
-            else provider_ok
+            True
+            if using_onnx_embed
+            else (
+                _model_present(cfg.embed_model, model_names)
+                if (provider_ok and cfg.provider == "ollama")
+                else provider_ok
+            )
         )
         reranker_cached = _hf_model_cached(cfg.reranker_model)
         needs_onboarding = not (provider_ok and has_llm and has_embed)

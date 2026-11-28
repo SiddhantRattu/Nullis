@@ -71,7 +71,7 @@ finally {
 
 if ($BundleExe) {
     Write-Host "Building standalone PyInstaller bundle (dist/pyinstaller)..." -ForegroundColor Cyan
-    Write-Host "Note: Unsigned .exe builds require Windows code signing (Azure Trusted Signing / SignPath.io) for Smart App Control." -ForegroundColor Yellow
+    Write-Host "Note: Unsigned .exe builds require Windows code signing (Azure Trusted Signing or an Authenticode certificate) for Smart App Control." -ForegroundColor Yellow
     & .\.venv\Scripts\python.exe -m PyInstaller `
         --noconfirm `
         --distpath (Join-Path $DistDir "pyinstaller") `

@@ -1,4 +1,4 @@
-name: Release Signed Nullis Installers
+name: Release Nullis Installers
 
 on:
   push:
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-windows-installer:
-    name: Build & Sign Windows Portable + Inno Setup Installer
+    name: Build Windows Portable + Inno Setup Installer
     runs-on: windows-latest
 
     steps:
@@ -63,40 +63,9 @@ jobs:
         run: |
           .\scripts\build_release.ps1 -Version "${{ steps.meta.outputs.version }}" -BundleExe
 
-      # Stage 1 Signing (Nullis.exe): Free OSS signing via SignPath.io Foundation (primary)
-      - name: Upload unsigned Nullis.exe artifact for SignPath
-        id: upload-unsigned-exe
-        if: vars.SIGNPATH_ORG_ID != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: nullis-unsigned-exe
-          path: dist/pyinstaller/Nullis/Nullis.exe
-          retention-days: 1
-
-      - name: Sign Nullis.exe via SignPath.io
-        if: vars.SIGNPATH_ORG_ID != ''
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
-          project-slug: nullis
-          signing-policy-slug: release-signing
-          artifact-configuration-slug: default
-          github-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: dist/signed-exe
-
-      - name: Replace Nullis.exe with SignPath-signed binary
-        if: vars.SIGNPATH_ORG_ID != ''
-        shell: pwsh
-        run: |
-          $signed = Get-ChildItem -Path "dist\signed-exe" -Filter "Nullis.exe" -File -Recurse | Select-Object -First 1
-          if (-not $signed) { throw "SignPath-signed Nullis.exe was not found in dist\signed-exe." }
-          Copy-Item -Path $signed.FullName -Destination "dist\pyinstaller\Nullis\Nullis.exe" -Force
-
-      # Stage 1 Signing fallback: Commercial signing via Azure Trusted Signing
+      # Optional Stage 1 signing via Azure Trusted Signing (runs when AZURE_SIGNING_ACCOUNT is set)
       - name: Sign standalone Nullis.exe via Azure Trusted Signing
-        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
+        if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -119,45 +88,14 @@ jobs:
             "$env:ProgramFiles(x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
-      - name: Compile Inno Setup Windows installer (wrapping signed Nullis.exe)
+      - name: Compile Inno Setup Windows installer
         shell: pwsh
         run: |
           iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\nullis.iss
 
-      # Stage 2 Signing (Nullis-Setup-*.exe): Free OSS signing via SignPath.io Foundation
-      - name: Upload unsigned Nullis-Setup installer for SignPath
-        id: upload-unsigned-installer
-        if: vars.SIGNPATH_ORG_ID != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: nullis-unsigned-installer
-          path: dist/Nullis-Setup-*.exe
-          retention-days: 1
-
-      - name: Sign Nullis-Setup installer via SignPath.io
-        if: vars.SIGNPATH_ORG_ID != ''
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
-          project-slug: nullis
-          signing-policy-slug: release-signing
-          artifact-configuration-slug: default
-          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: dist/signed-installer
-
-      - name: Replace installer with SignPath-signed binary
-        if: vars.SIGNPATH_ORG_ID != ''
-        shell: pwsh
-        run: |
-          $signed = Get-ChildItem -Path "dist\signed-installer" -Filter "Nullis-Setup-*.exe" -File -Recurse | Select-Object -First 1
-          if (-not $signed) { throw "SignPath-signed installer was not found in dist\signed-installer." }
-          Copy-Item -Path $signed.FullName -Destination (Join-Path "dist" $signed.Name) -Force
-
-      # Stage 2 Signing fallback: Commercial signing via Azure Trusted Signing
+      # Optional Stage 2 signing via Azure Trusted Signing (runs when AZURE_SIGNING_ACCOUNT is set)
       - name: Sign Inno Setup installer via Azure Trusted Signing
-        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
+        if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -246,7 +184,7 @@ jobs:
           npx tauri build
 
       - name: Sign Tauri installers via Azure Trusted Signing
-        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
+        if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}

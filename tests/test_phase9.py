@@ -365,7 +365,6 @@ class Phase9WindowsAndPackagingTests(unittest.TestCase):
         rel_txt = release_yml.read_text(encoding="utf-8")
         self.assertIn("SHA256SUMS.txt", rel_txt)
         self.assertIn("azure/trusted-signing-action", rel_txt)
-        self.assertIn("signpath/", rel_txt)
         self.assertIn("iscc", rel_txt)
         self.assertIn("tauri build", rel_txt)
 

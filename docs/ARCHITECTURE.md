@@ -35,5 +35,5 @@ flowchart LR
 * **Pure ONNX Runtime Stack:** `HfReranker` and RapidOCR run on `onnxruntime` + `tokenizers` (no PyTorch dependency), keeping installer sizes small and CPU inference fast.
 * **Native Windows Installers & Sidecar Shell:**
   * [`packaging/windows/nullis.spec`](../packaging/windows/nullis.spec) and [`packaging/windows/nullis.iss`](../packaging/windows/nullis.iss) build standalone Windows installers with optional Explorer context menu and login autostart.
-  * [`packaging/tauri/`](../packaging/tauri/README.md) wraps `http://127.0.0.1:8420` as a Tauri v2 sidecar desktop binary ready for SignPath.io (open-source) or Azure Trusted Signing (commercial) in [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+  * [`packaging/tauri/`](../packaging/tauri/README.md) wraps `http://127.0.0.1:8420` as a Tauri v2 sidecar desktop binary ready for Azure Trusted Signing in [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 * **Open-Core Enterprise Controls:** Tamper-evident SHA-256 hash-chained SQLite audit logging (`audit.db`), vertical domain prompt/extraction templates (`legal`, `engineering`, `financial`, `medical`), and asymmetric **Ed25519** (`NULLIS2.*`) offline license key verification (`enterprise.py`, embedding only the public key in client distributions). See [Signing & Release Guide](SIGNING_AND_RELEASE.md).

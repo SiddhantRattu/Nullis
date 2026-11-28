@@ -150,13 +150,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 
 CI runs automatically on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml), and tagged releases (`v*.*.*`) trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-## Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Team Roles:** Committers, Reviewers, and Approvers — **Siddhant Rattu** (Project Maintainer).
-- **Privacy Policy:** Nullis executes **100% locally by default** (Ollama + ONNX Runtime) and does not transfer any user documents, queries, or telemetry to external networked systems unless explicitly configured or requested by the user (such as an optional OpenAI-compatible remote endpoint or a manual release update check).
-
 ## License
 
 Licensed under the **Apache License, Version 2.0**. Copyright © 2026 **Siddhant Rattu**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

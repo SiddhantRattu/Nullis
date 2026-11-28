@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -106,11 +107,13 @@ class TestPhase3Desktop(unittest.TestCase):
             [sys.executable, "-m", "rag_agent", "desktop", "--help"],
             capture_output=True,
             text=True,
+            env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
             timeout=20,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("--browser", proc.stdout)
+        clean_stdout = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout)
+        self.assertIn("--browser", clean_stdout)
 
 
 if __name__ == "__main__":

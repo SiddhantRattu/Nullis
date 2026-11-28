@@ -72,7 +72,7 @@ export function registerEnterpriseView() {
             <h3>Built-In Auto-Updater (GitHub Releases)</h3>
             <div class="form-grid">
               <label>GitHub Repository (<code>owner/repo</code>)
-                <input type="text" id="update-repo-input" placeholder="your-org/nullis">
+                <input type="text" id="update-repo-input" placeholder="SiddhantRattu/Nullis">
               </label>
             </div>
             <div class="row-gap mt-sm">
@@ -146,17 +146,20 @@ export function registerEnterpriseView() {
         grid.innerHTML = templatesCache
           .map((t) => {
             const isActive = t.id === activeId;
+            const isLocked = Boolean(t.locked);
+            const badgeText = isActive ? "ACTIVE" : isLocked ? "PRO · LOCKED" : t.tier;
+            const btnLabel = isActive ? "Prompt Active" : isLocked ? "Requires Pro" : "Activate Prompt";
             return `
               <div class="hw-stat">
                 <div class="row-between">
                   <strong>${esc(t.name)}</strong>
-                  <span class="badge ${isActive ? "badge-ok" : ""}">${esc(isActive ? "ACTIVE" : t.tier)}</span>
+                  <span class="badge ${isActive ? "badge-ok" : ""}">${esc(badgeText)}</span>
                 </div>
                 <p class="muted small">${esc(t.description)}</p>
                 <div class="small muted mb-sm">Fields: <code>${esc((t.extract_fields || []).join(", "))}</code></div>
                 <div class="row-gap wrap">
-                  <button type="button" class="btn btn-sm btn-primary btn-activate-tmpl" data-id="${esc(t.id)}">
-                    ${isActive ? "Prompt Active" : "Activate Prompt"}
+                  <button type="button" class="btn btn-sm btn-primary btn-activate-tmpl" data-id="${esc(t.id)}" ${isLocked ? 'disabled title="Requires an active Nullis Pro license"' : ""}>
+                    ${esc(btnLabel)}
                   </button>
                   <button type="button" class="btn btn-sm btn-ghost btn-load-extract" data-id="${esc(t.id)}">
                     Load in Batch Extract
@@ -213,10 +216,17 @@ export function registerEnterpriseView() {
       const loadLicense = async () => {
         const lic = await apiJson("/api/license");
         const badge = $("license-tier-badge");
-        badge.textContent = `${lic.label || lic.tier || "community"} · ${lic.algorithm || "Ed25519"}`;
+        const proInstalled = lic.pro_installed !== false;
+        badge.textContent = proInstalled
+          ? `${lic.label || lic.tier || "community"} · ${lic.algorithm || "Ed25519"}`
+          : lic.label || "Community (Apache-2.0)";
         badge.className = `badge ${lic.valid ? "badge-ok" : "badge-err"}`;
-        $("license-org").textContent = `${lic.org || "Open Source Community"} · Seats: ${lic.seats || 1}${lic.expires ? ` · Expires ${lic.expires}` : ""}`;
+        $("license-org").textContent = proInstalled
+          ? `${lic.org || "Open Source Community"} · Seats: ${lic.seats || 1}${lic.expires ? ` · Expires ${lic.expires}` : ""}`
+          : "Community Core (Apache-2.0) · Install Nullis Pro for commercial license activation";
         $("license-features").textContent = (lic.features || []).join(" · ");
+        $("btn-export-audit-csv").title = proInstalled ? "" : "Requires Nullis Pro license";
+        $("btn-export-audit-json").title = proInstalled ? "" : "Requires Nullis Pro license";
       };
 
       const loadAudit = async () => {
@@ -342,15 +352,29 @@ export function registerEnterpriseView() {
         await loadAudit();
       });
 
-      $("btn-export-audit-csv").addEventListener("click", async () => {
-        const resp = await fetch("/api/audit/export?format=csv");
-        downloadText("nullis_audit_log.csv", await resp.text(), "text/csv;charset=utf-8");
-      });
+      const exportAudit = async (fmt, filename, mimeType) => {
+        const resp = await fetch(`/api/audit/export?format=${fmt}`);
+        if (!resp.ok) {
+          let msg = `Audit export requires Nullis Pro (${resp.status})`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.detail) msg = errJson.detail;
+          } catch (_err) {
+            // keep fallback message
+          }
+          showToast(msg, "err");
+          return;
+        }
+        downloadText(filename, await resp.text(), mimeType);
+      };
 
-      $("btn-export-audit-json").addEventListener("click", async () => {
-        const resp = await fetch("/api/audit/export?format=json");
-        downloadText("nullis_audit_log.json", await resp.text(), "application/json;charset=utf-8");
-      });
+      $("btn-export-audit-csv").addEventListener("click", () =>
+        exportAudit("csv", "nullis_audit_log.csv", "text/csv;charset=utf-8")
+      );
+
+      $("btn-export-audit-json").addEventListener("click", () =>
+        exportAudit("json", "nullis_audit_log.json", "application/json;charset=utf-8")
+      );
 
       on("view:changed", (viewId) => {
         if (viewId === "enterprise") refreshAll();

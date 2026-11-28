@@ -17,12 +17,18 @@ from pydantic import BaseModel, Field
 
 from rag_agent import __version__, win_integration
 from rag_agent.agent import serialize_sources
-from rag_agent.enterprise import get_template, list_templates, verify_license_key
+from rag_agent.enterprise import (
+    export_audit_log_report,
+    get_template,
+    list_templates,
+    verify_license_key,
+)
 from rag_agent.eval import run_evaluation
 from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
 from rag_agent.ingestion import SUPPORTED_EXTENSIONS, sync_paths
+from rag_agent.plugins import ProFeatureRequiredError, is_pro_plugin_installed
 from rag_agent.providers import create_provider
 from rag_agent.server.hardware import inspect_hardware
 from rag_agent.server.runtime import ServerRuntime
@@ -1307,14 +1313,24 @@ def create_app(
     def get_templates() -> dict[str, Any]:
         cfg = rt.load_config()
         return {
-            "active_template": get_template(cfg.active_template)["id"],
-            "templates": list_templates(),
+            "active_template": get_template(
+                cfg.active_template, license_key=cfg.license_key
+            )["id"],
+            "templates": list_templates(license_key=cfg.license_key),
+            "pro_installed": is_pro_plugin_installed(),
         }
 
     @app.post("/api/templates/activate")
     def activate_template(req: TemplateActivateRequest) -> dict[str, Any]:
         cfg = rt.load_config()
-        resolved = get_template(req.template_id)
+        try:
+            resolved = get_template(
+                req.template_id,
+                license_key=cfg.license_key,
+                enforce_license=True,
+            )
+        except ProFeatureRequiredError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         if resolved["id"] != req.template_id.strip().lower():
             raise HTTPException(
                 status_code=404,
@@ -1359,21 +1375,26 @@ def create_app(
         cfg = rt.load_config()
         audit_log = rt.open_audit_log(cfg)
         try:
+            payload = export_audit_log_report(
+                audit_log, fmt, license_key=cfg.license_key
+            )
             if fmt == "csv":
                 return Response(
-                    content=audit_log.export_csv().encode("utf-8"),
+                    content=payload.encode("utf-8"),
                     media_type="text/csv; charset=utf-8",
                     headers={
                         "Content-Disposition": 'attachment; filename="nullis_audit_log.csv"'
                     },
                 )
             return Response(
-                content=audit_log.export_json().encode("utf-8"),
+                content=payload.encode("utf-8"),
                 media_type="application/json; charset=utf-8",
                 headers={
                     "Content-Disposition": 'attachment; filename="nullis_audit_log.json"'
                 },
             )
+        except ProFeatureRequiredError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         finally:
             audit_log.close()
 

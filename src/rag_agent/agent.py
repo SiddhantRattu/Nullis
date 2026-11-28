@@ -283,7 +283,10 @@ class RagAgent:
 
     def _system_prompt(self, *, direct: bool = False) -> str:
         base = DIRECT_SYSTEM_PROMPT if direct else SYSTEM_PROMPT
-        tmpl = get_template(self.config.active_template)
+        tmpl = get_template(
+            self.config.active_template,
+            license_key=self.config.license_key,
+        )
         addendum = str(tmpl.get("system_prompt_addendum") or "").strip()
         if addendum:
             return f"{base}\n\n{addendum}"

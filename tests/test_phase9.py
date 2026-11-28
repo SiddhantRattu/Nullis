@@ -1,4 +1,4 @@
-"""Offline tests for Phase 9 (Packaging, Windows Shell Integration, Auto-Updater & Commercial Readiness)."""
+"""Offline tests for Phase 9 (Community Core, Plugin Hooks, Windows Shell Integration, Auto-Updater & Packaging)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from rag_agent.agent import RagAgent
 from rag_agent.config import RagConfig
 from rag_agent.enterprise import (
     AuditLog,
+    export_audit_log_report,
     generate_license_keypair,
     get_template,
     issue_license_key,
@@ -28,6 +29,7 @@ from rag_agent.enterprise import (
     verify_license_key,
 )
 from rag_agent.ingestion import sync_paths
+from rag_agent.plugins import ProFeatureRequiredError, set_pro_plugin_override
 from rag_agent.providers.base import ChatResponse, ModelCapabilities, ModelInfo, StreamChunk
 from rag_agent.server import ServerRuntime, create_app
 from rag_agent.store import HybridStore
@@ -92,7 +94,11 @@ class FakeEmbedder:
     def embed_documents(self, texts: list[str]):
         import numpy as np
 
-        return np.vstack([self._vec(t) for t in texts]) if texts else np.zeros((0, self.DIM), dtype=np.float32)
+        return (
+            np.vstack([self._vec(t) for t in texts])
+            if texts
+            else np.zeros((0, self.DIM), dtype=np.float32)
+        )
 
     def embed_query(self, query: str):
         return self._vec(query)
@@ -122,22 +128,122 @@ class FakeProvider:
             ModelInfo(
                 name="fake:4b",
                 provider="fake",
-                capabilities=ModelCapabilities(tools=False, thinking=False, context_length=8192),
+                capabilities=ModelCapabilities(
+                    tools=False, thinking=False, context_length=8192
+                ),
             )
         ]
 
     def get_capabilities(self, model: str):
         return ModelCapabilities(tools=False, thinking=False, context_length=8192)
 
-    def chat(self, model, messages, *, tools=None, temperature=0.1, num_ctx=8192, think=True):
+    def chat(
+        self, model, messages, *, tools=None, temperature=0.1, num_ctx=8192, think=True
+    ):
         if messages and messages[0]["role"] == "system":
             self.seen_system_prompts.append(messages[0]["content"])
         return ChatResponse(content="Max payload is 128 MB [spec.md, p.1].", thinking="")
 
-    def stream_chat(self, model, messages, *, tools=None, temperature=0.1, num_ctx=8192, think=True):
+    def stream_chat(
+        self, model, messages, *, tools=None, temperature=0.1, num_ctx=8192, think=True
+    ):
         if messages and messages[0]["role"] == "system":
             self.seen_system_prompts.append(messages[0]["content"])
         yield StreamChunk(kind="token", text="Answer with [spec.md, p.1].")
+
+
+class FakeProPlugin:
+    """In-repo mock Pro plugin used solely to verify extension & gating hooks in CI."""
+
+    _VALID_KEY = "NULLIS2.mock_pro_key.mock_sig"
+
+    def list_pro_templates(self):
+        return [
+            {
+                "id": "legal",
+                "name": "Legal & Contract Review",
+                "category": "Legal",
+                "tier": "pro",
+                "description": "Mock legal pack for plugin interface testing.",
+                "system_prompt_addendum": "Domain focus (Legal): Cite clauses verbatim.",
+                "extract_fields": ["governing_law", "liability_cap"],
+                "extract_instructions": "Quote clause numbers.",
+                "sample_prompts": [],
+            }
+        ]
+
+    def verify_license(
+        self, key: str, *, public_key: str | None = None, today: date | None = None
+    ):
+        del public_key, today
+        if key == self._VALID_KEY:
+            return {
+                "valid": True,
+                "tier": "pro",
+                "label": "Pro Workstation",
+                "org": "Mock Pro Buyer",
+                "seats": 3,
+                "expires": None,
+                "features": ["vertical_templates_pro", "audit_compliance_export"],
+                "algorithm": "Ed25519",
+                "error": None,
+            }
+        if not key.strip():
+            return {
+                "valid": True,
+                "tier": "community",
+                "label": "Community (Apache-2.0)",
+                "org": "Open Source Community",
+                "seats": 1,
+                "expires": None,
+                "features": ["hybrid_rag"],
+                "algorithm": "Ed25519",
+                "error": None,
+            }
+        return {
+            "valid": False,
+            "tier": "community",
+            "label": "Community (Apache-2.0)",
+            "org": "",
+            "seats": 1,
+            "expires": None,
+            "features": ["hybrid_rag"],
+            "algorithm": "Ed25519",
+            "error": "Invalid license key.",
+        }
+
+    def has_feature(
+        self,
+        feature: str,
+        key: str,
+        *,
+        public_key: str | None = None,
+        today: date | None = None,
+    ) -> bool:
+        info = self.verify_license(key, public_key=public_key, today=today)
+        return bool(info["valid"] and feature in info["features"])
+
+    def generate_keypair(self):
+        return {"public_key": "pub", "private_key": "priv"}
+
+    def issue_license(
+        self, org, *, tier="pro", seats=1, expires=None, private_key=None
+    ):
+        return self._VALID_KEY
+
+    def export_audit_csv(self, audit_log: AuditLog) -> str:
+        lines = ["id,action,entry_hash"]
+        for ev in audit_log.iter_events_asc():
+            lines.append(f"{ev['id']},{ev['action']},{ev['entry_hash']}")
+        return "\n".join(lines) + "\n"
+
+    def export_audit_json(self, audit_log: AuditLog) -> str:
+        return json.dumps(
+            {
+                "integrity": audit_log.verify_chain(),
+                "events": audit_log.iter_events_asc(),
+            }
+        )
 
 
 class Phase9UpdaterTests(unittest.TestCase):
@@ -188,84 +294,68 @@ class Phase9UpdaterTests(unittest.TestCase):
 
 
 class Phase9EnterpriseTests(unittest.TestCase):
-    def test_templates_and_agent_prompt_injection(self):
-        templates = list_templates()
-        ids = {t["id"] for t in templates}
-        self.assertEqual(ids, {"general", "engineering", "legal", "financial", "medical"})
-        legal = get_template("legal")
+    def tearDown(self) -> None:
+        set_pro_plugin_override(None)
+
+    def test_community_templates_only_and_plugin_prompt_injection(self):
+        with patch.dict(os.environ, {"NULLIS_DISABLE_PRO_PLUGIN": "1"}, clear=False):
+            templates = list_templates()
+            ids = {t["id"] for t in templates}
+            self.assertEqual(ids, {"general", "engineering"})
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                doc = tmp / "spec.md"
+                doc.write_text("# Limits\nMax payload is 128 MB.\n", encoding="utf-8")
+                cfg = RagConfig(
+                    index_dir=tmp / "index",
+                    logs_dir=tmp / "logs",
+                    config_file=tmp / "config.json",
+                    active_template="engineering",
+                )
+                cfg.ensure_dirs()
+                store = HybridStore(cfg.index_dir / "workspaces" / "default" / "store.db")
+                try:
+                    sync_paths([doc], store, FakeEmbedder(), cfg)
+                    provider = FakeProvider()
+                    agent = RagAgent(cfg, store, FakeEmbedder(), FakeReranker(), provider)
+                    agent.ask("What is the payload limit?", log_trace=False)
+                    self.assertTrue(provider.seen_system_prompts)
+                    self.assertIn("Domain focus (Engineering)", provider.seen_system_prompts[0])
+                finally:
+                    store.close()
+
+        # Verify Pro plugin extension unlocks Pro templates only when licensed
+        set_pro_plugin_override(FakeProPlugin())
+        all_ids = {t["id"] for t in list_templates("")}
+        self.assertEqual(all_ids, {"general", "engineering", "legal"})
+        with self.assertRaises(ProFeatureRequiredError):
+            get_template("legal", license_key="", enforce_license=True)
+        legal = get_template(
+            "legal",
+            license_key=FakeProPlugin._VALID_KEY,
+            enforce_license=True,
+        )
+        self.assertEqual(legal["id"], "legal")
         self.assertIn("governing_law", legal["extract_fields"])
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            doc = tmp / "spec.md"
-            doc.write_text("# Limits\nMax payload is 128 MB.\n", encoding="utf-8")
-            cfg = RagConfig(
-                index_dir=tmp / "index",
-                logs_dir=tmp / "logs",
-                config_file=tmp / "config.json",
-                active_template="legal",
-            )
-            cfg.ensure_dirs()
-            store = HybridStore(cfg.index_dir / "workspaces" / "default" / "store.db")
-            try:
-                sync_paths([doc], store, FakeEmbedder(), cfg)
-                provider = FakeProvider()
-                agent = RagAgent(cfg, store, FakeEmbedder(), FakeReranker(), provider)
-                agent.ask("What is the liability limit?", log_trace=False)
-                self.assertTrue(provider.seen_system_prompts)
-                self.assertIn("Domain focus (Legal)", provider.seen_system_prompts[0])
-            finally:
-                store.close()
+    def test_community_license_and_pro_plugin_gate(self):
+        with patch.dict(os.environ, {"NULLIS_DISABLE_PRO_PLUGIN": "1"}, clear=False):
+            comm = verify_license_key("")
+            self.assertTrue(comm["valid"])
+            self.assertEqual(comm["tier"], "community")
+            self.assertFalse(comm["pro_installed"])
 
-    def test_offline_license_issuance_and_tamper_expiry(self):
-        comm = verify_license_key("")
-        self.assertTrue(comm["valid"])
-        self.assertEqual(comm["tier"], "community")
-        self.assertEqual(comm["algorithm"], "Ed25519")
+            rejected = verify_license_key("NULLIS2.some.key")
+            self.assertFalse(rejected["valid"])
+            self.assertFalse(rejected["pro_installed"])
 
-        # Must refuse issuance when no private key is supplied (no client-side shared secret!)
-        with self.assertRaises(ValueError):
-            issue_license_key("Acme Legal LLP", tier="pro")
+            with self.assertRaises(ProFeatureRequiredError):
+                generate_license_keypair()
+            with self.assertRaises(ProFeatureRequiredError):
+                issue_license_key("Acme Legal LLP", tier="pro")
 
-        pair1 = generate_license_keypair()
-        pair2 = generate_license_keypair()
-        key = issue_license_key(
-            "Acme Legal LLP",
-            tier="pro",
-            seats=5,
-            expires="2027-01-15",
-            private_key=pair1["private_key"],
-        )
-        self.assertTrue(key.startswith("NULLIS2."))
-
-        ok = verify_license_key(key, public_key=pair1["public_key"], today=date(2026, 11, 28))
-        self.assertTrue(ok["valid"])
-        self.assertEqual(ok["tier"], "pro")
-        self.assertEqual(ok["seats"], 5)
-        self.assertEqual(ok["algorithm"], "Ed25519")
-        self.assertIn("audit_compliance_export", ok["features"])
-
-        # Reject key signed by a different private key
-        wrong_pub = verify_license_key(key, public_key=pair2["public_key"], today=date(2026, 11, 28))
-        self.assertFalse(wrong_pub["valid"])
-        self.assertEqual(wrong_pub["tier"], "community")
-
-        # Reject legacy symmetric keys
-        legacy = verify_license_key("LRAG1.Zm9v.YmFy", public_key=pair1["public_key"])
-        self.assertFalse(legacy["valid"])
-        self.assertIn("symmetric", legacy["error"].lower())
-
-        expired = verify_license_key(key, public_key=pair1["public_key"], today=date(2027, 2, 1))
-        self.assertFalse(expired["valid"])
-        self.assertIn("expired", expired["error"].lower())
-
-        # Tamper 1 character inside payload / signature
-        tampered = key[:-4] + ("AAAA" if not key.endswith("AAAA") else "BBBB")
-        bad = verify_license_key(tampered, public_key=pair1["public_key"])
-        self.assertFalse(bad["valid"])
-        self.assertEqual(bad["tier"], "community")
-
-    def test_audit_log_hash_chain_and_tamper_detection(self):
+    def test_audit_log_hash_chain_tamper_detection_and_export_gate(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             log = AuditLog(Path(tmpdir) / "audit.db")
             try:
@@ -275,10 +365,24 @@ class Phase9EnterpriseTests(unittest.TestCase):
                 check = log.verify_chain()
                 self.assertTrue(check["valid"])
                 self.assertEqual(check["total_events"], 2)
+                self.assertEqual(len(log.iter_events_asc()), 2)
 
-                csv_out = log.export_csv()
-                self.assertIn("a.pdf", csv_out)
-                json_out = json.loads(log.export_json())
+                with patch.dict(os.environ, {"NULLIS_DISABLE_PRO_PLUGIN": "1"}, clear=False):
+                    with self.assertRaises(ProFeatureRequiredError):
+                        export_audit_log_report(log, "csv", license_key="")
+
+                set_pro_plugin_override(FakeProPlugin())
+                with self.assertRaises(ProFeatureRequiredError):
+                    export_audit_log_report(log, "csv", license_key="")
+                csv_out = export_audit_log_report(
+                    log, "csv", license_key=FakeProPlugin._VALID_KEY
+                )
+                self.assertIn("entry_hash", csv_out)
+                json_out = json.loads(
+                    export_audit_log_report(
+                        log, "json", license_key=FakeProPlugin._VALID_KEY
+                    )
+                )
                 self.assertTrue(json_out["integrity"]["valid"])
                 self.assertEqual(len(json_out["events"]), 2)
 
@@ -291,6 +395,7 @@ class Phase9EnterpriseTests(unittest.TestCase):
                 self.assertFalse(tamper_check["valid"])
                 self.assertEqual(tamper_check["broken_at_id"], 1)
             finally:
+                set_pro_plugin_override(None)
                 log.close()
 
 
@@ -302,7 +407,7 @@ class Phase9WindowsAndPackagingTests(unittest.TestCase):
         self.assertFalse(st0["context_menu_enabled"])
         self.assertFalse(st0["autostart_enabled"])
 
-        st1 = win_integration.set_context_menu(True, registry=reg, project_root=ROOT)
+        win_integration.set_context_menu(True, registry=reg, project_root=ROOT)
         st1 = win_integration.set_autostart(True, registry=reg, project_root=ROOT)
         self.assertTrue(st1["context_menu_enabled"])
         self.assertTrue(st1["autostart_enabled"])
@@ -317,7 +422,6 @@ class Phase9WindowsAndPackagingTests(unittest.TestCase):
         self.assertFalse(st2["context_menu_enabled"])
         self.assertFalse(st2["autostart_enabled"])
 
-        # Test direct quick-add fallback against an unreachable localhost port
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             note = tmp / "quick_note.md"
@@ -371,6 +475,7 @@ class Phase9WindowsAndPackagingTests(unittest.TestCase):
 
 class Phase9ApiTests(unittest.TestCase):
     def setUp(self):
+        set_pro_plugin_override(None)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.env_patcher = patch.dict(
@@ -382,6 +487,7 @@ class Phase9ApiTests(unittest.TestCase):
                 "RAG_PROVIDER": "ollama",
                 "RAG_LLM_MODEL": "fake:4b",
                 "RAG_EMBED_MODEL": "fake-embed",
+                "NULLIS_DISABLE_PRO_PLUGIN": "1",
             },
             clear=False,
         )
@@ -396,49 +502,87 @@ class Phase9ApiTests(unittest.TestCase):
         self.client = TestClient(self.app)
 
     def tearDown(self):
+        set_pro_plugin_override(None)
         self.client.close()
         self.env_patcher.stop()
         self.tmp.cleanup()
 
     def test_phase9_endpoints_and_audit_recording(self):
-        # UI view module served cleanly
         js = self.client.get("/static/views/enterprise.js")
         self.assertEqual(js.status_code, 200)
         self.assertIn("registerEnterpriseView", js.text)
 
-        # Templates list + activate
+        # Community mode: only Community templates and no audit compliance export
         tmpls = self.client.get("/api/templates").json()
+        self.assertFalse(tmpls["pro_installed"])
         self.assertEqual(tmpls["active_template"], "general")
         act = self.client.post("/api/templates/activate", json={"template_id": "engineering"})
         self.assertEqual(act.status_code, 200)
         self.assertEqual(act.json()["active_template"], "engineering")
 
-        # License status + activation (Ed25519 NULLIS2.* keypair)
-        pair = generate_license_keypair()
-        key = issue_license_key(
-            "Acme Robotics",
-            tier="pro",
-            seats=3,
-            private_key=pair["private_key"],
-        )
-        self.assertTrue(key.startswith("NULLIS2."))
-        with patch.dict(os.environ, {"RAG_LICENSE_PUBLIC_KEY": pair["public_key"]}, clear=False):
-            bad = self.client.post("/api/license", json={"license_key": "NULLIS2.bad.sig"})
-            self.assertEqual(bad.status_code, 400)
-            good = self.client.post("/api/license", json={"license_key": key})
-            self.assertEqual(good.status_code, 200)
-            self.assertEqual(good.json()["tier"], "pro")
-            self.assertEqual(good.json()["algorithm"], "Ed25519")
-            lic_get = self.client.get("/api/license").json()
-            self.assertTrue(lic_get["has_key"])
-            self.assertEqual(lic_get["org"], "Acme Robotics")
+        comm_exp = self.client.get("/api/audit/export?format=csv")
+        self.assertEqual(comm_exp.status_code, 403)
 
-        # Windows integration API with FakeRegistry patched into win_integration
+        # Now mount FakeProPlugin to verify runtime Pro gating + unlocking end-to-end
+        set_pro_plugin_override(FakeProPlugin())
+        tmpls_pro = self.client.get("/api/templates").json()
+        self.assertTrue(tmpls_pro["pro_installed"])
+        locked_legal = self.client.post("/api/templates/activate", json={"template_id": "legal"})
+        self.assertEqual(locked_legal.status_code, 403)
+        locked_exp = self.client.get("/api/audit/export?format=csv")
+        self.assertEqual(locked_exp.status_code, 403)
+
+        bad_lic = self.client.post("/api/license", json={"license_key": "NULLIS2.bad.sig"})
+        self.assertEqual(bad_lic.status_code, 400)
+        good_lic = self.client.post(
+            "/api/license", json={"license_key": FakeProPlugin._VALID_KEY}
+        )
+        self.assertEqual(good_lic.status_code, 200)
+        self.assertEqual(good_lic.json()["tier"], "pro")
+
+        unlocked_legal = self.client.post("/api/templates/activate", json={"template_id": "legal"})
+        self.assertEqual(unlocked_legal.status_code, 200)
+
         fake_reg = FakeRegistry()
         with (
-            patch.object(win_integration, "get_integration_status", side_effect=lambda: win_integration._resolve_backend(fake_reg) and {"supported": True, "context_menu_enabled": fake_reg.key_exists(r"Software\Classes\Directory\shell\Nullis\command"), "autostart_enabled": fake_reg.get_value(win_integration.RUN_KEY, win_integration.APP_NAME) is not None, "extensions": [".pdf"], "quick_add_command": "cmd", "autostart_command": "auto"}),
-            patch.object(win_integration, "set_context_menu", side_effect=lambda enabled: fake_reg.set_value(r"Software\Classes\Directory\shell\Nullis\command", "", "cmd") if enabled else fake_reg.delete_tree(r"Software\Classes\Directory\shell\Nullis")),
-            patch.object(win_integration, "set_autostart", side_effect=lambda enabled: fake_reg.set_value(win_integration.RUN_KEY, win_integration.APP_NAME, "auto") if enabled else fake_reg.delete_value(win_integration.RUN_KEY, win_integration.APP_NAME)),
+            patch.object(
+                win_integration,
+                "get_integration_status",
+                side_effect=lambda: win_integration._resolve_backend(fake_reg)
+                and {
+                    "supported": True,
+                    "context_menu_enabled": fake_reg.key_exists(
+                        r"Software\Classes\Directory\shell\Nullis\command"
+                    ),
+                    "autostart_enabled": fake_reg.get_value(
+                        win_integration.RUN_KEY, win_integration.APP_NAME
+                    )
+                    is not None,
+                    "extensions": [".pdf"],
+                    "quick_add_command": "cmd",
+                    "autostart_command": "auto",
+                },
+            ),
+            patch.object(
+                win_integration,
+                "set_context_menu",
+                side_effect=lambda enabled: fake_reg.set_value(
+                    r"Software\Classes\Directory\shell\Nullis\command", "", "cmd"
+                )
+                if enabled
+                else fake_reg.delete_tree(r"Software\Classes\Directory\shell\Nullis"),
+            ),
+            patch.object(
+                win_integration,
+                "set_autostart",
+                side_effect=lambda enabled: fake_reg.set_value(
+                    win_integration.RUN_KEY, win_integration.APP_NAME, "auto"
+                )
+                if enabled
+                else fake_reg.delete_value(
+                    win_integration.RUN_KEY, win_integration.APP_NAME
+                ),
+            ),
         ):
             upd = self.client.post(
                 "/api/system/integration",
@@ -448,11 +592,9 @@ class Phase9ApiTests(unittest.TestCase):
             self.assertTrue(upd.json()["context_menu_enabled"])
             self.assertTrue(upd.json()["autostart_enabled"])
 
-        # Auto-updater unconfigured repo check
         up = self.client.get("/api/updates/check").json()
         self.assertFalse(up["configured"])
 
-        # Upload + chat should both write hash-chained audit records
         up_resp = self.client.post(
             "/api/workspaces/default/upload",
             files={"files": ("spec.md", b"# Spec\nMax payload is 128 MB.\n", "text/markdown")},

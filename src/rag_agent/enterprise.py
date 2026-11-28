@@ -1,79 +1,29 @@
-"""Phase 9 Commercial Readiness: vertical domain templates, offline licensing, and tamper-evident audit logs."""
+"""Community enterprise features (audit chain, core domain templates) + Pro plugin hooks."""
 
 from __future__ import annotations
 
-import base64
-import csv
 import hashlib
 import hmac
-import io
 import json
-import os
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+from rag_agent.plugins import ProFeatureRequiredError, get_pro_plugin
 
 GENESIS_HASH = "0" * 64
-# Embedded vendor Ed25519 public key only (the matching private key is NEVER shipped in client code).
-# Override with RAG_LICENSE_PUBLIC_KEY when testing or self-hosting custom license issuers.
-DEFAULT_PUBLIC_KEY_B64 = "_vgRKHONXqrUThEkI45l0c4kfucIzldcrb5naoLAYk8"
-_LICENSE_PREFIX = "NULLIS2"
-_LEGACY_SYMMETRIC_PREFIXES = {"LRAG1", "NULLIS1"}
 
-LICENSE_TIERS: dict[str, dict[str, Any]] = {
-    "community": {
-        "label": "Community (Apache-2.0)",
-        "features": [
-            "hybrid_rag",
-            "onnx_reranker",
-            "multi_workspace",
-            "batch_extract",
-            "finetune_export",
-            "audit_view",
-        ],
-    },
-    "pro": {
-        "label": "Pro Workstation",
-        "features": [
-            "hybrid_rag",
-            "onnx_reranker",
-            "multi_workspace",
-            "batch_extract",
-            "finetune_export",
-            "audit_view",
-            "audit_compliance_export",
-            "vertical_templates_pro",
-            "priority_updates",
-        ],
-    },
-    "team": {
-        "label": "Team / Enterprise",
-        "features": [
-            "hybrid_rag",
-            "onnx_reranker",
-            "multi_workspace",
-            "batch_extract",
-            "finetune_export",
-            "audit_view",
-            "audit_compliance_export",
-            "vertical_templates_pro",
-            "priority_updates",
-            "multi_seat",
-            "custom_branding",
-            "sso_ready",
-        ],
-    },
-}
+COMMUNITY_FEATURES: list[str] = [
+    "hybrid_rag",
+    "onnx_reranker",
+    "multi_workspace",
+    "batch_extract",
+    "finetune_export",
+    "audit_view",
+]
 
-VERTICAL_TEMPLATES: dict[str, dict[str, Any]] = {
+COMMUNITY_TEMPLATES: dict[str, dict[str, Any]] = {
     "general": {
         "id": "general",
         "name": "General Technical Assistant",
@@ -114,141 +64,131 @@ VERTICAL_TEMPLATES: dict[str, dict[str, Any]] = {
             "Check whether retention or throughput constraints differ across tiers.",
         ],
     },
-    "legal": {
-        "id": "legal",
-        "name": "Legal & Contract Review",
-        "category": "Legal",
-        "tier": "pro",
-        "description": "Highlights governing law, liability caps, termination notice, and DPAs.",
-        "system_prompt_addendum": (
-            "Domain focus (Legal): Quote defined terms, liability caps, notice periods, "
-            "indemnities, and governing law clauses verbatim before summarizing. Never infer "
-            "legal obligations absent from the text."
-        ),
-        "extract_fields": [
-            "parties",
-            "effective_date",
-            "term_and_renewal",
-            "termination_notice_days",
-            "liability_cap",
-            "governing_law",
-        ],
-        "extract_instructions": "Quote clause numbers or sections when present; mark 'Not specified' if absent.",
-        "sample_prompts": [
-            "Extract governing law, liability cap, and auto-renewal notice windows.",
-            "Identify any IP ownership, confidentiality exceptions, or non-compete clauses.",
-            "List all SLA credits or breach remedies defined in the agreement.",
-        ],
-    },
-    "financial": {
-        "id": "financial",
-        "name": "Financial Filings & Audit",
-        "category": "Finance",
-        "tier": "pro",
-        "description": "Structured extraction for revenue, EBITDA, debt covenants, and guidance.",
-        "system_prompt_addendum": (
-            "Domain focus (Financial): Preserve fiscal periods, currency codes, basis points, "
-            "GAAP vs. non-GAAP labels, and covenant ratios verbatim. Double-check totals "
-            "with `run_python_calc` when comparing periods."
-        ),
-        "extract_fields": [
-            "entity_and_period",
-            "revenue",
-            "operating_income_or_ebitda",
-            "cash_and_debt",
-            "risk_factors",
-        ],
-        "extract_instructions": "Keep exact currency units ($M, $B, EUR) and fiscal quarter/year labels.",
-        "sample_prompts": [
-            "Compare revenue, gross margin, and free cash flow across the last two periods.",
-            "Summarize debt maturities, interest rates, and financial covenants.",
-            "List material risk factors and regulatory contingencies disclosed.",
-        ],
-    },
-    "medical": {
-        "id": "medical",
-        "name": "Clinical & Medical Protocols",
-        "category": "Healthcare",
-        "tier": "pro",
-        "description": "Extracts trial endpoints, dosing criteria, contraindications, and SOPs.",
-        "system_prompt_addendum": (
-            "Domain focus (Clinical/Medical): Report inclusion/exclusion criteria, dosing "
-            "schedules, adverse-event thresholds, and protocol deviations strictly from text "
-            "with zero clinical extrapolation."
-        ),
-        "extract_fields": [
-            "protocol_or_study_id",
-            "population_criteria",
-            "intervention_and_dosage",
-            "primary_endpoint",
-            "contraindications",
-        ],
-        "extract_instructions": "Preserve exact dosages (mg/kg, schedules) and trial phase identifiers.",
-        "sample_prompts": [
-            "Summarize primary and secondary study endpoints and sample sizes.",
-            "Extract all exclusion criteria and grade >=3 adverse-event rules.",
-            "Compare protocol v1 vs. amendment dosing modifications.",
-        ],
-    },
 }
 
-
-def list_templates() -> list[dict[str, Any]]:
-    """Return all vertical domain templates in stable display order."""
-    return [dict(v) for v in VERTICAL_TEMPLATES.values()]
+# Backwards-compatible alias for Community templates included in the Apache-2.0 repository.
+VERTICAL_TEMPLATES: dict[str, dict[str, Any]] = COMMUNITY_TEMPLATES
 
 
-def get_template(template_id: str | None) -> dict[str, Any]:
-    """Return a vertical domain template by ID, falling back to 'general'."""
-    key = (template_id or "general").strip().lower()
-    return dict(VERTICAL_TEMPLATES.get(key, VERTICAL_TEMPLATES["general"]))
+def verify_license_key(
+    key: str,
+    *,
+    public_key: str | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Verify a commercial license via the Nullis Pro plugin, or return Community status."""
+    plugin = get_pro_plugin()
+    if plugin is not None:
+        res = dict(plugin.verify_license(key, public_key=public_key, today=today))
+        res["pro_installed"] = True
+        return res
 
+    cleaned = key.strip()
+    if not cleaned:
+        return {
+            "valid": True,
+            "tier": "community",
+            "label": "Community (Apache-2.0)",
+            "org": "Open Source Community",
+            "seats": 1,
+            "expires": None,
+            "features": list(COMMUNITY_FEATURES),
+            "algorithm": "none",
+            "pro_installed": False,
+            "error": None,
+        }
 
-def _b64u_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _b64u_decode(token: str) -> bytes:
-    padding = "=" * (-len(token) % 4)
-    return base64.urlsafe_b64decode(token + padding)
-
-
-def generate_license_keypair() -> dict[str, str]:
-    """Generate a raw 32-byte URL-safe base64 Ed25519 (private, public) keypair."""
-    priv = Ed25519PrivateKey.generate()
-    priv_raw = priv.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    pub_raw = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
     return {
-        "private_key": _b64u_encode(priv_raw),
-        "public_key": _b64u_encode(pub_raw),
+        "valid": False,
+        "tier": "community",
+        "label": "Community (Apache-2.0)",
+        "org": "",
+        "seats": 1,
+        "expires": None,
+        "features": list(COMMUNITY_FEATURES),
+        "algorithm": "none",
+        "pro_installed": False,
+        "error": "Nullis Pro plugin is not installed. Install Nullis Pro to activate a commercial license.",
     }
 
 
-def _load_public_key(public_key: str | None = None) -> Ed25519PublicKey:
-    b64 = (public_key or os.getenv("RAG_LICENSE_PUBLIC_KEY") or DEFAULT_PUBLIC_KEY_B64).strip()
-    raw = _b64u_decode(b64)
-    if len(raw) != 32:
-        raise ValueError("Ed25519 public key must be 32 raw bytes.")
-    return Ed25519PublicKey.from_public_bytes(raw)
+def has_pro_feature(feature: str, license_key: str = "") -> bool:
+    """Return True only when the Pro plugin is installed and an active key enables `feature`."""
+    plugin = get_pro_plugin()
+    if plugin is None:
+        return False
+    return bool(plugin.has_feature(feature, license_key))
 
 
-def _load_private_key(private_key: str | None = None) -> Ed25519PrivateKey:
-    b64 = (private_key or os.getenv("NULLIS_LICENSE_PRIVATE_KEY") or "").strip()
-    if not b64:
-        raise ValueError(
-            "Ed25519 private signing key required (pass private_key or set NULLIS_LICENSE_PRIVATE_KEY)."
+def list_templates(license_key: str = "") -> list[dict[str, Any]]:
+    """Return Community templates plus any Pro domain packs supplied by the Pro plugin."""
+    items = [dict(v, locked=False) for v in COMMUNITY_TEMPLATES.values()]
+    plugin = get_pro_plugin()
+    if plugin is not None:
+        unlocked = has_pro_feature("vertical_templates_pro", license_key)
+        for tmpl in plugin.list_pro_templates():
+            items.append(dict(tmpl, locked=not unlocked))
+    return items
+
+
+def get_template(
+    template_id: str | None,
+    *,
+    license_key: str = "",
+    enforce_license: bool = False,
+) -> dict[str, Any]:
+    """Return a permitted template by ID, raising ProFeatureRequiredError if locked when enforced."""
+    key = (template_id or "general").strip().lower()
+    if key in COMMUNITY_TEMPLATES:
+        return dict(COMMUNITY_TEMPLATES[key], locked=False)
+
+    plugin = get_pro_plugin()
+    if plugin is not None:
+        for tmpl in plugin.list_pro_templates():
+            if str(tmpl.get("id", "")).strip().lower() == key:
+                if has_pro_feature("vertical_templates_pro", license_key):
+                    return dict(tmpl, locked=False)
+                if enforce_license:
+                    raise ProFeatureRequiredError(
+                        f"Template '{key}' requires an active Nullis Pro or Team license."
+                    )
+                return dict(COMMUNITY_TEMPLATES["general"], locked=False)
+
+    return dict(COMMUNITY_TEMPLATES["general"], locked=False)
+
+
+def export_audit_log_report(
+    audit_log: "AuditLog",
+    fmt: str,
+    *,
+    license_key: str = "",
+) -> str:
+    """Export compliance audit logs via the Pro plugin after license verification."""
+    norm_fmt = fmt.strip().lower()
+    if norm_fmt not in {"csv", "json"}:
+        raise ValueError("format must be csv or json")
+    plugin = get_pro_plugin()
+    if plugin is None:
+        raise ProFeatureRequiredError(
+            "Audit compliance export requires the Nullis Pro plugin."
         )
-    raw = _b64u_decode(b64)
-    if len(raw) != 32:
-        raise ValueError("Ed25519 private key must be 32 raw bytes.")
-    return Ed25519PrivateKey.from_private_bytes(raw)
+    if not plugin.has_feature("audit_compliance_export", license_key):
+        raise ProFeatureRequiredError(
+            "Audit compliance export requires an active Nullis Pro or Team license."
+        )
+    if norm_fmt == "csv":
+        return str(plugin.export_audit_csv(audit_log))
+    return str(plugin.export_audit_json(audit_log))
+
+
+def generate_license_keypair() -> dict[str, str]:
+    """Delegate Ed25519 keypair generation to the commercial Pro package."""
+    plugin = get_pro_plugin()
+    if plugin is None:
+        raise ProFeatureRequiredError(
+            "License key generation requires the Nullis Pro package."
+        )
+    return dict(plugin.generate_keypair())
 
 
 def issue_license_key(
@@ -259,126 +199,21 @@ def issue_license_key(
     expires: str | None = None,
     private_key: str | None = None,
 ) -> str:
-    """Create an asymmetrically signed offline license key (`NULLIS2.<payload>.<ed25519_sig>`)."""
-    norm_tier = tier.strip().lower()
-    if norm_tier not in LICENSE_TIERS:
-        raise ValueError(f"Unknown license tier {tier!r}; choose from {list(LICENSE_TIERS)}")
-    priv = _load_private_key(private_key)
-    payload = {
-        "org": org.strip() or "Licensed Organization",
-        "tier": norm_tier,
-        "seats": max(1, int(seats)),
-        "expires": expires.strip() if expires else None,
-        "issued_at": datetime.now(timezone.utc).date().isoformat(),
-    }
-    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    encoded = _b64u_encode(raw_json)
-    signing_input = f"{_LICENSE_PREFIX}.{encoded}".encode("ascii")
-    sig_bytes = priv.sign(signing_input)
-    return f"{_LICENSE_PREFIX}.{encoded}.{_b64u_encode(sig_bytes)}"
-
-
-def _community_response(
-    *,
-    valid: bool,
-    error: str | None = None,
-    org: str = "",
-    seats: int = 1,
-    expires: str | None = None,
-) -> dict[str, Any]:
-    return {
-        "valid": valid,
-        "tier": "community",
-        "label": LICENSE_TIERS["community"]["label"],
-        "org": org,
-        "seats": seats,
-        "expires": expires,
-        "features": list(LICENSE_TIERS["community"]["features"]),
-        "algorithm": "Ed25519",
-        "error": error,
-    }
-
-
-def verify_license_key(
-    key: str,
-    *,
-    public_key: str | None = None,
-    today: date | None = None,
-) -> dict[str, Any]:
-    """Verify an Ed25519-signed offline license key using only the embedded public key."""
-    cleaned = key.strip()
-    if not cleaned:
-        return _community_response(valid=True, org="Open Source Community")
-
-    parts = cleaned.split(".")
-    if len(parts) != 3:
-        return _community_response(
-            valid=False,
-            error="Invalid license key format (expected NULLIS2.<payload>.<sig>).",
+    """Delegate Ed25519 license signing to the commercial Pro package."""
+    plugin = get_pro_plugin()
+    if plugin is None:
+        raise ProFeatureRequiredError(
+            "License key issuance requires the Nullis Pro package."
         )
-    prefix, encoded, sig_token = parts
-    if prefix in _LEGACY_SYMMETRIC_PREFIXES:
-        return _community_response(
-            valid=False,
-            error="Legacy symmetric HMAC license keys are disabled for security. Request an Ed25519 NULLIS2 key.",
+    return str(
+        plugin.issue_license(
+            org,
+            tier=tier,
+            seats=seats,
+            expires=expires,
+            private_key=private_key,
         )
-    if prefix != _LICENSE_PREFIX:
-        return _community_response(
-            valid=False,
-            error="Invalid license key prefix (expected NULLIS2).",
-        )
-
-    try:
-        pub = _load_public_key(public_key)
-        sig_bytes = _b64u_decode(sig_token)
-        signing_input = f"{prefix}.{encoded}".encode("ascii")
-        pub.verify(sig_bytes, signing_input)
-    except (InvalidSignature, ValueError, Exception):
-        return _community_response(
-            valid=False,
-            error="Ed25519 license signature verification failed.",
-        )
-
-    try:
-        payload = json.loads(_b64u_decode(encoded).decode("utf-8"))
-    except Exception:
-        return _community_response(valid=False, error="Corrupted license payload.")
-
-    tier = str(payload.get("tier") or "pro").lower()
-    if tier not in LICENSE_TIERS:
-        tier = "pro"
-    expires = payload.get("expires")
-    if expires:
-        try:
-            exp_date = date.fromisoformat(str(expires))
-        except ValueError:
-            return _community_response(
-                valid=False,
-                org=str(payload.get("org") or ""),
-                expires=str(expires),
-                error="Invalid license expiration date.",
-            )
-        ref_today = today or datetime.now(timezone.utc).date()
-        if ref_today > exp_date:
-            return _community_response(
-                valid=False,
-                org=str(payload.get("org") or ""),
-                seats=int(payload.get("seats") or 1),
-                expires=str(expires),
-                error=f"License expired on {expires}.",
-            )
-
-    return {
-        "valid": True,
-        "tier": tier,
-        "label": LICENSE_TIERS[tier]["label"],
-        "org": str(payload.get("org") or "Licensed User"),
-        "seats": max(1, int(payload.get("seats") or 1)),
-        "expires": expires,
-        "features": list(LICENSE_TIERS[tier]["features"]),
-        "algorithm": "Ed25519",
-        "error": None,
-    }
+    )
 
 
 def _compute_entry_hash(
@@ -394,7 +229,7 @@ def _compute_entry_hash(
 
 
 class AuditLog:
-    """Tamper-evident SHA-256 hash-chained SQLite audit log for compliance & teams."""
+    """Tamper-evident SHA-256 hash-chained SQLite audit log (local viewing & verification)."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -501,6 +336,30 @@ class AuditLog:
             )
         return out
 
+    def iter_events_asc(self) -> list[dict[str, Any]]:
+        """Return all audit rows ordered chronologically for authorized Pro exporters."""
+        rows = self.conn.execute("SELECT * FROM audit_events ORDER BY id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                details = json.loads(r["details_json"])
+            except json.JSONDecodeError:
+                details = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "timestamp": str(r["timestamp"]),
+                    "action": str(r["action"]),
+                    "workspace": str(r["workspace"]),
+                    "actor": str(r["actor"]),
+                    "details": details,
+                    "details_json": str(r["details_json"]),
+                    "prev_hash": str(r["prev_hash"]),
+                    "entry_hash": str(r["entry_hash"]),
+                }
+            )
+        return out
+
     def verify_chain(self) -> dict[str, Any]:
         """Recompute every entry hash in order and detect any chain break or row tampering."""
         rows = self.conn.execute("SELECT * FROM audit_events ORDER BY id ASC").fetchall()
@@ -536,52 +395,3 @@ class AuditLog:
             "broken_at_id": None,
             "latest_hash": expected_prev,
         }
-
-    def export_csv(self) -> str:
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(
-            ["id", "timestamp", "action", "workspace", "actor", "details_json", "prev_hash", "entry_hash"]
-        )
-        rows = self.conn.execute("SELECT * FROM audit_events ORDER BY id ASC").fetchall()
-        for r in rows:
-            writer.writerow(
-                [
-                    r["id"],
-                    r["timestamp"],
-                    r["action"],
-                    r["workspace"],
-                    r["actor"],
-                    r["details_json"],
-                    r["prev_hash"],
-                    r["entry_hash"],
-                ]
-            )
-        return buf.getvalue()
-
-    def export_json(self) -> str:
-        rows = self.conn.execute("SELECT * FROM audit_events ORDER BY id ASC").fetchall()
-        events = []
-        for r in rows:
-            try:
-                details = json.loads(r["details_json"])
-            except json.JSONDecodeError:
-                details = {}
-            events.append(
-                {
-                    "id": int(r["id"]),
-                    "timestamp": r["timestamp"],
-                    "action": r["action"],
-                    "workspace": r["workspace"],
-                    "actor": r["actor"],
-                    "details": details,
-                    "prev_hash": r["prev_hash"],
-                    "entry_hash": r["entry_hash"],
-                }
-            )
-        payload = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-            "integrity": self.verify_chain(),
-            "events": events,
-        }
-        return json.dumps(payload, indent=2, ensure_ascii=False)

@@ -19,6 +19,7 @@ from rag_agent.config import RagConfig
 from rag_agent.embeddings import OllamaEmbedder
 from rag_agent.enterprise import (
     AuditLog,
+    export_audit_log_report,
     generate_license_keypair,
     issue_license_key,
     verify_license_key,
@@ -27,6 +28,7 @@ from rag_agent.eval import run_evaluation
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip
 from rag_agent.ingestion import sync_paths
+from rag_agent.plugins import ProFeatureRequiredError
 from rag_agent.providers import create_provider
 from rag_agent.reranker import HfReranker
 from rag_agent.sample_data import generate_sample_pdfs
@@ -1105,7 +1107,7 @@ def audit_export_cmd(
         "exports/audit_log.csv"
     ),
 ) -> None:
-    """Export audit log to CSV or JSON compliance report."""
+    """Export audit log to CSV or JSON compliance report (requires Nullis Pro)."""
     norm_fmt = fmt.strip().lower()
     if norm_fmt not in {"csv", "json"}:
         console.print("[red]format must be csv or json[/red]")
@@ -1114,7 +1116,10 @@ def audit_export_cmd(
     cfg.ensure_dirs()
     log = AuditLog(cfg.index_dir / "audit.db")
     try:
-        content = log.export_csv() if norm_fmt == "csv" else log.export_json()
+        content = export_audit_log_report(log, norm_fmt, license_key=cfg.license_key)
+    except ProFeatureRequiredError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1)
     finally:
         log.close()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1157,14 +1162,18 @@ def license_keygen_cmd(
         Optional[Path], typer.Option("--out-dir", help="Optional directory to write key files")
     ] = None,
 ) -> None:
-    """Generate a new asymmetric Ed25519 signing keypair (keep private key strictly offline)."""
-    pair = generate_license_keypair()
+    """Generate a new asymmetric Ed25519 signing keypair (requires Nullis Pro package)."""
+    try:
+        pair = generate_license_keypair()
+    except ProFeatureRequiredError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1)
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "nullis_license_public.b64").write_text(pair["public_key"] + "\n", encoding="utf-8")
         (out_dir / "nullis_license_private.b64").write_text(pair["private_key"] + "\n", encoding="utf-8")
         console.print(f"[green]Wrote Ed25519 keypair into[/green] `{out_dir}`")
-    console.print(f"[bold]Public Key (safe to embed / RAG_LICENSE_PUBLIC_KEY):[/bold] {pair['public_key']}")
+    console.print(f"[bold]Public Key (safe to embed):[/bold] {pair['public_key']}")
     console.print(
         f"[bold yellow]Private Key (KEEP SECRET / NULLIS_LICENSE_PRIVATE_KEY):[/bold yellow] {pair['private_key']}"
     )
@@ -1181,10 +1190,10 @@ def license_issue_cmd(
         typer.Option("--private-key", help="Base64 Ed25519 private key (or set NULLIS_LICENSE_PRIVATE_KEY)"),
     ] = None,
 ) -> None:
-    """Sign an offline Ed25519 license key using your private signing key."""
+    """Sign an offline Ed25519 license key (requires Nullis Pro package)."""
     try:
         token = issue_license_key(org, tier=tier, seats=seats, expires=expires, private_key=private_key)
-    except ValueError as exc:
+    except (ProFeatureRequiredError, ValueError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     console.print(token)

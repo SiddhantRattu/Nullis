@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+      build_tauri:
+        description: "Also build optional Tauri v2 installer bundle"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,20 +45,59 @@ jobs:
       - name: Run offline unit & API test suite
         run: uv run --no-sync python -m unittest discover -s tests -v
 
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}".TrimStart("v")
+          } else {
+            $ver = "0.1.0"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Build portable archive + PyInstaller binary bundle
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".TrimStart("v")
-          .\scripts\build_release.ps1 -Version $tag -BundleExe
+          .\scripts\build_release.ps1 -Version "${{ steps.meta.outputs.version }}" -BundleExe
 
-      # Commercial signing via Azure Trusted Signing (runs automatically when AZURE_* secrets are configured)
+      # Stage 1 Signing (Nullis.exe): Free OSS signing via SignPath.io Foundation (primary)
+      - name: Upload unsigned Nullis.exe artifact for SignPath
+        id: upload-unsigned-exe
+        if: vars.SIGNPATH_ORG_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nullis-unsigned-exe
+          path: dist/pyinstaller/Nullis/Nullis.exe
+          retention-days: 1
+
+      - name: Sign Nullis.exe via SignPath.io
+        if: vars.SIGNPATH_ORG_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: nullis
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed-exe
+
+      - name: Replace Nullis.exe with SignPath-signed binary
+        if: vars.SIGNPATH_ORG_ID != ''
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "dist\signed-exe" -Filter "Nullis.exe" -File -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "SignPath-signed Nullis.exe was not found in dist\signed-exe." }
+          Copy-Item -Path $signed.FullName -Destination "dist\pyinstaller\Nullis\Nullis.exe" -Force
+
+      # Stage 1 Signing fallback: Commercial signing via Azure Trusted Signing
       - name: Sign standalone Nullis.exe via Azure Trusted Signing
-        if: env.AZURE_CLIENT_ID != '' && env.AZURE_TENANT_ID != '' && env.AZURE_CLIENT_SECRET != ''
+        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
         uses: azure/trusted-signing-action@v0.5.9
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -69,19 +119,46 @@ jobs:
             "$env:ProgramFiles(x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
-      - name: Compile Inno Setup Windows installer
+      - name: Compile Inno Setup Windows installer (wrapping signed Nullis.exe)
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".TrimStart("v")
-          iscc "/DMyAppVersion=$tag" packaging\windows\nullis.iss
+          iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\nullis.iss
 
+      # Stage 2 Signing (Nullis-Setup-*.exe): Free OSS signing via SignPath.io Foundation
+      - name: Upload unsigned Nullis-Setup installer for SignPath
+        id: upload-unsigned-installer
+        if: vars.SIGNPATH_ORG_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nullis-unsigned-installer
+          path: dist/Nullis-Setup-*.exe
+          retention-days: 1
+
+      - name: Sign Nullis-Setup installer via SignPath.io
+        if: vars.SIGNPATH_ORG_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: nullis
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed-installer
+
+      - name: Replace installer with SignPath-signed binary
+        if: vars.SIGNPATH_ORG_ID != ''
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "dist\signed-installer" -Filter "Nullis-Setup-*.exe" -File -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "SignPath-signed installer was not found in dist\signed-installer." }
+          Copy-Item -Path $signed.FullName -Destination (Join-Path "dist" $signed.Name) -Force
+
+      # Stage 2 Signing fallback: Commercial signing via Azure Trusted Signing
       - name: Sign Inno Setup installer via Azure Trusted Signing
-        if: env.AZURE_CLIENT_ID != '' && env.AZURE_TENANT_ID != '' && env.AZURE_CLIENT_SECRET != ''
+        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
         uses: azure/trusted-signing-action@v0.5.9
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -95,20 +172,6 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      # Free Open-Source Windows code signing via SignPath.io (runs if SIGNPATH_API_TOKEN is configured)
-      - name: Submit unsigned installer to SignPath.io (optional OSS signing)
-        if: env.SIGNPATH_API_TOKEN != '' && env.AZURE_CLIENT_ID == ''
-        uses: signpath/github-action-submit-signing-request@v1
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
-          project-slug: nullis
-          signing-policy-slug: release-signing
-          artifact-configuration-slug: default
-          output-artifact-directory: dist
-
       - name: Refresh SHA256SUMS.txt across all dist artifacts
         shell: pwsh
         run: |
@@ -121,13 +184,24 @@ jobs:
             }
           [System.IO.File]::WriteAllLines("dist\SHA256SUMS.txt", $lines, [System.Text.UTF8Encoding]::new($false))
 
-      - name: Upload PyInstaller sidecar for Tauri build
+      - name: Upload release artifacts for workflow verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: nullis-windows-release
+          path: |
+            dist/nullis-*.zip
+            dist/Nullis-Setup-*.exe
+            dist/SHA256SUMS.txt
+
+      - name: Upload PyInstaller sidecar for optional Tauri build
+        if: github.event_name == 'workflow_dispatch' && inputs.build_tauri == true
         uses: actions/upload-artifact@v4
         with:
           name: nullis-sidecar-win64
           path: dist/pyinstaller/Nullis/Nullis.exe
 
       - name: Attach portable zip, Setup.exe & SHA256SUMS to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -137,8 +211,9 @@ jobs:
           generate_release_notes: true
 
   build-tauri-windows:
-    name: Build & Sign Tauri v2 Desktop Shell (.msi / .exe)
+    name: Build Optional Tauri v2 Desktop Shell (.msi / .exe)
     needs: build-windows-installer
+    if: github.event_name == 'workflow_dispatch' && inputs.build_tauri == true
     runs-on: windows-latest
 
     steps:
@@ -171,12 +246,8 @@ jobs:
           npx tauri build
 
       - name: Sign Tauri installers via Azure Trusted Signing
-        if: env.AZURE_CLIENT_ID != '' && env.AZURE_TENANT_ID != '' && env.AZURE_CLIENT_SECRET != ''
+        if: vars.AZURE_SIGNING_ACCOUNT != '' && vars.SIGNPATH_ORG_ID == ''
         uses: azure/trusted-signing-action@v0.5.9
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -190,10 +261,10 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      - name: Attach Tauri installers to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload optional Tauri installers
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: nullis-tauri-win64
+          path: |
             packaging/tauri/src-tauri/target/release/bundle/msi/*.msi
             packaging/tauri/src-tauri/target/release/bundle/nsis/*.exe
-          generate_release_notes: true

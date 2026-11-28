@@ -28,8 +28,17 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
+      - name: Install Linux shared libraries (OpenCV / RapidOCR)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
+
       - name: Install dependencies
         run: uv sync --python ${{ matrix.python-version }}
+
+      - name: Verify core imports
+        run: uv run --no-sync python -c "import cv2, rapidocr_onnxruntime, onnxruntime, rag_agent; print('CORE_IMPORTS_OK')"
 
       - name: Run offline unit & API test suite
         run: uv run --no-sync python -m unittest discover -s tests -v

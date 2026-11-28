@@ -4,4 +4,5 @@ param(
 )
 
 Set-Location $PSScriptRoot
+$env:PYTHONPATH = Join-Path $PSScriptRoot "src"
 & ".\.venv\Scripts\python.exe" -m rag_agent desktop @ExtraArgs

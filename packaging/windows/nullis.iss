@@ -7,7 +7,7 @@
 
 #define MyAppName "Nullis"
 #define MyAppPublisher "Siddhant Rattu"
-#define MyAppURL "https://github.com/your-org/nullis"
+#define MyAppURL "https://github.com/SiddhantRattu/Nullis"
 #define MyAppExeName "Nullis.exe"
 
 [Setup]

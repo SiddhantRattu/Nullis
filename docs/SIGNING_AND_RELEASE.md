@@ -22,22 +22,34 @@ $env:NULLIS_LICENSE_PRIVATE_KEY = "<your-base64-private-key>"
 
 ---
 
-## 2. Signed Windows Installer Pipeline (`Nullis-Setup.exe` & Tauri `.msi`)
+## 2. Signed Windows Installer Pipeline (`Nullis-Setup-<ver>.exe`)
 
-Windows SmartScreen and Smart App Control block unsigned `.exe` binaries (`os error 4551`). [`.github/workflows/release.yml`](../.github/workflows/release.yml) automates building and signing both Inno Setup and Tauri v2 installers on any `v*` tag push.
+Windows SmartScreen and Smart App Control block unsigned `.exe` binaries (`os error 4551`). [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds both `Nullis.exe` (PyInstaller pure-ONNX) and `Nullis-Setup-<ver>.exe` (Inno Setup 6), signs **both** executables cleanly, updates `SHA256SUMS.txt`, and publishes a GitHub Release on every `v*` tag push.
 
-### Option A: Azure Trusted Signing (Commercial — Recommended for Companies/ISVs)
-Set these GitHub Repository Secrets & Variables:
+### Option A: SignPath.io Foundation (Recommended — Free for Public Open Source)
+
+**One-time enrollment checklist:**
+1. Make **`https://github.com/SiddhantRattu/Nullis`** **Public** under Apache-2.0 (SignPath Foundation only signs public OSI-approved repositories) and ensure CI passes cleanly on `main`.
+2. Verify the **Code Signing Policy** section in [`README.md`](../README.md) is pushed to `main` (SignPath Foundation requires public attribution, team roles, and a privacy statement).
+3. Apply for a free open-source signing organization at [SignPath Open Source](https://signpath.io/product/open-source).
+4. Inside your approved SignPath dashboard:
+   - Connect GitHub Actions as the **Trusted Build System** for `SiddhantRattu/Nullis`.
+   - Create project slug **`nullis`**, signing policy slug **`release-signing`**, and artifact configuration slug **`default`**.
+   - Generate an API token for automated signing submission.
+5. In **`SiddhantRattu/Nullis` → Settings → Secrets and variables → Actions**, configure:
+   - **Secret:** `SIGNPATH_API_TOKEN`
+   - **Repository Variable:** `SIGNPATH_ORG_ID`
+
+Once configured, `.github/workflows/release.yml` automatically signs both `Nullis.exe` and `Nullis-Setup-<ver>.exe` via `signpath/github-action-submit-signing-request@v3` on every release.
+
+### Option B: Azure Trusted Signing (Commercial / Private Repos)
+If switching to a paid/private commercial distribution, configure these GitHub Repository Secrets & Variables instead (leave `SIGNPATH_ORG_ID` unset):
 * **Secrets:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET`
 * **Variables:** `AZURE_SIGNING_ENDPOINT` (e.g. `https://eus.codesigning.azure.net`), `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`
 
-### Option B: SignPath.io (Free for Open-Source Projects)
-1. Enroll your public GitHub repo at SignPath.io (`project-slug: nullis`, `signing-policy-slug: release-signing`).
-2. Add GitHub Secret `SIGNPATH_API_TOKEN` and Variable `SIGNPATH_ORG_ID`.
-
-### Cutting a Release
+### Cutting a Signed Release (`v0.1.0`)
 ```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
-GitHub Actions runs the offline test suite, builds `Nullis.exe` (PyInstaller pure-ONNX), compiles `Nullis-Setup-0.1.0.exe` (Inno Setup 6) + Tauri v2 `.msi`/`.exe`, signs artifacts when credentials are present, generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+You can also trigger a dry-run unsigned/signed build anytime via **Actions → Release Signed Nullis Installers → Run workflow** (`workflow_dispatch`).

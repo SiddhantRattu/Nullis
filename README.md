@@ -133,7 +133,7 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 | --- | --- |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Complete end-user & power-user manual (Desktop UI, CLI, 8 GB VRAM tuning, Licensing, Troubleshooting) |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System internals, hybrid index layout, ONNX reranking, and agent tool schemas |
-| [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf) | 8-page technical & benchmark report PDF |
+| [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf) | 10-page technical, benchmark & commercialization report PDF |
 | [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) | Release builds, SHA-256 checksums, Windows signing, and Ed25519 key workflows |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guidelines, development setup, and offline test instructions |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and phase changelog |
@@ -149,6 +149,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 ```
 
 CI runs automatically on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml), and tagged releases (`v*.*.*`) trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Team Roles:** Committers, Reviewers, and Approvers — **Siddhant Rattu** (Project Maintainer).
+- **Privacy Policy:** Nullis executes **100% locally by default** (Ollama + ONNX Runtime) and does not transfer any user documents, queries, or telemetry to external networked systems unless explicitly configured or requested by the user (such as an optional OpenAI-compatible remote endpoint or a manual release update check).
 
 ## License
 

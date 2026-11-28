@@ -1,118 +1,252 @@
-# User Guide — Nullis
+# Nullis User Guide
 
-## 1. Quick Start on Windows
+Welcome to **Nullis** — a local-first agentic Hybrid RAG desktop application and CLI suite built by **Siddhant Rattu**. Every query runs on your own hardware using local Ollama models and pure ONNX cross-encoder reranking, producing verbatim-grounded answers with clickable page-level citations (`[filename, p.X]`).
 
-1. Install **Ollama** from `https://ollama.com/download/windows` and ensure it is running.
-2. Pull the starter models:
-   ```powershell
-   ollama pull qwen3.5:4b
-   ollama pull nomic-embed-text
-   ```
-3. Run the installer script (and optionally create a Desktop shortcut):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -CreateShortcut
-   ```
-4. Launch the Desktop App:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\launch_app.ps1
-   ```
-   *(If you run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, you can invoke `.\launch_app.ps1` directly without `-ExecutionPolicy Bypass`.)*
-   On first run, the **Setup Checklist** banner inside Chat verifies Ollama connectivity, checks your LLM and embedding models, and lets you click **Load Sample PDFs** to test immediately.
-
-*(Note: Clicking the window close button minimizes the app to the Windows system tray. Right-click the tray icon to reopen, sync watched folders, open in browser, or quit.)*
+> **Windows command convention:** Throughout this guide, invoke the Python CLI from the repository root with a leading `.\` (e.g., `.\.venv\Scripts\python.exe -m rag_agent ...`). This avoids PowerShell module resolution issues and avoids Windows Smart App Control `os error 4551` on unsigned `.venv\Scripts\*.exe` shims.
 
 ---
 
-## 2. Using Your Own PDFs, Markdown & Text Files
+## Table of Contents
 
-### Via the Desktop UI
-1. Open the **Knowledge Base** tab.
-2. Select or create a workspace (for example, `papers` or `manuals`).
-3. Drag and drop `.pdf`, `.md`, or `.txt` files into the upload box—or add a local folder under **Watched Folders** so Watchdog indexes new or edited files automatically.
+1. [Installation & First Launch](#1-installation--first-launch)
+2. [Desktop Interface & Keyboard Shortcuts](#2-desktop-interface--keyboard-shortcuts)
+3. [Workspaces, Multi-Format Ingestion, OCR & Watchers](#3-workspaces-multi-format-ingestion-ocr--watchers)
+4. [Chatting, Citations, Bookmarks & Exports](#4-chatting-citations-bookmarks--exports)
+5. [Agent Tools, Domain Templates & Batch Extraction](#5-agent-tools-domain-templates--batch-extraction)
+6. [Self-Improving Loop & Unsloth Fine-Tuning Export](#6-self-improving-loop--unsloth-fine-tuning-export)
+7. [Providers, Model Selection & 8 GB VRAM Tuning](#7-providers-model-selection--8-gb-vram-tuning)
+8. [Benchmarks, Audit Logs, Auto-Updater & Ed25519 Licensing](#8-benchmarks-audit-logs-auto-updater--ed25519-licensing)
+9. [Complete CLI Reference & Troubleshooting](#9-complete-cli-reference--troubleshooting)
 
-### Via the CLI
-Always invoke Python via `.\.venv\Scripts\python.exe` (with the leading `.\`):
+---
+
+## 1. Installation & First Launch
+
+### Step 1: Install Ollama & Pull Models
+Install [Ollama](https://ollama.com) and pull a chat model plus the default embedding model:
 
 ```powershell
-# Index a folder into the active workspace
-.\.venv\Scripts\python.exe -m rag_agent ingest .\data
-
-# Sync watched folders and prune deleted files
-.\.venv\Scripts\python.exe -m rag_agent sync
-
-# Inspect Stage 1 Hybrid vs. Stage 2 HF Reranker scores
-.\.venv\Scripts\python.exe -m rag_agent search "your technical term"
-
-# Ask a question with thinking & citations
-.\.venv\Scripts\python.exe -m rag_agent query "Summarize section 2 limits" --show-sources
-
-# Interactive terminal chat
-.\.venv\Scripts\python.exe -m rag_agent chat
+ollama pull qwen3.5:4b
+ollama pull nomic-embed-text:latest
 ```
 
----
-
-## 3. Switching Models & Providers
-
-You can switch models live in the **Chat** top bar, in **Settings & Hardware**, or via CLI:
+### Step 2: Clone & Set Up Nullis on Windows
+Clone the repository and run the automated bootstrap script, or sync manually with `uv`:
 
 ```powershell
-# List installed models and detected capabilities (tools, thinking, vision, context)
-.\.venv\Scripts\python.exe -m rag_agent models
-
-# Persist a different Ollama model
-.\.venv\Scripts\python.exe -m rag_agent config set llm_model phi4-mini:latest
-
-# Or connect to LM Studio / llama-server (OpenAI-compatible)
-.\.venv\Scripts\python.exe -m rag_agent config set provider openai_compatible
-.\.venv\Scripts\python.exe -m rag_agent config set openai_base_url http://127.0.0.1:1234/v1
+git clone https://github.com/SiddhantRattu/Nullis.git
+cd Nullis
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
 
-If you select a model that does not support tool calling (for example `dolphin-void-runner:latest`), `rag_mode = "auto"` automatically switches to **Direct Hybrid+Rerank RAG** so every model works out of the box.
-
----
-
-## 4. Managing Workspaces & Embedding Models
-
-Each workspace under `index/<name>/` stores its own SQLite database, NumPy embedding matrix, and embedding model metadata (`embed_model`, `embed_dim`):
-
+Manual `uv` setup:
 ```powershell
-.\.venv\Scripts\python.exe -m rag_agent workspace list
-.\.venv\Scripts\python.exe -m rag_agent workspace create manuals
-.\.venv\Scripts\python.exe -m rag_agent workspace use manuals
+uv sync
+.\.venv\Scripts\python.exe -m rag_agent init-samples
+.\.venv\Scripts\python.exe -m rag_agent ingest --workspace default
 ```
 
-If you change `embed_model`, create a new workspace or run `ingest --force` to rebuild the vectors cleanly—mixing vectors from different embedding models is blocked automatically.
-
----
-
-## 5. Evaluation Benchmarks
-
-Create a JSON test set modeled after [eval/sample_questions.json](../eval/sample_questions.json) (including 2–3 `"unanswerable": true` questions) and run it from the **Benchmarks** tab or CLI:
-
+### Step 3: Launch Desktop App or Browser Mode
 ```powershell
-.\.venv\Scripts\python.exe -m rag_agent eval eval\sample_questions.json --compare-baseline --no-think
+# Native pywebview desktop window + system tray icon
+.\.venv\Scripts\python.exe -m rag_agent desktop
+
+# Or open in your default browser at http://127.0.0.1:8000
+.\.venv\Scripts\python.exe -m rag_agent desktop --browser
 ```
 
-* Check **Retrieval Recall@5** first—if it is low, adjust chunk size (`RAG_CHUNK_SIZE_CHARS`) or test queries in the **Retrieval Debugger**.
-* Check **QA Pass Rate & Citations** second—lower `temperature` (`0.1–0.15`), enable thinking mode, or compare another model.
+Optional Windows conveniences:
+- **Start Menu & Desktop Shortcuts:** `powershell -ExecutionPolicy Bypass -File .\scripts\create_shortcuts.ps1`
+- **Quick Tray Launch Script:** `powershell -ExecutionPolicy Bypass -File .\launch_app.ps1`
+- **Windows Explorer `"Add to Nullis"` Context Menu:** `.\.venv\Scripts\python.exe -m rag_agent win-setup`
 
 ---
 
-## 6. Hardware & VRAM Tuning (8 GB GPUs)
+## 2. Desktop Interface & Keyboard Shortcuts
 
-* Keep `reranker_device = "cpu"` on 8 GB VRAM GPUs so `BAAI/bge-reranker-v2-m3` does not compete with Ollama for VRAM.
-* Keep `num_ctx = 8192` unless you enable quantized KV cache in Ollama:
+Nullis uses a minimalist monochrome **Auto / Light / Dark** interface organized into **7 views** in the left sidebar:
+
+| View | Purpose |
+| --- | --- |
+| **Chat** | Cited streaming Q&A, drag-and-drop upload, tool-call trace, Source Inspector, saved sessions & exports |
+| **Knowledge Base** | Workspace selector/creator, file upload, ingestion flags (OCR / Vision / Contextual), folder watcher toggle, indexed file list |
+| **Batch Extract** | Extract structured fields across every document in a workspace and export CSV tables |
+| **Self-Improve (HF)** | Inspect user ratings/corrections, filter by star threshold, and export JSONL datasets for Unsloth |
+| **Settings & Hardware** | Switch Ollama vs. OpenAI-compatible endpoints, tune `num_ctx`, toggle `reranker` / `reranker_device`, change theme & license |
+| **Benchmarks** | Run grounded accuracy and latency evaluations directly against workspace test sets |
+| **Templates & Admin** | Switch system prompt domain templates, verify/export SHA-256 audit logs, check updates |
+
+### Global Keyboard Shortcuts
+- **`Ctrl + K`**: Open the **Command Palette** (jump to any view, switch workspace, run re-ingest, toggle theme)
+- **`Ctrl + B`**: Collapse or expand the sidebar
+- **`Ctrl + Shift + L`**: Cycle theme (`Auto` → `Light` → `Dark`)
+
+---
+
+## 3. Workspaces, Multi-Format Ingestion, OCR & Watchers
+
+Nullis isolates indices into named **workspaces** (such as `default`, `legal`, or `research`) so unrelated corpora never bleed into each other.
+
+### Supported File Formats
+- **Documents:** `.pdf`, `.docx`, `.pptx`
+- **Spreadsheets & Structured Text:** `.xlsx`, `.csv`
+- **Plain Text & Notes:** `.md`, `.txt`
+
+### Advanced Ingestion Flags
+1. **Local OCR (`--ocr`)**: Uses `rapidocr-onnxruntime` when a PDF page yields little or no selectable text (scanned documents, diagrams, screenshots).
+2. **Vision Descriptions (`--vision`)**: Sends pages/images to a configured multimodal vision model (such as `qwen2.5vl`) to index embedded charts and figures.
+3. **Contextual Chunking (`--contextual`)**: Prepends a short document-level summary header to each chunk before embedding, improving recall on ambiguous pronoun/section references.
+4. **SHA-256 Deduplication & `--prune`**: Re-running `ingest` skips unchanged files via content hash. Pass `--prune` to remove deleted source files from the index, or `--force` to rebuild everything.
+
+### Drag-and-Drop, Explorer Menu & Folder Watchers
+- **In Chat or Knowledge Base:** Drag files straight onto the Chat pane or drop zone to ingest into the active workspace immediately.
+- **Right-click in Windows Explorer:** After running `win-setup`, right-click any supported file or folder → **Add to Nullis** (`quick-add` CLI).
+- **Real-time Folder Watchers:** Attach a folder to automatically re-index changes while Nullis Desktop runs:
   ```powershell
-  [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
-  [Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
+  .\.venv\Scripts\python.exe -m rag_agent workspace watch C:\Users\You\Documents\Papers --workspace research
   ```
-  After restarting Ollama, `num_ctx = 16384` runs reliably in 8 GB VRAM.
 
 ---
 
-## 7. Windows Troubleshooting
+## 4. Chatting, Citations, Bookmarks & Exports
 
-* **`CouldNotAutoLoadModule` in PowerShell:** Always include the leading `.\` (`.\.venv\Scripts\python.exe -m rag_agent ...`).
-* **Windows Application Control (`os error 4551`):** Unsigned `.exe` shims like `.venv\Scripts\rag-agent.exe` may be blocked by Windows Smart App Control. Always launch via `.\launch_app.ps1` or `.\.venv\Scripts\python.exe -m rag_agent ...`.
-* **Scanned image PDFs:** Install RapidOCR (`uv pip install --python .\.venv\Scripts\python.exe rapidocr-onnxruntime`) and toggle **Enable RapidOCR** in Settings (or pass `--ocr` to `ingest`).
+### Asking Grounded Questions & Inspecting Sources
+- Ask natural-language questions in **Chat**. Nullis displays live agent steps (`search_docs`, `read_page`, `list_docs`, `calculator`) as it verifies evidence.
+- Every factual claim includes clickable inline citations such as `[nebula_architecture_spec.pdf, p.1]`. Clicking a citation opens the **Source Inspector** drawer with the exact retrieved text, page number, and ONNX rerank confidence bar.
+- If the corpus does not support an answer, Nullis explicitly states that the documents do not contain the information instead of guessing.
+
+### Saved Sessions, Bookmarks & Export
+- Conversations are saved locally in your session list so you can revisit or resume threads.
+- Bookmark high-value answers for fast retrieval later.
+- Export any conversation as clean **Markdown (`.md`)** or structured **JSON (`.json`)**.
+
+---
+
+## 5. Agent Tools, Domain Templates & Batch Extraction
+
+### Built-In 4-Tool Agent Loop
+1. `search_docs(query, top_k)` — Hybrid Dense + BM25 + RRF + ONNX Cross-Encoder retrieval.
+2. `read_page(source, page)` — Reads the full verbatim page or slide so the agent never stops at a truncated snippet.
+3. `list_docs()` — Lists every indexed document and page/chunk count in the workspace.
+4. `calculator(expression)` — Exact Python math evaluation for percentages, totals, ratios, and conversions.
+
+### Domain Templates (**Templates & Admin** Tab)
+Select specialized system prompts tailored to your document set:
+- `general_research` — Balanced technical/research citation prompt (default)
+- `legal_contract` — Clause-exact contract obligation, liability, and date analysis
+- `financial_audit` — Strict numerical verification and variance commentary
+- `engineering_spec` — Precise limits, protocols, tolerances, and system specs
+
+### Structured Batch Extraction (**Batch Extract** Tab & CLI)
+Pull consistent attributes across all files in a workspace into a table or CSV:
+
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent extract "max_payload, rate_limit, retention_hot, retention_cold" `
+  --workspace default --instructions "Include units (MB, days, ms)" --out extracted_specs.csv
+```
+
+In the UI, select your **Workspace**, enter comma-separated **Fields to Extract**, optionally add formatting **Extra Instructions**, click **Extract Across Documents**, and download the resulting CSV.
+
+---
+
+## 6. Self-Improving Loop & Unsloth Fine-Tuning Export
+
+1. Under any assistant reply in **Chat**, submit a **1–5 star rating** and optional **expected correction**.
+2. Open the **Self-Improve (HF)** tab (or run `finetune-export`) to filter curated examples (`min_rating`, e.g., `4` stars and above).
+3. Export JSONL in **ShareGPT**, **Alpaca**, or **OpenAI** format:
+   ```powershell
+   .\.venv\Scripts\python.exe -m rag_agent finetune-export --min-rating 4 --format sharegpt --out logs/train_sharegpt.jsonl
+   ```
+4. Train a custom LoRA/QLoRA adapter with Unsloth, export to GGUF, register it in Ollama, and select your fine-tuned model inside **Settings & Hardware**.
+
+---
+
+## 7. Providers, Model Selection & 8 GB VRAM Tuning
+
+Nullis exposes persistent JSON settings via `config show`, `config set`, and the **Settings & Hardware** UI tab.
+
+### Local Ollama vs. OpenAI-Compatible Endpoints
+- **Local Ollama (Default):** `provider = "ollama"`, `base_url = "http://localhost:11434"`.
+- **OpenAI-Compatible (`openai_compat`):** Point `base_url` and optional `api_key` to LM Studio, vLLM, OpenRouter, or an enterprise gateway when external endpoints are permitted.
+
+### Recommended Settings for 8 GB VRAM GPUs (e.g., RTX 5060 Laptop)
+Nullis defaults are specifically tuned so an 8 GB GPU runs smoothly without CUDA OOM crashes (`exit status 0xc0000409`):
+- **`reranker_enabled = true`**, **`reranker_model = "BAAI/bge-reranker-v2-m3"`** (`onnx_model` INT8 quantized), and **`reranker_device = "cpu"`**: Offloads the ~570 MB ONNX cross-encoder to system RAM so your entire 8 GB GPU stays dedicated to Ollama KV cache and weights.
+- **`num_ctx = 8192`**: Safe default context window alongside `qwen3.5:4b` and `nomic-embed-text:latest`.
+- **Running `16384+` context:** Enable quantized KV cache in your environment before starting Ollama:
+  ```powershell
+  $env:OLLAMA_FLASH_ATTENTION = "1"
+  $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
+  ```
+
+---
+
+## 8. Benchmarks, Audit Logs, Auto-Updater & Ed25519 Licensing
+
+### Grounded Evaluation (`eval`)
+Run retrieval (`Recall@5`, `MRR@5`) and grounded answer accuracy against [`../eval/sample_questions.json`](../eval/sample_questions.json):
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent eval --file .\eval\sample_questions.json --workspace default
+```
+
+### Tamper-Evident Audit Log (`audit`)
+Every workspace mutation, license change, and query event is appended to a SHA-256 hash-chained log:
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent audit list --limit 25
+.\.venv\Scripts\python.exe -m rag_agent audit verify
+.\.venv\Scripts\python.exe -m rag_agent audit export --out audit_report.json
+```
+
+### Release Update Checker (`check-updates`)
+Checks GitHub Releases (or **Templates & Admin → Check for Updates**) without phoning home automatically unless requested:
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent check-updates
+```
+
+### Asymmetric Ed25519 Offline Licensing (`NULLIS2`)
+Nullis uses **Ed25519** asymmetric signatures (`NULLIS2.<payload>.<sig>`). Only the public key is bundled inside the application (`license status`, `license activate`), while vendor key generation (`license keygen`) and issuance (`license issue`) stay strictly offline. Legacy `LRAG1` symmetric keys are rejected.
+
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent license status
+.\.venv\Scripts\python.exe -m rag_agent license activate "NULLIS2.<payload>.<sig>"
+```
+
+See [SIGNING_AND_RELEASE.md](SIGNING_AND_RELEASE.md) for vendor key management and release signing procedures.
+
+---
+
+## 9. Complete CLI Reference & Troubleshooting
+
+### Quick CLI Summary
+- `status`, `models`, `init-samples`, `ingest`, `sync`, `search`, `query`, `chat`
+- `desktop`, `serve`, `extract`, `eval`, `finetune-export`, `quick-add`, `win-setup`, `check-updates`
+- `workspace {list,create,use,delete,watch,unwatch}`
+- `config {path,show,set,reset}`
+- `audit {list,verify,export}`
+- `license {status,activate,keygen,issue}`
+
+Run `--help` on any command for exact options:
+```powershell
+.\.venv\Scripts\python.exe -m rag_agent --help
+```
+
+### Troubleshooting
+
+| Issue | Resolution |
+| --- | --- |
+| **Smart App Control blocks `.venv\Scripts\*.exe` (`os error 4551`)** | Always run Python via `.\.venv\Scripts\python.exe -m rag_agent ...` with leading `.\`, or sign release binaries per [SIGNING_AND_RELEASE.md](SIGNING_AND_RELEASE.md). |
+| **PowerShell says `.ps1` is not digitally signed** | Run scripts with `powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1` (or `launch_app.ps1`). |
+| **Ollama `exit status 0xc0000409` or slow generation on 8 GB VRAM** | Confirm `reranker_device` is `"cpu"` and lower `num_ctx` to `8192` in **Settings & Hardware**, or enable `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0`. |
+| **Scanned PDF returns empty chunks** | Re-run ingestion with OCR enabled: `.\.venv\Scripts\python.exe -m rag_agent ingest --workspace default --ocr --force`. |
+| **First ONNX reranker run takes a few seconds** | The quantized `BAAI/bge-reranker-v2-m3` ONNX model downloads once from Hugging Face Hub and caches locally for subsequent instant startups. |
+| **First-time port `8000` conflict** | Pass a custom port: `.\.venv\Scripts\python.exe -m rag_agent serve --port 8010`. |
+
+---
+
+## Further Reading
+
+- [Project README](../README.md)
+- [Architecture Specification](ARCHITECTURE.md)
+- [Full Technical Report PDF](Nullis_Full_Report.pdf)
+- [Signing & Release Guide](SIGNING_AND_RELEASE.md)
+- [License (Apache-2.0)](../LICENSE) & [Notice](../NOTICE)

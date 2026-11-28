@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/assets/nullis-icon.svg" alt="Nullis" width="64" height="64">
+</p>
+
 # Nullis — Local-First Agentic Hybrid RAG Desktop & CLI Suite
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-black.svg)](LICENSE)

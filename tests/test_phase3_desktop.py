@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from rag_agent.desktop import create_tray_image
+from rag_agent.desktop import create_tray_image, resolve_app_icon_path
 from rag_agent.server import ServerRuntime, create_app
 from test_phase1 import FakeEmbedder, FakeProvider, FakeReranker
 
@@ -52,6 +52,7 @@ class TestPhase3Desktop(unittest.TestCase):
             self.assertEqual(r_root.status_code, 200)
             self.assertIn("text/html", r_root.headers.get("content-type", ""))
             self.assertIn("/static/main.js", r_root.text)
+            self.assertIn("/static/favicon.svg", r_root.text)
             self.assertIn("cmd-palette", r_root.text)
             self.assertIn('data-theme-mode="auto"', r_root.text)
             self.assertIn('data-theme-mode="light"', r_root.text)
@@ -67,6 +68,7 @@ class TestPhase3Desktop(unittest.TestCase):
 
             for static_path in (
                 "/static/main.js",
+                "/static/favicon.svg",
                 "/static/core/registry.js",
                 "/static/core/api.js",
                 "/static/core/icons.js",
@@ -90,6 +92,9 @@ class TestPhase3Desktop(unittest.TestCase):
         img = create_tray_image()
         self.assertEqual(img.size, (64, 64))
         self.assertEqual(img.mode, "RGBA")
+        icon_path = resolve_app_icon_path()
+        self.assertIsNotNone(icon_path)
+        self.assertTrue(icon_path.is_file())
 
         headless_linux = (
             sys.platform.startswith("linux")

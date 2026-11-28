@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/nullis-icon.svg" alt="Nullis" width="56" height="56">
+</p>
+
 # Nullis User Guide
 
 Welcome to **Nullis** — a local-first agentic Hybrid RAG desktop application and CLI suite built by **Siddhant Rattu**. Every query runs on your own hardware using local Ollama models and pure ONNX cross-encoder reranking, producing verbatim-grounded answers with clickable page-level citations (`[filename, p.X]`).

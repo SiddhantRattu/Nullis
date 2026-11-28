@@ -1146,11 +1146,12 @@ def license_activate_cmd(
     key: Annotated[str, typer.Argument(help="Ed25519 signed license key (NULLIS2....), or '' to clear")],
 ) -> None:
     """Validate and persist an Ed25519-signed license key to config.json."""
-    info = verify_license_key(key)
-    if key.strip() and not info["valid"]:
+    cleaned = "".join(key.split())
+    info = verify_license_key(cleaned)
+    if cleaned and not info["valid"]:
         console.print(f"[red]Invalid license key:[/red] {info['error']}")
         raise typer.Exit(code=1)
-    saved_path, _ = set_user_setting("license_key", key.strip())
+    saved_path, _ = set_user_setting("license_key", cleaned)
     console.print(
         f"[green]Activated {info['label']}[/green] for '{info['org']}' -> `{saved_path}`"
     )
@@ -1196,4 +1197,4 @@ def license_issue_cmd(
     except (ProFeatureRequiredError, ValueError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
-    console.print(token)
+    print(token)

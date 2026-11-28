@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
+import tempfile
 import threading
 import time
 import webbrowser
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,13 +22,14 @@ def create_tray_image(size: int = 64) -> Image.Image:
     """Draw a crisp 64x64 RGBA monochrome Nullis system tray icon in memory."""
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    pad = 4
+    pad = max(2, int(4 * (size / 64.0)))
+    radius = max(4, int(14 * (size / 64.0)))
     draw.rounded_rectangle(
         [pad, pad, size - pad, size - pad],
-        radius=14,
+        radius=radius,
         fill=(10, 10, 10, 255),
         outline=(56, 56, 56, 255),
-        width=2,
+        width=max(1, int(2 * (size / 64.0))),
     )
     fg = (250, 250, 250, 255)
     mid = (180, 180, 180, 255)
@@ -36,6 +41,71 @@ def create_tray_image(size: int = 64) -> Image.Image:
     draw.line([(16 * s, 33 * s), (32 * s, 41 * s), (48 * s, 33 * s)], fill=mid, width=max(2, int(4 * s)))
     draw.line([(16 * s, 43 * s), (32 * s, 51 * s), (48 * s, 43 * s)], fill=fg, width=max(2, int(4 * s)))
     return img
+
+
+def resolve_app_icon_path() -> Path | None:
+    """Locate packaging/windows/nullis.ico or render a temporary multi-size .ico fallback."""
+    candidates: list[Path] = [
+        Path(__file__).resolve().parents[2] / "packaging" / "windows" / "nullis.ico",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(0, Path(meipass) / "packaging" / "windows" / "nullis.ico")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    try:
+        fallback = Path(tempfile.gettempdir()) / "nullis_app.ico"
+        img = create_tray_image(256)
+        img.save(
+            str(fallback),
+            format="ICO",
+            sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)],
+        )
+        return fallback
+    except Exception:
+        return None
+
+
+def _apply_windows_app_id() -> None:
+    """Assign a dedicated Windows AppUserModelID so the taskbar displays Nullis's own icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "SiddhantRattu.Nullis.Desktop"
+        )
+    except Exception:
+        pass
+
+
+def _apply_win32_window_icon(window_title: str, icon_path: Path | None) -> None:
+    """Apply WM_SETICON (small & big) to the Win32 desktop window so titlebar and taskbar match."""
+    if sys.platform != "win32" or icon_path is None or not icon_path.exists():
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return
+        image_icon = 1
+        lr_loadfromfile = 0x0010
+        lr_defaultsize = 0x0040
+        wm_seticon = 0x0080
+        hicon_big = user32.LoadImageW(
+            None, str(icon_path), image_icon, 0, 0, lr_loadfromfile | lr_defaultsize
+        )
+        hicon_small = user32.LoadImageW(
+            None, str(icon_path), image_icon, 16, 16, lr_loadfromfile
+        )
+        if hicon_small:
+            user32.SendMessageW(hwnd, wm_seticon, 0, hicon_small)
+        if hicon_big:
+            user32.SendMessageW(hwnd, wm_seticon, 1, hicon_big)
+    except Exception:
+        pass
 
 
 class _BackgroundServer:
@@ -94,6 +164,9 @@ def run_desktop_app(
     browser_only: bool = False,
 ) -> None:
     """Launch the FastAPI backend, system tray icon, and native desktop window."""
+    _apply_windows_app_id()
+    app_icon = resolve_app_icon_path()
+
     url = f"http://{host}:{port}"
     owned_server: _BackgroundServer | None = None
     if not _server_already_healthy(host, port):
@@ -176,6 +249,9 @@ def run_desktop_app(
                 )
                 window_ref["window"] = win
 
+                def _on_shown() -> None:
+                    _apply_win32_window_icon("Nullis", app_icon)
+
                 def _on_closing() -> bool:
                     if quitting.is_set():
                         return True
@@ -185,8 +261,9 @@ def run_desktop_app(
                         return True
                     return False
 
+                win.events.shown += _on_shown
                 win.events.closing += _on_closing
-                webview.start()
+                webview.start(icon=str(app_icon) if app_icon else None)
             except Exception:
                 window_ref["window"] = None
                 webbrowser.open(url)

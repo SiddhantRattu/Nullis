@@ -1,0 +1,73 @@
+/**
+ * Plugin-style view and event registry so future phases (Saved Chats, MCP,
+ * Connectors, Fine-Tuning) register cleanly without touching shell code.
+ */
+
+export const appState = {
+  workspace: "default",
+  activeModel: "",
+  provider: "ollama",
+  workspaces: [],
+  models: [],
+  history: [],
+  lastSources: [],
+  streaming: false,
+  activeView: "chat",
+};
+
+const _views = [];
+const _listeners = new Map();
+
+export function on(event, handler) {
+  if (!_listeners.has(event)) _listeners.set(event, []);
+  _listeners.get(event).push(handler);
+  return () => {
+    const arr = _listeners.get(event) || [];
+    const idx = arr.indexOf(handler);
+    if (idx >= 0) arr.splice(idx, 1);
+  };
+}
+
+export function emit(event, detail) {
+  for (const fn of _listeners.get(event) || []) {
+    try {
+      fn(detail);
+    } catch (err) {
+      console.error(`[registry] listener error on ${event}:`, err);
+    }
+  }
+}
+
+export function registerView(def) {
+  const existingIdx = _views.findIndex((v) => v.id === def.id);
+  const entry = {
+    order: 100,
+    icon: "◆",
+    ...def,
+  };
+  if (existingIdx >= 0) _views[existingIdx] = entry;
+  else _views.push(entry);
+  _views.sort((a, b) => a.order - b.order);
+}
+
+export function getViews() {
+  return [..._views];
+}
+
+export function navigate(viewId) {
+  const view = _views.find((v) => v.id === viewId);
+  if (!view) return;
+  appState.activeView = viewId;
+
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === viewId);
+  });
+  document.querySelectorAll(".view").forEach((panel) => {
+    panel.classList.toggle("active", panel.id === `view-${viewId}`);
+  });
+
+  if (typeof view.onActivate === "function") {
+    view.onActivate();
+  }
+  emit("view:changed", viewId);
+}

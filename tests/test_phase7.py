@@ -1,0 +1,252 @@
+"""Tests for Phase 7: Saved chats, exports, sandboxed Python, web search, batch extract, Unsloth export."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import httpx
+import pymupdf
+from docx import Document
+from fastapi.testclient import TestClient
+
+from rag_agent.chat_store import ChatStore
+from rag_agent.config import RagConfig
+from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
+from rag_agent.extractor import batch_extract
+from rag_agent.finetune import build_finetune_bundle_zip
+from rag_agent.ingestion import sync_paths
+from rag_agent.providers.base import ChatResponse, LLMProvider, ModelCapabilities, ModelInfo, StreamChunk
+from rag_agent.server import ServerRuntime, create_app
+from rag_agent.tools_extra import run_sandboxed_python, search_web
+from rag_agent.workspaces import WorkspaceManager
+from test_phase1 import FakeEmbedder, FakeReranker
+from test_phase2_api import _RichFakeProvider
+
+
+class _MockExtractProvider(LLMProvider):
+    name = "mock-extract"
+
+    def list_models(self, include_capabilities: bool = False) -> list[ModelInfo]:
+        del include_capabilities
+        return [ModelInfo(name="qwen3.5:4b", provider=self.name)]
+
+    def get_capabilities(self, model: str) -> ModelCapabilities:
+        del model
+        return ModelCapabilities(tools=True)
+
+    def chat(self, model, messages, *, tools=None, temperature=0.15, num_ctx=8192, think=False):
+        del model, tools, temperature, num_ctx, think
+        text = messages[-1]["content"]
+        if "doc1.md" in text:
+            return ChatResponse(content='{"max_payload": "12 MB", "rate_limit": "450/s", "_pages": [1]}')
+        return ChatResponse(content='```json\n{"max_payload": "Not found", "rate_limit": "1000/s", "_pages": [1]}\n```')
+
+    def stream_chat(self, *args, **kwargs):
+        del args, kwargs
+        yield StreamChunk(kind="done")
+
+
+class TestPhase7(unittest.TestCase):
+    def test_chat_store_bookmarks_feedback_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "chats.db"
+            cs = ChatStore(db)
+            try:
+                t = cs.create_thread(workspace="default", model="qwen3.5:4b")
+                tid = t["thread_id"]
+                cs.add_message(tid, "user", "What is the gateway max payload?")
+                m_ans = cs.add_message(
+                    tid,
+                    "assistant",
+                    "The gateway max payload is 12 MB [spec.pdf, p.1].",
+                    mode="agent",
+                    sources=[
+                        {
+                            "filename": "spec.pdf",
+                            "page": 1,
+                            "section": "1. Gateway",
+                            "rerank_score": 0.96,
+                        }
+                    ],
+                    top_rerank_score=0.96,
+                )
+                mid = m_ans["msg_id"]
+
+                # Auto-title + search
+                listed = cs.list_threads(query="gateway max")
+                self.assertEqual(len(listed), 1)
+                self.assertIn("gateway", listed[0]["title"].lower())
+
+                # Bookmark + feedback
+                bm = cs.set_bookmark(mid, True)
+                self.assertTrue(bm["bookmarked"])
+                self.assertEqual(len(cs.list_bookmarks()), 1)
+
+                cs.set_feedback(mid, -1, corrected_answer="Max payload is 12 MB per POST [spec.pdf, p.1].")
+                fb = cs.list_feedback_records()
+                self.assertEqual(len(fb), 1)
+                self.assertEqual(fb[0]["question"], "What is the gateway max payload?")
+
+                thread = cs.get_thread(tid)
+                md = export_thread_markdown(thread, bookmarked_only=True)
+                self.assertIn("Cited Sources Appendix", md)
+                self.assertIn("spec.pdf", md)
+
+                docx_bytes = export_thread_docx(thread, bookmarked_only=True)
+                parsed_doc = Document(io.BytesIO(docx_bytes))
+                doc_text = "\n".join(p.text for p in parsed_doc.paragraphs)
+                self.assertIn("12 MB", doc_text)
+
+                pdf_bytes = export_thread_pdf(thread, bookmarked_only=True)
+                pdf_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+                self.assertGreaterEqual(len(pdf_doc), 1)
+                self.assertIn("12 MB", pdf_doc[0].get_text())
+                pdf_doc.close()
+
+                # Unsloth bundle zip
+                zip_bytes, stats = build_finetune_bundle_zip(
+                    cs, Path(tmp) / "logs", mode="all", include_high_conf_traces=False
+                )
+                self.assertEqual(stats["sft_count"], 1)
+                self.assertEqual(stats["dpo_count"], 1)
+                self.assertEqual(stats["grpo_count"], 1)
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    names = set(zf.namelist())
+                    self.assertTrue(
+                        {"sft_dataset.jsonl", "dpo_dataset.jsonl", "grpo_dataset.jsonl", "unsloth_finetune.ipynb", "Modelfile.template"}.issubset(names)
+                    )
+                    nb = json.loads(zf.read("unsloth_finetune.ipynb").decode("utf-8"))
+                    self.assertEqual(nb["nbformat"], 4)
+            finally:
+                cs.close()
+
+    def test_sandboxed_python_and_web_search(self) -> None:
+        ok_res = run_sandboxed_python("import math, numpy as np\nprint(round(math.sqrt(16) + float(np.mean([10, 20])), 2))")
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["stdout"], "19.0")
+
+        for bad_code in (
+            "import os\nprint(os.listdir('.'))",
+            "print(open('secret.txt').read())",
+            "print((1).__class__.__subclasses__())",
+        ):
+            bad_res = run_sandboxed_python(bad_code)
+            self.assertFalse(bad_res["ok"])
+            self.assertTrue(bad_res["error"])
+
+        timeout_res = run_sandboxed_python("while True:\n    pass", timeout_s=0.4)
+        self.assertFalse(timeout_res["ok"])
+        self.assertIn("timed out", timeout_res["error"].lower())
+
+        sample_html = (
+            '<div class="result"><a class="result__a" href="https://example.com/nebula">'
+            'Nebula Docs</a><a class="result__snippet">Nebula <b>v2.4</b> spec</a></div>'
+        )
+        transport = httpx.MockTransport(
+            lambda _req: httpx.Response(200, text=sample_html)
+        )
+        web_hits = search_web("Nebula v2.4", max_results=3, transport=transport)
+        self.assertEqual(len(web_hits), 1)
+        self.assertEqual(web_hits[0]["title"], "Nebula Docs")
+        self.assertEqual(web_hits[0]["url"], "https://example.com/nebula")
+
+    def test_batch_extract_and_phase7_api_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs_dir = root / "docs"
+            docs_dir.mkdir()
+            (docs_dir / "doc1.md").write_text("# Doc1\nMax payload 12 MB, rate 450/s.", encoding="utf-8")
+            (docs_dir / "doc2.md").write_text("# Doc2\nRate limit is 1000/s.", encoding="utf-8")
+
+            cfg_file = root / "LocalRAG" / "config.json"
+            old_env = {k: os.environ.get(k) for k in ("RAG_CONFIG_FILE", "RAG_INDEX_DIR", "RAG_LOGS_DIR")}
+            os.environ["RAG_CONFIG_FILE"] = str(cfg_file)
+            os.environ["RAG_INDEX_DIR"] = str(root / "index")
+            os.environ["RAG_LOGS_DIR"] = str(root / "logs")
+
+            try:
+                cfg = RagConfig.load(config_path=cfg_file)
+                store = WorkspaceManager(cfg.index_dir).open_store("default")
+                embedder = FakeEmbedder(dim=4)
+                reranker = FakeReranker()
+                sync_paths([docs_dir], store, embedder, cfg)
+
+                ext = batch_extract(
+                    store=store,
+                    embedder=embedder,
+                    reranker=reranker,
+                    provider=_MockExtractProvider(),
+                    config=cfg,
+                    fields=["max_payload", "rate_limit"],
+                )
+                self.assertEqual(ext["extracted_docs"], 2)
+                self.assertIn("12 MB", ext["csv_text"])
+                self.assertIn("1000/s", ext["csv_text"])
+                store.close()
+
+                rt = ServerRuntime(
+                    config_path=cfg_file,
+                    embedder_factory=lambda _c: FakeEmbedder(dim=4),
+                    reranker_factory=lambda _c: FakeReranker(),
+                    provider_factory=lambda _c: _RichFakeProvider(tools_supported=False),
+                )
+                app = create_app(runtime=rt, enable_watcher=False)
+                with TestClient(app) as client:
+                    # Streaming chat auto-creates saved thread & returns thread_id/msg_id in done
+                    r_stream = client.post(
+                        "/api/chat/stream",
+                        json={"question": "What is max payload?", "workspace": "default", "think": False},
+                    )
+                    self.assertEqual(r_stream.status_code, 200)
+                    done_payload = None
+                    cur_ev = None
+                    for line in r_stream.text.splitlines():
+                        if line.startswith("event:"):
+                            cur_ev = line[6:].strip()
+                        elif line.startswith("data:") and cur_ev == "done":
+                            done_payload = json.loads(line[5:].strip())
+                    self.assertIsNotNone(done_payload)
+                    tid = done_payload["thread_id"]
+                    mid = done_payload["msg_id"]
+                    self.assertTrue(tid)
+                    self.assertTrue(mid)
+
+                    self.assertEqual(len(client.get("/api/threads?q=payload").json()["threads"]), 1)
+                    self.assertTrue(client.post(f"/api/messages/{mid}/bookmark", json={}).json()["bookmarked"])
+                    self.assertEqual(
+                        client.post(
+                            f"/api/messages/{mid}/feedback",
+                            json={"rating": -1, "corrected_answer": "Corrected 12 MB"},
+                        ).json()["feedback_rating"],
+                        -1,
+                    )
+
+                    for fmt in ("md", "docx", "pdf"):
+                        r_exp = client.get(f"/api/threads/{tid}/export?format={fmt}")
+                        self.assertEqual(r_exp.status_code, 200)
+                        self.assertGreater(len(r_exp.content), 20)
+
+                    stats = client.get("/api/finetune/stats").json()
+                    self.assertEqual(stats["sft_count"], 1)
+                    self.assertEqual(stats["dpo_count"], 1)
+
+                    r_zip = client.post("/api/finetune/export", json={"mode": "all"})
+                    self.assertEqual(r_zip.status_code, 200)
+                    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+                        self.assertIn("unsloth_finetune.ipynb", zf.namelist())
+            finally:
+                for key, val in old_env.items():
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,32 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Build & release artifacts
+build/
+dist/
+exports/
+Nullis.lnk
+
+# User data, local indexes & runtime logs
+data/
+index/
+logs/
+eval/results_*.json
+
+# Secrets & OS/editor files
+.env
+.env.*
+private_keys/
+*_private.b64
+*.pem
+.Rhistory
+.DS_Store
+Thumbs.db

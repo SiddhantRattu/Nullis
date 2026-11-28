@@ -1,0 +1,941 @@
+"""Provider-agnostic Agentic RAG loop with automatic Direct-RAG fallback and streaming."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from rag_agent.config import RagConfig
+from rag_agent.embeddings import OllamaEmbedder
+from rag_agent.enterprise import get_template
+from rag_agent.providers.base import LLMProvider, ToolCall, ToolUnsupportedError
+from rag_agent.reranker import HfReranker
+from rag_agent.store import HybridStore
+from rag_agent.tools_extra import run_sandboxed_python, search_web
+
+SYSTEM_PROMPT = """You are a precise technical assistant backed by a local document retrieval system.
+
+Rules:
+1. Always call `search_documents` (or `exact_text_search` for error codes/IDs) before answering factual questions about the indexed documents.
+2. For multi-part questions, run focused searches for each distinct sub-topic. If a snippet looks cut off, call `read_surrounding_context`.
+3. If `search_documents` returns a LOW CONFIDENCE MATCH warning or misses the answer, rewrite the query with alternative keywords or use `exact_text_search` before concluding.
+4. For numerical calculations, statistics, or table/CSV aggregations, use `run_python_calc` instead of doing arithmetic in your head.
+5. Only use `web_search` (if enabled) when local documents clearly lack the answer, and cite web facts as `[Web: URL]`.
+6. Cite every document claim inline using the exact format `[filename, p.X]` (for example, `[nebula_architecture_spec.pdf, p.2]`).
+7. Never guess or invent numbers, commands, versions, or policies. If the evidence is missing after searching, state clearly that the information is not found."""
+
+DIRECT_SYSTEM_PROMPT = """You are a precise technical assistant. Answer the user's question using ONLY the retrieved document excerpts provided below.
+
+Rules:
+1. Cite every factual claim inline using the exact format `[filename, p.X]`.
+2. Never guess or invent numbers, commands, versions, or policies.
+3. If the provided excerpts do not contain enough evidence to answer the question, state clearly that the information is not found in the indexed documents."""
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_documents",
+            "description": (
+                "Search indexed documents using Hybrid search (dense embeddings + BM25) "
+                "followed by cross-encoder reranking. Use focused, keyword-rich queries."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query describing the fact, concept, or error code to find.",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Number of reranked chunks to return (default 5, max 8).",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_surrounding_context",
+            "description": (
+                "Read adjacent chunks before and after a retrieved chunk when a table, "
+                "procedure, or section is cut off."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "doc_id": {
+                        "type": "string",
+                        "description": "The doc_id returned by search_documents or exact_text_search.",
+                    },
+                    "chunk_index": {
+                        "type": "integer",
+                        "description": "The chunk_index of the hit to expand around.",
+                    },
+                    "window": {
+                        "type": "integer",
+                        "description": "Number of chunks before and after to include (default 2).",
+                        "default": 2,
+                    },
+                },
+                "required": ["doc_id", "chunk_index"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exact_text_search",
+            "description": (
+                "Case-insensitive exact substring or regex search across document text. "
+                "Best for exact error codes (e.g. ERR-ING-429), config keys, or numeric constants."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Exact substring or regex pattern to match.",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum matching chunks to return (default 5).",
+                        "default": 5,
+                    },
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_documents",
+            "description": "List all documents currently indexed in the local knowledge base.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+]
+
+PYTHON_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "run_python_calc",
+        "description": (
+            "Run sandboxed Python code (math, statistics, json, csv, re, numpy) to compute "
+            "calculations, totals, percentages, or analyze tables extracted from documents. Print the result."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Python snippet using safe builtins/math/statistics/numpy. Use print(...) for output.",
+                }
+            },
+            "required": ["code"],
+        },
+    },
+}
+
+WEB_SEARCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Search the public web when local indexed documents do not contain the answer."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Web search query."},
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum web results to return (default 5).",
+                    "default": 5,
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+@dataclass
+class AgentResult:
+    answer: str
+    thinking: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    retrieved_chunks: list[dict[str, Any]] = field(default_factory=list)
+    top_rerank_score: float = 0.0
+    latency_s: float = 0.0
+    mode: str = "agent"
+    provider: str = ""
+
+
+def serialize_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert retrieved chunks into UI-ready citation metadata."""
+    sources: list[dict[str, Any]] = []
+    for c in chunks:
+        text = str(c.get("text") or "")
+        preview = text.replace("\n", " ").strip()
+        if len(preview) > 220:
+            preview = preview[:220].rstrip() + "..."
+        sources.append(
+            {
+                "doc_id": c["doc_id"],
+                "filename": c["filename"],
+                "page": int(c["page"]),
+                "section": c["section"],
+                "chunk_index": int(c["chunk_index"]),
+                "rerank_score": round(float(c["rerank_score"]), 4)
+                if "rerank_score" in c
+                else None,
+                "preview": preview,
+                "text": text,
+            }
+        )
+    return sources
+
+
+def _format_chunks_for_tool(chunks: list[dict[str, Any]], include_score: bool = True) -> str:
+    if not chunks:
+        return "No matching chunks found."
+    lines: list[str] = []
+    for i, c in enumerate(chunks, start=1):
+        score_part = (
+            f" | rerank_score={c['rerank_score']:.3f}"
+            if include_score and "rerank_score" in c
+            else ""
+        )
+        header = (
+            f"[{i}] doc_id={c['doc_id']} | filename={c['filename']} | "
+            f"page={c['page']} | section={c['section']} | chunk_index={c['chunk_index']}"
+            f"{score_part}"
+        )
+        lines.append(f"{header}\n{c['text']}")
+    return "\n\n---\n\n".join(lines)
+
+
+class RagAgent:
+    """Model-agnostic RAG orchestrator supporting agentic tool loops and direct RAG fallback."""
+
+    def __init__(
+        self,
+        config: RagConfig,
+        store: HybridStore,
+        embedder: OllamaEmbedder,
+        reranker: HfReranker,
+        provider: LLMProvider,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.embedder = embedder
+        self.reranker = reranker
+        self.provider = provider
+
+    def retrieve_with_stages(
+        self, query: str, top_k: int | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float, float]:
+        """Run Stage 1 Hybrid and Stage 2 Rerank, returning candidates, hits, and ms timings."""
+        self.store.validate_embed_compatibility(self.config.embed_model)
+        k = top_k if top_k is not None else self.config.final_top_k
+
+        t_hyb = time.perf_counter()
+        q_vec = self.embedder.embed_query(query)
+        candidates = self.store.hybrid_search(
+            query=query,
+            query_vec=q_vec,
+            dense_top_k=self.config.dense_top_k,
+            bm25_top_k=self.config.bm25_top_k,
+            rrf_top_k=self.config.rerank_candidates,
+        )
+        hybrid_ms = (time.perf_counter() - t_hyb) * 1000.0
+
+        t_rr = time.perf_counter()
+        reranked = self.reranker.rerank(query=query, candidates=candidates, top_k=k)
+        rerank_ms = (time.perf_counter() - t_rr) * 1000.0
+        return candidates, reranked, hybrid_ms, rerank_ms
+
+    def retrieve(self, query: str, top_k: int | None = None) -> list[dict[str, Any]]:
+        """Run Stage 1 Hybrid (Dense + BM25 RRF) + Stage 2 HF Cross-Encoder Rerank."""
+        _, reranked, _, _ = self.retrieve_with_stages(query, top_k=top_k)
+        return reranked
+
+    def _resolve_mode(self) -> str:
+        mode = self.config.rag_mode.strip().lower()
+        if mode in {"agent", "direct"}:
+            return mode
+        caps = self.provider.get_capabilities(self.config.llm_model)
+        return "agent" if caps.tools else "direct"
+
+    def _system_prompt(self, *, direct: bool = False) -> str:
+        base = DIRECT_SYSTEM_PROMPT if direct else SYSTEM_PROMPT
+        tmpl = get_template(self.config.active_template)
+        addendum = str(tmpl.get("system_prompt_addendum") or "").strip()
+        if addendum:
+            return f"{base}\n\n{addendum}"
+        return base
+
+    def _active_tools(self) -> list[dict[str, Any]]:
+        tools = list(TOOLS)
+        if self.config.enable_python_tool:
+            tools.append(PYTHON_TOOL)
+        if self.config.enable_web_search:
+            tools.append(WEB_SEARCH_TOOL)
+        return tools
+
+    def _execute_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        collected_chunks: list[dict[str, Any]],
+        seen_keys: set[tuple[str, int]],
+    ) -> tuple[str, float]:
+        top_score = 0.0
+        if name == "search_documents":
+            query = str(args.get("query", "")).strip()
+            top_k = min(max(int(args.get("top_k", self.config.final_top_k)), 1), 8)
+            if not query:
+                return "Error: query must be non-empty.", 0.0
+            hits = self.retrieve(query, top_k=top_k)
+            for h in hits:
+                key = (h["doc_id"], int(h["chunk_index"]))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    collected_chunks.append(h)
+            if hits:
+                top_score = max(float(h.get("rerank_score", 0.0)) for h in hits)
+            formatted = _format_chunks_for_tool(hits, include_score=True)
+            if not hits or top_score < self.config.min_rerank_score:
+                formatted += (
+                    "\n\n[LOW CONFIDENCE MATCH: top rerank_score is below "
+                    f"{self.config.min_rerank_score:.2f}. Rewrite the query with alternative "
+                    "terms or try exact_text_search before concluding the fact is missing.]"
+                )
+            return formatted, top_score
+
+        if name == "read_surrounding_context":
+            doc_id = str(args.get("doc_id", "")).strip()
+            chunk_index = int(args.get("chunk_index", 0))
+            window = min(max(int(args.get("window", 2)), 1), 4)
+            hits = self.store.read_surrounding_context(doc_id, chunk_index, window=window)
+            for h in hits:
+                key = (h["doc_id"], int(h["chunk_index"]))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    collected_chunks.append(h)
+            return _format_chunks_for_tool(hits, include_score=False), 0.0
+
+        if name == "exact_text_search":
+            pattern = str(args.get("pattern", "")).strip()
+            max_results = min(max(int(args.get("max_results", 5)), 1), 10)
+            hits = self.store.exact_text_search(pattern, max_results=max_results)
+            for h in hits:
+                key = (h["doc_id"], int(h["chunk_index"]))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    collected_chunks.append(h)
+            return _format_chunks_for_tool(hits, include_score=False), 0.0
+
+        if name == "list_documents":
+            docs = self.store.list_documents()
+            if not docs:
+                return "No documents are currently indexed.", 0.0
+            return json.dumps(
+                [
+                    {
+                        "doc_id": d["doc_id"],
+                        "filename": d["filename"],
+                        "page_count": d["page_count"],
+                        "chunk_count": d["chunk_count"],
+                    }
+                    for d in docs
+                ],
+                indent=2,
+            ), 0.0
+
+        if name == "run_python_calc":
+            if not self.config.enable_python_tool:
+                return "Error: Python calculation tool is disabled in settings.", 0.0
+            code = str(args.get("code", ""))
+            res = run_sandboxed_python(code)
+            if res["ok"]:
+                return res["stdout"] or "(executed with no stdout output)", 0.0
+            return f"Python sandbox error: {res['error']}", 0.0
+
+        if name == "web_search":
+            if not self.config.enable_web_search:
+                return "Error: Web search tool is disabled in settings.", 0.0
+            q = str(args.get("query", "")).strip()
+            max_results = min(max(int(args.get("max_results", 5)), 1), 8)
+            if not q:
+                return "Error: query must be non-empty.", 0.0
+            try:
+                hits = search_web(q, max_results=max_results)
+            except Exception as exc:
+                return f"Web search error: {exc}", 0.0
+            if not hits:
+                return "No web results found.", 0.0
+            return "\n\n".join(
+                f"[{i}] {h['title']}\nURL: {h['url']}\n{h['snippet']}"
+                for i, h in enumerate(hits, start=1)
+            ), 0.0
+
+        return f"Error: Unknown tool '{name}'.", 0.0
+
+    def _build_direct_messages(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None,
+        hits: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        context_block = _format_chunks_for_tool(hits, include_score=True)
+        if not hits or top_score < self.config.min_rerank_score:
+            context_block += (
+                "\n\n[LOW CONFIDENCE MATCH: retrieved excerpts scored below "
+                f"{self.config.min_rerank_score:.2f}. Answer only if directly supported, "
+                "otherwise state that the information is not found.]"
+            )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._system_prompt(direct=True)}
+        ]
+        if history:
+            messages.extend(history)
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Retrieved Document Excerpts:\n{context_block}\n\n"
+                    f"Question: {question}"
+                ),
+            }
+        )
+        return messages
+
+    def _ask_direct(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        t0: float | None = None,
+    ) -> AgentResult:
+        start = t0 if t0 is not None else time.perf_counter()
+        hits = self.retrieve(question, top_k=self.config.final_top_k)
+        top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        messages = self._build_direct_messages(question, history, hits)
+
+        resp = self.provider.chat(
+            self.config.llm_model,
+            messages,
+            tools=None,
+            temperature=self.config.temperature,
+            num_ctx=self.config.num_ctx,
+            think=self.config.think,
+        )
+        return AgentResult(
+            answer=resp.content,
+            thinking=resp.thinking,
+            tool_calls=[],
+            retrieved_chunks=hits,
+            top_rerank_score=top_score,
+            latency_s=time.perf_counter() - start,
+            mode="direct",
+            provider=self.provider.name,
+        )
+
+    def _ask_agent(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        t0: float | None = None,
+    ) -> AgentResult:
+        start = t0 if t0 is not None else time.perf_counter()
+        self.store.validate_embed_compatibility(self.config.embed_model)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._system_prompt(direct=False)}
+        ]
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": question})
+
+        tool_logs: list[dict[str, Any]] = []
+        collected_chunks: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, int]] = set()
+        thinking_parts: list[str] = []
+        max_rerank_score = 0.0
+        final_answer = ""
+
+        active_tools = self._active_tools()
+        for step in range(self.config.max_agent_steps):
+            resp = self.provider.chat(
+                self.config.llm_model,
+                messages,
+                tools=active_tools,
+                temperature=self.config.temperature,
+                num_ctx=self.config.num_ctx,
+                think=self.config.think,
+            )
+            if resp.thinking:
+                thinking_parts.append(resp.thinking)
+
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": resp.content,
+            }
+            if resp.thinking:
+                assistant_msg["thinking"] = resp.thinking
+            if resp.tool_calls:
+                assistant_msg["tool_calls"] = resp.tool_calls
+            messages.append(assistant_msg)
+
+            if not resp.tool_calls:
+                final_answer = resp.content
+                break
+
+            for tc in resp.tool_calls:
+                tool_output, score = self._execute_tool(
+                    tc.name, tc.arguments, collected_chunks, seen_keys
+                )
+                max_rerank_score = max(max_rerank_score, score)
+                tool_logs.append(
+                    {
+                        "step": step + 1,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "top_rerank_score": round(score, 4),
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_name": tc.name,
+                        "tool_call_id": tc.id,
+                        "content": tool_output,
+                    }
+                )
+
+        if not final_answer:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Summarize your final answer now using only the retrieved evidence, "
+                        "with inline `[filename, p.X]` citations. If evidence is missing, "
+                        "state that it was not found in the indexed documents."
+                    ),
+                }
+            )
+            resp = self.provider.chat(
+                self.config.llm_model,
+                messages,
+                tools=None,
+                temperature=self.config.temperature,
+                num_ctx=self.config.num_ctx,
+                think=self.config.think,
+            )
+            final_answer = resp.content
+            if resp.thinking:
+                thinking_parts.append(resp.thinking)
+
+        return AgentResult(
+            answer=final_answer,
+            thinking="\n\n".join(thinking_parts),
+            tool_calls=tool_logs,
+            retrieved_chunks=collected_chunks,
+            top_rerank_score=max_rerank_score,
+            latency_s=time.perf_counter() - start,
+            mode="agent",
+            provider=self.provider.name,
+        )
+
+    def ask(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        log_trace: bool = True,
+    ) -> AgentResult:
+        """Run agentic RAG (or direct Hybrid+Rerank fallback if tools are unsupported)."""
+        t0 = time.perf_counter()
+        mode = self._resolve_mode()
+        if mode == "direct":
+            result = self._ask_direct(question, history=history, t0=t0)
+        else:
+            try:
+                result = self._ask_agent(question, history=history, t0=t0)
+            except ToolUnsupportedError:
+                result = self._ask_direct(question, history=history, t0=t0)
+
+        if log_trace:
+            self._append_trace(question, result)
+        return result
+
+    def _stream_direct(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None,
+        t0: float,
+    ) -> Iterator[dict[str, Any]]:
+        yield {"type": "mode", "mode": "direct"}
+        yield {
+            "type": "status",
+            "stage": "searching",
+            "text": "Searching documents (Hybrid Dense + BM25)...",
+        }
+        q_vec = self.embedder.embed_query(question)
+        candidates = self.store.hybrid_search(
+            query=question,
+            query_vec=q_vec,
+            dense_top_k=self.config.dense_top_k,
+            bm25_top_k=self.config.bm25_top_k,
+            rrf_top_k=self.config.rerank_candidates,
+        )
+        yield {
+            "type": "status",
+            "stage": "reranking",
+            "text": f"Reranking {len(candidates)} chunks with {self.config.reranker_model}...",
+        }
+        hits = self.reranker.rerank(
+            query=question, candidates=candidates, top_k=self.config.final_top_k
+        )
+        top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        messages = self._build_direct_messages(question, history, hits)
+
+        yield {
+            "type": "status",
+            "stage": "generating",
+            "text": f"Generating answer ({self.config.llm_model})...",
+        }
+        thinking_buf: list[str] = []
+        answer_buf: list[str] = []
+        thinking_notified = False
+        for chunk in self.provider.stream_chat(
+            self.config.llm_model,
+            messages,
+            tools=None,
+            temperature=self.config.temperature,
+            num_ctx=self.config.num_ctx,
+            think=self.config.think,
+        ):
+            if chunk.kind == "thinking":
+                if not thinking_notified:
+                    thinking_notified = True
+                    yield {"type": "status", "stage": "thinking", "text": "Thinking..."}
+                thinking_buf.append(chunk.text)
+                yield {"type": "thinking", "text": chunk.text}
+            elif chunk.kind == "token":
+                answer_buf.append(chunk.text)
+                yield {"type": "token", "text": chunk.text}
+
+        result = AgentResult(
+            answer="".join(answer_buf).strip(),
+            thinking="".join(thinking_buf).strip(),
+            tool_calls=[],
+            retrieved_chunks=hits,
+            top_rerank_score=top_score,
+            latency_s=time.perf_counter() - t0,
+            mode="direct",
+            provider=self.provider.name,
+        )
+        yield {"type": "sources", "sources": serialize_sources(hits)}
+        yield {"type": "done", "result": result}
+
+    def ask_stream(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        log_trace: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream structured status, thinking, tool, and token events for UIs."""
+        t0 = time.perf_counter()
+        self.store.validate_embed_compatibility(self.config.embed_model)
+        mode = self._resolve_mode()
+
+        if mode == "direct":
+            final_res: AgentResult | None = None
+            for ev in self._stream_direct(question, history, t0):
+                if ev["type"] == "done":
+                    final_res = ev["result"]
+                yield ev
+            if log_trace and final_res is not None:
+                self._append_trace(question, final_res)
+            return
+
+        yield {"type": "mode", "mode": "agent"}
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._system_prompt(direct=False)}
+        ]
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": question})
+
+        tool_logs: list[dict[str, Any]] = []
+        collected_chunks: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, int]] = set()
+        thinking_parts: list[str] = []
+        max_rerank_score = 0.0
+        final_answer = ""
+
+        try:
+            for step in range(self.config.max_agent_steps):
+                yield {
+                    "type": "status",
+                    "stage": "agent_step",
+                    "text": f"Agent step {step + 1}...",
+                }
+                step_thinking: list[str] = []
+                step_tokens: list[str] = []
+                step_calls: list[ToolCall] = []
+                thinking_notified = False
+
+                for chunk in self.provider.stream_chat(
+                    self.config.llm_model,
+                    messages,
+                    tools=self._active_tools(),
+                    temperature=self.config.temperature,
+                    num_ctx=self.config.num_ctx,
+                    think=self.config.think,
+                ):
+                    if chunk.kind == "thinking":
+                        if not thinking_notified:
+                            thinking_notified = True
+                            yield {
+                                "type": "status",
+                                "stage": "thinking",
+                                "text": "Thinking...",
+                            }
+                        step_thinking.append(chunk.text)
+                        yield {"type": "thinking", "text": chunk.text}
+                    elif chunk.kind == "token":
+                        step_tokens.append(chunk.text)
+                        yield {"type": "token", "text": chunk.text}
+                    elif chunk.kind == "tool_call" and chunk.tool_call is not None:
+                        step_calls.append(chunk.tool_call)
+
+                thinking_str = "".join(step_thinking).strip()
+                content_str = "".join(step_tokens).strip()
+                if thinking_str:
+                    thinking_parts.append(thinking_str)
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content_str,
+                }
+                if thinking_str:
+                    assistant_msg["thinking"] = thinking_str
+                if step_calls:
+                    assistant_msg["tool_calls"] = step_calls
+                messages.append(assistant_msg)
+
+                if not step_calls:
+                    final_answer = content_str
+                    break
+
+                for tc in step_calls:
+                    yield {
+                        "type": "tool_call",
+                        "step": step + 1,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }
+                    if tc.name == "search_documents":
+                        q = str(tc.arguments.get("query", "")).strip()
+                        top_k_arg = min(
+                            max(int(tc.arguments.get("top_k", self.config.final_top_k)), 1),
+                            8,
+                        )
+                        yield {
+                            "type": "status",
+                            "stage": "searching",
+                            "text": f"Searching documents for '{q}'...",
+                        }
+                        if not q:
+                            tool_output, score = "Error: query must be non-empty.", 0.0
+                        else:
+                            q_vec = self.embedder.embed_query(q)
+                            cands = self.store.hybrid_search(
+                                query=q,
+                                query_vec=q_vec,
+                                dense_top_k=self.config.dense_top_k,
+                                bm25_top_k=self.config.bm25_top_k,
+                                rrf_top_k=self.config.rerank_candidates,
+                            )
+                            yield {
+                                "type": "status",
+                                "stage": "reranking",
+                                "text": f"Reranking {len(cands)} chunks with {self.config.reranker_model}...",
+                            }
+                            hits = self.reranker.rerank(query=q, candidates=cands, top_k=top_k_arg)
+                            for h in hits:
+                                key = (h["doc_id"], int(h["chunk_index"]))
+                                if key not in seen_keys:
+                                    seen_keys.add(key)
+                                    collected_chunks.append(h)
+                            score = max(
+                                (float(h.get("rerank_score", 0.0)) for h in hits), default=0.0
+                            )
+                            tool_output = _format_chunks_for_tool(hits, include_score=True)
+                            if not hits or score < self.config.min_rerank_score:
+                                tool_output += (
+                                    "\n\n[LOW CONFIDENCE MATCH: top rerank_score is below "
+                                    f"{self.config.min_rerank_score:.2f}. Rewrite the query with "
+                                    "alternative terms or try exact_text_search before concluding the fact is missing.]"
+                                )
+                    else:
+                        yield {
+                            "type": "status",
+                            "stage": "tool",
+                            "text": f"Running {tc.name}...",
+                        }
+                        tool_output, score = self._execute_tool(
+                            tc.name, tc.arguments, collected_chunks, seen_keys
+                        )
+                    max_rerank_score = max(max_rerank_score, score)
+                    tool_logs.append(
+                        {
+                            "step": step + 1,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            "top_rerank_score": round(score, 4),
+                        }
+                    )
+                    yield {
+                        "type": "tool_result",
+                        "step": step + 1,
+                        "name": tc.name,
+                        "top_rerank_score": round(score, 4),
+                    }
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_name": tc.name,
+                            "tool_call_id": tc.id,
+                            "content": tool_output,
+                        }
+                    )
+
+            if not final_answer:
+                yield {
+                    "type": "status",
+                    "stage": "generating",
+                    "text": f"Synthesizing final answer ({self.config.llm_model})...",
+                }
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Summarize your final answer now using only the retrieved evidence, "
+                            "with inline `[filename, p.X]` citations. If evidence is missing, "
+                            "state that it was not found in the indexed documents."
+                        ),
+                    }
+                )
+                step_thinking = []
+                step_tokens = []
+                for chunk in self.provider.stream_chat(
+                    self.config.llm_model,
+                    messages,
+                    tools=None,
+                    temperature=self.config.temperature,
+                    num_ctx=self.config.num_ctx,
+                    think=self.config.think,
+                ):
+                    if chunk.kind == "thinking":
+                        step_thinking.append(chunk.text)
+                        yield {"type": "thinking", "text": chunk.text}
+                    elif chunk.kind == "token":
+                        step_tokens.append(chunk.text)
+                        yield {"type": "token", "text": chunk.text}
+                if step_thinking:
+                    thinking_parts.append("".join(step_thinking).strip())
+                final_answer = "".join(step_tokens).strip()
+
+            result = AgentResult(
+                answer=final_answer,
+                thinking="\n\n".join(thinking_parts),
+                tool_calls=tool_logs,
+                retrieved_chunks=collected_chunks,
+                top_rerank_score=max_rerank_score,
+                latency_s=time.perf_counter() - t0,
+                mode="agent",
+                provider=self.provider.name,
+            )
+            if log_trace:
+                self._append_trace(question, result)
+            yield {"type": "sources", "sources": serialize_sources(collected_chunks)}
+            yield {"type": "done", "result": result}
+
+        except ToolUnsupportedError:
+            final_res = None
+            for ev in self._stream_direct(question, history, t0):
+                if ev["type"] == "done":
+                    final_res = ev["result"]
+                yield ev
+            if log_trace and final_res is not None:
+                self._append_trace(question, final_res)
+
+    def ask_baseline(self, question: str) -> tuple[str, float]:
+        """Call the raw LLM with zero retrieval/tools for Step 5 comparison."""
+        t0 = time.perf_counter()
+        resp = self.provider.chat(
+            self.config.llm_model,
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Answer concisely and accurately. If you do not know the answer "
+                        "for certain, say you do not know."
+                    ),
+                },
+                {"role": "user", "content": question},
+            ],
+            tools=None,
+            temperature=self.config.temperature,
+            num_ctx=self.config.num_ctx,
+            think=self.config.think,
+        )
+        return resp.content, time.perf_counter() - t0
+
+    def _append_trace(self, question: str, result: AgentResult) -> None:
+        self.config.logs_dir.mkdir(parents=True, exist_ok=True)
+        trace_path = self.config.logs_dir / "traces.jsonl"
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "provider": result.provider,
+            "mode": result.mode,
+            "workspace": self.config.active_workspace,
+            "model": self.config.llm_model,
+            "think": self.config.think,
+            "question": question,
+            "tool_calls": result.tool_calls,
+            "top_rerank_score": round(result.top_rerank_score, 4),
+            "retrieved_sources": [
+                {
+                    "filename": c["filename"],
+                    "page": c["page"],
+                    "section": c["section"],
+                    "chunk_index": c["chunk_index"],
+                    "rerank_score": round(float(c["rerank_score"]), 4)
+                    if "rerank_score" in c
+                    else None,
+                }
+                for c in result.retrieved_chunks
+            ],
+            "answer": result.answer,
+            "latency_s": round(result.latency_s, 3),
+        }
+        with trace_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")

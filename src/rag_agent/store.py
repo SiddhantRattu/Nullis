@@ -1,0 +1,522 @@
+"""Local SQLite + NumPy + BM25 hybrid retrieval store."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from rank_bm25 import BM25Okapi
+
+from rag_agent.ingestion import ChunkRecord, DocumentMeta
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+
+class EmbeddingMismatchError(RuntimeError):
+    """Raised when the configured embedding model/dimension mismatches the index."""
+
+
+def tokenize(text: str) -> list[str]:
+    """Tokenize text while preserving compound technical identifiers and their parts."""
+    tokens: list[str] = []
+    for tok in _TOKEN_RE.findall(text.lower()):
+        tokens.append(tok)
+        if any(sep in tok for sep in ("-", "_", ".")):
+            for part in re.split(r"[-_.]+", tok):
+                if part:
+                    tokens.append(part)
+    return tokens
+
+
+class HybridStore:
+    """Persistent hybrid store combining dense embeddings, BM25, and SQLite metadata."""
+
+    def __init__(self, index_dir: Path) -> None:
+        self.index_dir = index_dir
+        self.index_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.index_dir / "store.db"
+        self.emb_path = self.index_dir / "embeddings.npy"
+
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+        self._embeddings: np.ndarray | None = None
+        self._bm25: BM25Okapi | None = None
+        self._bm25_corpus: list[set[str]] = []
+        self._bm25_row_indices: list[int] = []
+        self._chunk_cache: dict[int, dict[str, Any]] = {}
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS collection_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS documents (
+                doc_id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                page_count INTEGER NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                indexed_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chunks (
+                row_idx INTEGER PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                section TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                contextual_text TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chunks_doc_chunk
+            ON chunks (doc_id, chunk_index);
+            """
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _invalidate_caches(self) -> None:
+        self._embeddings = None
+        self._bm25 = None
+        self._bm25_corpus = []
+        self._bm25_row_indices = []
+        self._chunk_cache.clear()
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM collection_meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO collection_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def get_embed_info(self) -> tuple[str | None, int | None]:
+        model = self.get_meta("embed_model")
+        raw_dim = self.get_meta("embed_dim")
+        dim = int(raw_dim) if raw_dim is not None else None
+        if dim is None:
+            emb = self._load_embeddings()
+            if emb.ndim == 2 and emb.shape[0] > 0:
+                dim = int(emb.shape[1])
+        return model, dim
+
+    def record_embed_info(self, embed_model: str, embed_dim: int) -> None:
+        self.set_meta("embed_model", embed_model)
+        self.set_meta("embed_dim", str(embed_dim))
+
+    def validate_embed_compatibility(
+        self, embed_model: str, embed_dim: int | None = None
+    ) -> None:
+        """Ensure configured embedding model/dimension matches any existing chunks."""
+        if self.total_chunks() == 0:
+            return
+        stored_model, stored_dim = self.get_embed_info()
+        if stored_model and stored_model != embed_model:
+            raise EmbeddingMismatchError(
+                f"Workspace index uses embedding model '{stored_model}', "
+                f"but configured model is '{embed_model}'. "
+                "Re-index with `ingest --force` or switch to a new workspace."
+            )
+        if embed_dim is not None and stored_dim is not None and stored_dim != embed_dim:
+            raise EmbeddingMismatchError(
+                f"Workspace index embedding dimension is {stored_dim}, "
+                f"but model '{embed_model}' produced {embed_dim}. "
+                "Re-index with `ingest --force` or switch to a new workspace."
+            )
+
+    def clear(self) -> None:
+        """Remove all indexed documents, chunks, metadata, and embeddings."""
+        with self.conn:
+            self.conn.execute("DELETE FROM chunks")
+            self.conn.execute("DELETE FROM documents")
+            self.conn.execute("DELETE FROM collection_meta")
+        if self.emb_path.exists():
+            self.emb_path.unlink()
+        self._invalidate_caches()
+
+    def get_document_sha256(self, doc_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT sha256 FROM documents WHERE doc_id = ?", (doc_id,)
+        ).fetchone()
+        return str(row["sha256"]) if row else None
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT doc_id, filename, path, page_count, chunk_count, indexed_at
+            FROM documents
+            ORDER BY filename ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_document_paths(self) -> dict[str, tuple[str, str]]:
+        """Return mapping of normalized path string -> (doc_id, sha256)."""
+        rows = self.conn.execute(
+            "SELECT doc_id, path, sha256 FROM documents"
+        ).fetchall()
+        return {
+            str(Path(r["path"]).resolve()): (str(r["doc_id"]), str(r["sha256"]))
+            for r in rows
+        }
+
+    def total_chunks(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) AS c FROM chunks").fetchone()
+        return int(row["c"]) if row else 0
+
+    def _load_embeddings(self) -> np.ndarray:
+        if self._embeddings is not None:
+            return self._embeddings
+        if self.emb_path.exists():
+            arr = np.load(self.emb_path)
+            self._embeddings = arr.astype(np.float32, copy=False)
+        else:
+            self._embeddings = np.zeros((0, 0), dtype=np.float32)
+        return self._embeddings
+
+    def _load_all_chunks(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            FROM chunks
+            ORDER BY row_idx ASC
+            """
+        ).fetchall()
+        result = [dict(r) for r in rows]
+        self._chunk_cache = {c["row_idx"]: c for c in result}
+        return result
+
+    def _ensure_bm25(self) -> None:
+        if self._bm25 is not None:
+            return
+        chunks = self._load_all_chunks()
+        if not chunks:
+            self._bm25 = None
+            self._bm25_corpus = []
+            self._bm25_row_indices = []
+            return
+        corpus = [tokenize(c["contextual_text"]) for c in chunks]
+        self._bm25 = BM25Okapi(corpus)
+        self._bm25_corpus = [set(doc) for doc in corpus]
+        self._bm25_row_indices = [int(c["row_idx"]) for c in chunks]
+
+    def _get_chunk_by_row(self, row_idx: int) -> dict[str, Any] | None:
+        if row_idx in self._chunk_cache:
+            return dict(self._chunk_cache[row_idx])
+        row = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            FROM chunks
+            WHERE row_idx = ?
+            """,
+            (row_idx,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        self._chunk_cache[row_idx] = d
+        return dict(d)
+
+    def _compact_without_docs(self, exclude_doc_ids: set[str]) -> np.ndarray:
+        """Delete chunks belonging to exclude_doc_ids and renumber row_idx 0..M-1."""
+        existing_emb = self._load_embeddings()
+        remaining = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            FROM chunks
+            ORDER BY row_idx ASC
+            """
+        ).fetchall()
+        kept_rows = [r for r in remaining if str(r["doc_id"]) not in exclude_doc_ids]
+        keep_indices = [int(r["row_idx"]) for r in kept_rows]
+        if existing_emb.size > 0 and keep_indices:
+            kept_emb = existing_emb[keep_indices].astype(np.float32, copy=False)
+        else:
+            kept_emb = np.zeros((0, 0), dtype=np.float32)
+
+        self.conn.execute("DELETE FROM chunks")
+        for new_idx, r in enumerate(kept_rows):
+            self.conn.execute(
+                """
+                INSERT INTO chunks (
+                    row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_idx,
+                    r["doc_id"],
+                    r["filename"],
+                    r["page"],
+                    r["section"],
+                    r["chunk_index"],
+                    r["text"],
+                    r["contextual_text"],
+                ),
+            )
+        return kept_emb
+
+    def delete_documents(self, doc_ids: list[str]) -> int:
+        """Delete documents and compact chunks + embeddings.npy atomically."""
+        targets = {d for d in doc_ids if d}
+        if not targets:
+            return 0
+
+        placeholders = ",".join("?" for _ in targets)
+        existing_docs = self.conn.execute(
+            f"SELECT doc_id FROM documents WHERE doc_id IN ({placeholders})",
+            tuple(targets),
+        ).fetchall()
+        found_ids = {str(r["doc_id"]) for r in existing_docs}
+        if not found_ids:
+            return 0
+
+        with self.conn:
+            kept_emb = self._compact_without_docs(found_ids)
+            del_placeholders = ",".join("?" for _ in found_ids)
+            self.conn.execute(
+                f"DELETE FROM documents WHERE doc_id IN ({del_placeholders})",
+                tuple(found_ids),
+            )
+
+        if kept_emb.size > 0:
+            np.save(self.emb_path, kept_emb)
+        elif self.emb_path.exists():
+            self.emb_path.unlink()
+
+        self._invalidate_caches()
+        return len(found_ids)
+
+    def upsert_document(
+        self,
+        meta: DocumentMeta,
+        chunks: list[ChunkRecord],
+        embeddings: np.ndarray,
+    ) -> None:
+        """Insert or replace a document's chunks and keep row_idx aligned with embeddings.npy."""
+        if len(chunks) != len(embeddings):
+            raise ValueError(
+                f"Chunk count ({len(chunks)}) != embedding count ({len(embeddings)})"
+            )
+
+        existing_emb = self._load_embeddings()
+        old_rows = self.conn.execute(
+            "SELECT row_idx FROM chunks WHERE doc_id = ?", (meta.doc_id,)
+        ).fetchall()
+
+        with self.conn:
+            if old_rows:
+                existing_emb = self._compact_without_docs({meta.doc_id})
+                row = self.conn.execute(
+                    "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
+                ).fetchone()
+                base_idx = int(row["m"]) + 1
+            else:
+                row = self.conn.execute(
+                    "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
+                ).fetchone()
+                base_idx = int(row["m"]) + 1
+
+            for offset, chunk in enumerate(chunks):
+                self.conn.execute(
+                    """
+                    INSERT INTO chunks (
+                        row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        base_idx + offset,
+                        chunk.doc_id,
+                        chunk.filename,
+                        chunk.page,
+                        chunk.section,
+                        chunk.chunk_index,
+                        chunk.text,
+                        chunk.contextual_text,
+                    ),
+                )
+
+            self.conn.execute(
+                """
+                INSERT INTO documents (
+                    doc_id, filename, path, sha256, page_count, chunk_count, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    filename = excluded.filename,
+                    path = excluded.path,
+                    sha256 = excluded.sha256,
+                    page_count = excluded.page_count,
+                    chunk_count = excluded.chunk_count,
+                    indexed_at = excluded.indexed_at
+                """,
+                (
+                    meta.doc_id,
+                    meta.filename,
+                    meta.path,
+                    meta.sha256,
+                    meta.page_count,
+                    meta.chunk_count,
+                    meta.indexed_at,
+                ),
+            )
+
+        if embeddings.size > 0:
+            if existing_emb.size > 0:
+                merged = np.vstack([existing_emb, embeddings]).astype(np.float32)
+            else:
+                merged = embeddings.astype(np.float32)
+        else:
+            merged = existing_emb
+
+        if merged.size > 0:
+            np.save(self.emb_path, merged)
+        elif self.emb_path.exists():
+            self.emb_path.unlink()
+        self._invalidate_caches()
+
+    def dense_search(self, query_vec: np.ndarray, top_k: int) -> list[dict[str, Any]]:
+        """Cosine similarity search over L2-normalized embeddings."""
+        emb = self._load_embeddings()
+        if emb.size == 0 or top_k <= 0:
+            return []
+
+        scores = emb @ query_vec.astype(np.float32, copy=False)
+        k = min(top_k, len(scores))
+        if k == len(scores):
+            top_indices = np.argsort(-scores)
+        else:
+            part = np.argpartition(-scores, k - 1)[:k]
+            top_indices = part[np.argsort(-scores[part])]
+
+        results: list[dict[str, Any]] = []
+        for rank, idx in enumerate(top_indices, start=1):
+            chunk = self._get_chunk_by_row(int(idx))
+            if chunk is None:
+                continue
+            chunk["dense_score"] = float(scores[idx])
+            chunk["dense_rank"] = rank
+            results.append(chunk)
+        return results
+
+    def bm25_search(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """Keyword BM25 search over tokenized contextual chunks."""
+        self._ensure_bm25()
+        if self._bm25 is None or top_k <= 0:
+            return []
+
+        q_tokens = tokenize(query)
+        if not q_tokens:
+            return []
+
+        if len(self._bm25_corpus) <= 2:
+            # Robertson-Sparck-Jones IDF collapses to <= 0 when N <= 2; use token overlap
+            q_set = set(q_tokens)
+            scores = np.asarray(
+                [len(q_set & doc_set) / len(q_set) for doc_set in self._bm25_corpus],
+                dtype=np.float64,
+            )
+        else:
+            scores = self._bm25.get_scores(q_tokens)
+        top_positions = np.argsort(-scores)[:top_k]
+        results: list[dict[str, Any]] = []
+        for rank, pos in enumerate(top_positions, start=1):
+            score = float(scores[pos])
+            if score <= 0.0:
+                continue
+            row_idx = self._bm25_row_indices[int(pos)]
+            chunk = self._get_chunk_by_row(row_idx)
+            if chunk is None:
+                continue
+            chunk["bm25_score"] = score
+            chunk["bm25_rank"] = rank
+            results.append(chunk)
+        return results
+
+    def hybrid_search(
+        self,
+        query: str,
+        query_vec: np.ndarray,
+        dense_top_k: int = 25,
+        bm25_top_k: int = 25,
+        rrf_top_k: int = 25,
+        rrf_k: int = 60,
+    ) -> list[dict[str, Any]]:
+        """Fuse dense vector and BM25 rankings using Reciprocal Rank Fusion (RRF)."""
+        dense_hits = self.dense_search(query_vec, dense_top_k)
+        bm25_hits = self.bm25_search(query, bm25_top_k)
+
+        fused: dict[int, dict[str, Any]] = {}
+        for hit in dense_hits:
+            ridx = int(hit["row_idx"])
+            entry = fused.setdefault(ridx, dict(hit))
+            entry["dense_rank"] = hit["dense_rank"]
+            entry["dense_score"] = hit["dense_score"]
+            entry["rrf_score"] = entry.get("rrf_score", 0.0) + 1.0 / (rrf_k + hit["dense_rank"])
+
+        for hit in bm25_hits:
+            ridx = int(hit["row_idx"])
+            entry = fused.setdefault(ridx, dict(hit))
+            entry["bm25_rank"] = hit["bm25_rank"]
+            entry["bm25_score"] = hit["bm25_score"]
+            entry["rrf_score"] = entry.get("rrf_score", 0.0) + 1.0 / (rrf_k + hit["bm25_rank"])
+
+        ranked = sorted(fused.values(), key=lambda x: x["rrf_score"], reverse=True)
+        return ranked[:rrf_top_k]
+
+    def read_surrounding_context(
+        self,
+        doc_id: str,
+        chunk_index: int,
+        window: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Fetch neighboring chunks around a hit to recover split tables or sections."""
+        low = max(0, chunk_index - max(0, window))
+        high = chunk_index + max(0, window)
+        rows = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            FROM chunks
+            WHERE doc_id = ? AND chunk_index BETWEEN ? AND ?
+            ORDER BY chunk_index ASC
+            """,
+            (doc_id, low, high),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def exact_text_search(self, pattern: str, max_results: int = 5) -> list[dict[str, Any]]:
+        """Case-insensitive regex/substring search across raw chunk text."""
+        if not pattern.strip():
+            return []
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            compiled = re.compile(re.escape(pattern), re.IGNORECASE)
+
+        chunks = self._load_all_chunks()
+        matches: list[dict[str, Any]] = []
+        for c in chunks:
+            if compiled.search(c["text"]) or compiled.search(c["contextual_text"]):
+                matches.append(dict(c))
+                if len(matches) >= max_results:
+                    break
+        return matches

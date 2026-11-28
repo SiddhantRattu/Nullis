@@ -1,0 +1,190 @@
+"""Pure ONNX Runtime + Hugging Face Tokenizers cross-encoder reranker (zero PyTorch)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from huggingface_hub import HfApi, hf_hub_download
+
+from rag_agent.config import RagConfig
+
+ONNX_PRESETS: dict[str, tuple[str, str]] = {
+    "BAAI/bge-reranker-v2-m3": (
+        "onnx-community/bge-reranker-v2-m3-ONNX",
+        "onnx/model_int8.onnx",
+    ),
+    "onnx-community/bge-reranker-v2-m3-ONNX": (
+        "onnx-community/bge-reranker-v2-m3-ONNX",
+        "onnx/model_int8.onnx",
+    ),
+    "cross-encoder/ms-marco-MiniLM-L-6-v2": (
+        "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "onnx/model_quint8_avx2.onnx",
+    ),
+    "Xenova/bge-reranker-base": (
+        "Xenova/bge-reranker-base",
+        "onnx/model_int8.onnx",
+    ),
+}
+
+_PREFERRED_ONNX_FILES = (
+    "onnx/model_int8.onnx",
+    "onnx/model_quantized.onnx",
+    "onnx/model_quint8_avx2.onnx",
+    "onnx/model.onnx",
+    "model_int8.onnx",
+    "model.onnx",
+)
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    clipped = np.clip(x, -50.0, 50.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def resolve_onnx_model(model_id: str) -> tuple[str, str]:
+    """Resolve a Hugging Face model ID to (onnx_repo_id, onnx_filename)."""
+    cleaned = model_id.strip()
+    if cleaned in ONNX_PRESETS:
+        return ONNX_PRESETS[cleaned]
+
+    try:
+        repo_files = HfApi().list_repo_files(cleaned)
+    except Exception:
+        return cleaned, "onnx/model_int8.onnx"
+
+    for candidate in _PREFERRED_ONNX_FILES:
+        if candidate in repo_files:
+            return cleaned, candidate
+
+    onnx_files = [f for f in repo_files if f.endswith(".onnx")]
+    if onnx_files:
+        return cleaned, onnx_files[0]
+    return cleaned, "onnx/model_int8.onnx"
+
+
+def resolved_repo_id(model_id: str) -> str:
+    """Return the Hugging Face repo ID used for ONNX caching checks."""
+    cleaned = model_id.strip()
+    if cleaned in ONNX_PRESETS:
+        return ONNX_PRESETS[cleaned][0]
+    return cleaned
+
+
+class HfReranker:
+    """Lazy-loading ONNX Runtime cross-encoder reranker."""
+
+    def __init__(self, config: RagConfig) -> None:
+        self.config = config
+        self._session: Any | None = None
+        self._tokenizer: Any | None = None
+        self._input_names: set[str] = set()
+        self._repo_id: str | None = None
+        self._onnx_file: str | None = None
+
+    def _ensure_session(self) -> tuple[Any, Any]:
+        if self._session is not None and self._tokenizer is not None:
+            return self._session, self._tokenizer
+
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        repo_id, onnx_file = resolve_onnx_model(self.config.reranker_model)
+        self._repo_id = repo_id
+        self._onnx_file = onnx_file
+
+        tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
+        model_path = hf_hub_download(repo_id=repo_id, filename=onnx_file)
+
+        # Download external weights file if the ONNX file uses external data
+        data_candidate = f"{onnx_file}_data"
+        try:
+            repo_files = HfApi().list_repo_files(repo_id)
+            if data_candidate in repo_files:
+                hf_hub_download(repo_id=repo_id, filename=data_candidate)
+        except Exception:
+            pass
+
+        tokenizer = Tokenizer.from_file(str(Path(tok_path)))
+        tokenizer.enable_truncation(max_length=512)
+        tokenizer.enable_padding(pad_id=0, pad_token="<pad>")
+
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        available = ort.get_available_providers()
+        if (
+            self.config.reranker_device.strip().lower() == "cuda"
+            and "CUDAExecutionProvider" in available
+        ):
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
+
+        session = ort.InferenceSession(
+            str(Path(model_path)),
+            sess_options=opts,
+            providers=providers,
+        )
+        self._session = session
+        self._tokenizer = tokenizer
+        self._input_names = {inp.name for inp in session.get_inputs()}
+        return session, tokenizer
+
+    def _score_pairs(self, pairs: list[tuple[str, str]], batch_size: int = 16) -> np.ndarray:
+        session, tokenizer = self._ensure_session()
+        raw_logits: list[float] = []
+
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start : start + batch_size]
+            encodings = tokenizer.encode_batch(batch)
+            feed: dict[str, np.ndarray] = {}
+            if "input_ids" in self._input_names:
+                feed["input_ids"] = np.asarray(
+                    [enc.ids for enc in encodings], dtype=np.int64
+                )
+            if "attention_mask" in self._input_names:
+                feed["attention_mask"] = np.asarray(
+                    [enc.attention_mask for enc in encodings], dtype=np.int64
+                )
+            if "token_type_ids" in self._input_names:
+                feed["token_type_ids"] = np.asarray(
+                    [enc.type_ids for enc in encodings], dtype=np.int64
+                )
+
+            outputs = session.run(None, feed)
+            logits = np.asarray(outputs[0], dtype=np.float64)
+            if logits.ndim == 2:
+                logits = logits[:, 0]
+            else:
+                logits = logits.reshape(-1)
+            raw_logits.extend(logits.tolist())
+
+        return np.asarray(raw_logits, dtype=np.float64)
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        top_k: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Score (query, contextual_text) pairs via ONNX Runtime and return top_k."""
+        if not candidates:
+            return []
+
+        limit = top_k if top_k is not None else self.config.final_top_k
+        pairs = [(query, c["contextual_text"]) for c in candidates]
+        raw_scores = self._score_pairs(pairs)
+        probs = np.clip(_sigmoid(raw_scores), 0.0, 1.0)
+
+        scored: list[dict[str, Any]] = []
+        for cand, raw, prob in zip(candidates, raw_scores, probs):
+            item = dict(cand)
+            item["raw_rerank_score"] = float(raw)
+            item["rerank_score"] = float(prob)
+            scored.append(item)
+
+        scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+        return scored[:limit]

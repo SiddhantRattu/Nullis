@@ -1,0 +1,212 @@
+import { $, apiJson, esc, showToast } from "../core/api.js";
+import { icon } from "../core/icons.js";
+import { emit, registerView } from "../core/registry.js";
+
+async function loadSettingsAndHardware() {
+  try {
+    const [hw, cfgData] = await Promise.all([
+      apiJson("/api/hardware"),
+      apiJson("/api/settings"),
+    ]);
+    const gpu = hw.gpus && hw.gpus[0];
+    $("hardware-summary").innerHTML = `
+      <div class="hw-stat"><div class="label">CPU</div><div class="val">${hw.cpu.physical_cores}C / ${hw.cpu.logical_cores}T</div></div>
+      <div class="hw-stat"><div class="label">System RAM</div><div class="val">${hw.ram.available_gb} / ${hw.ram.total_gb} GB free</div></div>
+      <div class="hw-stat"><div class="label">GPU</div><div class="val">${gpu ? `${esc(gpu.name)} (${gpu.vram_total_gb} GB)` : "None detected"}</div></div>
+      <div class="hw-stat"><div class="label">Recommended ONNX / Context</div><div class="val">${esc(hw.guidance.recommended_reranker_device)} · ctx=${hw.guidance.recommended_num_ctx}</div></div>
+    `;
+    $("hardware-tips").innerHTML = (hw.guidance.tips || [])
+      .map((t) => `<li>• ${esc(t)}</li>`)
+      .join("");
+
+    $("settings-path").textContent = `Config file: ${cfgData.config_file}`;
+    const eff = cfgData.effective;
+    const form = $("settings-form");
+    Object.keys(eff).forEach((key) => {
+      const el = form.elements.namedItem(key);
+      if (!el) return;
+      if (el.type === "checkbox") el.checked = Boolean(eff[key]);
+      else if (key === "openai_api_key" && eff[key] === "***set***") el.value = "";
+      else el.value = eff[key] ?? "";
+    });
+  } catch (err) {
+    $("settings-status").textContent = `Load error: ${err.message}`;
+  }
+}
+
+async function saveSettings() {
+  const form = $("settings-form");
+  const payload = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === "checkbox") payload[el.name] = el.checked;
+    else if (el.name === "openai_api_key" && !el.value) continue;
+    else if (el.type === "number") payload[el.name] = Number(el.value);
+    else payload[el.name] = el.value;
+  }
+  $("settings-status").textContent = "Saving...";
+  try {
+    await apiJson("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    $("settings-status").textContent = "Settings saved.";
+    showToast("Settings saved", "ok");
+    emit("app:refresh");
+  } catch (err) {
+    $("settings-status").textContent = `Save failed: ${err.message}`;
+    showToast(err.message, "err");
+  }
+}
+
+export function registerSettingsView() {
+  registerView({
+    id: "settings",
+    label: "Settings & Hardware",
+    icon: "⚙️",
+    iconHtml: icon("settings"),
+    order: 30,
+    onActivate: () => loadSettingsAndHardware(),
+    render: (panel) => {
+      panel.innerHTML = `
+        <header class="topbar">
+          <h2>Settings &amp; Hardware Guidance</h2>
+          <div class="topbar-group">
+            <button class="btn btn-ghost" id="btn-test-conn">Test Provider Connection</button>
+            <button class="btn btn-danger" id="btn-reset-settings">Reset Defaults</button>
+            <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+          </div>
+        </header>
+
+        <div class="card" id="hardware-card">
+          <h3>Local Hardware &amp; ONNX Tuning Guidance</h3>
+          <div id="hardware-summary" class="hw-grid">Loading hardware info...</div>
+          <ul id="hardware-tips" class="tips-list"></ul>
+        </div>
+
+        <div class="card">
+          <div class="row-between mb-sm">
+            <h3>Provider, ONNX Reranker &amp; Ingestion Configuration</h3>
+            <div class="topbar-group">
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="BAAI/bge-reranker-v2-m3">bge-reranker-v2-m3 (INT8)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ms-marco-MiniLM-L-6-v2">ms-marco-MiniLM (Fast)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="Xenova/bge-reranker-base">bge-reranker-base (INT8)</button>
+            </div>
+          </div>
+          <div class="muted small mb-sm" id="settings-path"></div>
+          <form id="settings-form" class="form-grid">
+            <div class="settings-group-title">Provider &amp; Models</div>
+            <label>Provider
+              <select name="provider">
+                <option value="ollama">ollama</option>
+                <option value="openai_compatible">openai_compatible</option>
+              </select>
+            </label>
+            <label>Ollama Host <input type="text" name="ollama_host"></label>
+            <label>OpenAI-Compatible Base URL <input type="text" name="openai_base_url"></label>
+            <label>OpenAI API Key (optional) <input type="password" name="openai_api_key" placeholder="Leave blank if unchanged"></label>
+            <label>Default LLM Model <input type="text" name="llm_model"></label>
+            <label>Embedding Model <input type="text" name="embed_model"></label>
+
+            <div class="settings-group-title">ONNX Reranker &amp; Retrieval Tuning</div>
+            <label>ONNX Reranker Model <input type="text" name="reranker_model"></label>
+            <label>Reranker Device
+              <select name="reranker_device">
+                <option value="cpu">cpu</option>
+                <option value="cuda">cuda</option>
+              </select>
+            </label>
+            <label>RAG Mode
+              <select name="rag_mode">
+                <option value="auto">auto</option>
+                <option value="agent">agent</option>
+                <option value="direct">direct</option>
+              </select>
+            </label>
+            <label>Context Window (num_ctx) <input type="number" name="num_ctx" min="1024" step="512"></label>
+            <label>Temperature <input type="number" name="temperature" min="0" max="2" step="0.05"></label>
+            <label>Chunk Size (chars) <input type="number" name="chunk_size_chars" min="400" step="100"></label>
+
+            <div class="settings-group-title">Agent Capabilities &amp; Document Parsing</div>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">Thinking Mode</span>
+                <span class="toggle-desc">Show chain-of-thought reasoning when supported</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="think"><span class="toggle-slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">RapidOCR (Scanned PDFs)</span>
+                <span class="toggle-desc">Extract text from image-only pages offline</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="enable_ocr"><span class="toggle-slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">Vision Chart &amp; Diagram Parsing</span>
+                <span class="toggle-desc">Use multimodal LLM captions on PDF figures</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="enable_vision_parsing"><span class="toggle-slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">Contextual Chunk Summaries</span>
+                <span class="toggle-desc">Prepend 1-sentence LLM context at ingest</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="enable_contextual_summaries"><span class="toggle-slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">Sandboxed Python Tool</span>
+                <span class="toggle-desc">Allow isolated math, stats &amp; table analysis</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="enable_python_tool"><span class="toggle-slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title">Web Search Fallback</span>
+                <span class="toggle-desc">Opt-in DuckDuckGo search when local docs lack facts</span>
+              </span>
+              <span class="toggle-switch"><input type="checkbox" name="enable_web_search"><span class="toggle-slider"></span></span>
+            </label>
+          </form>
+          <div class="muted small mt-sm" id="settings-status"></div>
+        </div>
+      `;
+
+      panel.querySelectorAll(".preset-reranker").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("settings-form").elements.namedItem("reranker_model").value = btn.dataset.model;
+          showToast(`Selected ONNX preset: ${btn.dataset.model}`, "info");
+        });
+      });
+
+      $("btn-save-settings").addEventListener("click", saveSettings);
+      $("btn-reset-settings").addEventListener("click", async () => {
+        await apiJson("/api/settings/reset", { method: "POST" });
+        await loadSettingsAndHardware();
+        emit("app:refresh");
+        $("settings-status").textContent = "Settings reset to defaults.";
+        showToast("Settings reset to defaults", "ok");
+      });
+      $("btn-test-conn").addEventListener("click", async () => {
+        const form = $("settings-form");
+        const res = await apiJson("/api/providers/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: form.elements.namedItem("provider").value,
+            ollama_host: form.elements.namedItem("ollama_host").value,
+            openai_base_url: form.elements.namedItem("openai_base_url").value,
+          }),
+        });
+        $("settings-status").textContent = res.ok
+          ? `Connected (${res.provider}): ${res.model_count} models in ${res.latency_ms} ms`
+          : `Connection failed: ${res.error}`;
+        showToast(res.ok ? "Provider connected" : "Connection failed", res.ok ? "ok" : "err");
+      });
+    },
+  });
+}

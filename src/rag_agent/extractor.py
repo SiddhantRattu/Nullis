@@ -1,0 +1,156 @@
+"""Structured batch extraction across multiple indexed documents into JSON and CSV."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from typing import Any
+
+from rag_agent.config import RagConfig
+from rag_agent.providers.base import LLMProvider
+from rag_agent.store import HybridStore
+
+_JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
+
+
+def _parse_json_object(raw: str, fields: list[str]) -> dict[str, Any]:
+    text = raw.strip()
+    parsed: dict[str, Any] = {}
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            parsed = obj
+    except json.JSONDecodeError:
+        match = _JSON_BLOCK_RE.search(text)
+        if match:
+            try:
+                obj = json.loads(match.group(0))
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                parsed = {}
+
+    normalized: dict[str, Any] = {}
+    for f in fields:
+        val = parsed.get(f, "Not found")
+        if val is None or (isinstance(val, str) and not val.strip()):
+            val = "Not found"
+        normalized[f] = val
+    pages = parsed.get("_pages") or []
+    normalized["_pages"] = pages if isinstance(pages, list) else [pages]
+    return normalized
+
+
+def _get_doc_chunks(
+    store: HybridStore,
+    embedder: Any,
+    reranker: Any,
+    doc_id: str,
+    query: str,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    all_doc_chunks = store.conn.execute(
+        """
+        SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+        FROM chunks
+        WHERE doc_id = ?
+        ORDER BY chunk_index ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+    doc_chunks = [dict(r) for r in all_doc_chunks]
+    if not doc_chunks:
+        return []
+    if len(doc_chunks) <= top_k:
+        return doc_chunks
+
+    q_vec = embedder.embed_query(query)
+    dense_all = store.dense_search(q_vec, top_k=min(50, store.total_chunks()))
+    filtered = [c for c in dense_all if c["doc_id"] == doc_id]
+    if not filtered:
+        filtered = doc_chunks[:top_k]
+    return reranker.rerank(query=query, candidates=filtered, top_k=top_k)
+
+
+def batch_extract(
+    store: HybridStore,
+    embedder: Any,
+    reranker: Any,
+    provider: LLMProvider,
+    config: RagConfig,
+    *,
+    fields: list[str],
+    instructions: str = "",
+    doc_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Extract structured fields across indexed documents into rows and CSV."""
+    clean_fields = [f.strip() for f in fields if f.strip()]
+    if not clean_fields:
+        raise ValueError("At least one field must be specified for extraction.")
+
+    docs = store.list_documents()
+    if doc_ids:
+        wanted = set(doc_ids)
+        docs = [d for d in docs if d["doc_id"] in wanted]
+
+    query = f"Extract {', '.join(clean_fields)}. {instructions}".strip()
+    rows: list[dict[str, Any]] = []
+
+    for d in docs:
+        chunks = _get_doc_chunks(
+            store, embedder, reranker, d["doc_id"], query, top_k=5
+        )
+        excerpts = "\n\n---\n\n".join(
+            f"[Page {c['page']} | {c['section']}]\n{c['text']}" for c in chunks
+        )
+        prompt = (
+            f"Extract the following fields from the document excerpts for '{d['filename']}':\n"
+            f"Fields: {json.dumps(clean_fields)}\n"
+            + (f"Extra instructions: {instructions}\n" if instructions else "")
+            + "Return ONLY a valid JSON object containing exactly those field names plus "
+            '"_pages" (a list of integer page numbers used). Use "Not found" if a field is absent.\n\n'
+            f"Excerpts:\n{excerpts}"
+        )
+        resp = provider.chat(
+            config.llm_model,
+            [
+                {
+                    "role": "system",
+                    "content": "You are a precise structured data extractor. Return valid JSON only.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            tools=None,
+            temperature=0.05,
+            num_ctx=config.num_ctx,
+            think=False,
+        )
+        parsed = _parse_json_object(resp.content, clean_fields)
+        row: dict[str, Any] = {
+            "doc_id": d["doc_id"],
+            "filename": d["filename"],
+        }
+        for f in clean_fields:
+            val = parsed[f]
+            if isinstance(val, (list, dict)):
+                val = json.dumps(val, ensure_ascii=False)
+            row[f] = str(val)
+        pages_used = parsed.get("_pages") or sorted({int(c["page"]) for c in chunks})
+        row["evidence_pages"] = ", ".join(str(p) for p in pages_used)
+        rows.append(row)
+
+    csv_buf = io.StringIO()
+    col_names = ["doc_id", "filename", *clean_fields, "evidence_pages"]
+    writer = csv.DictWriter(csv_buf, fieldnames=col_names)
+    writer.writeheader()
+    writer.writerows(rows)
+
+    return {
+        "fields": clean_fields,
+        "rows": rows,
+        "csv_text": csv_buf.getvalue(),
+        "total_docs": len(docs),
+        "extracted_docs": len(rows),
+    }

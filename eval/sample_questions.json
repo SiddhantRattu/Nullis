@@ -1,0 +1,58 @@
+[
+  {
+    "id": "q1_gateway_limits",
+    "question": "What is the Ingestion Gateway maximum payload size and per-tenant rate limit?",
+    "expected_sources": ["nebula_architecture_spec.pdf"],
+    "expected_keywords": ["12 MB", "450"],
+    "unanswerable": false
+  },
+  {
+    "id": "q2_retry_policy",
+    "question": "What retry backoff policy should clients use when calling the Ingestion Gateway?",
+    "expected_sources": ["nebula_architecture_spec.pdf"],
+    "expected_keywords": ["250 ms", "exponential", "5"],
+    "unanswerable": false
+  },
+  {
+    "id": "q3_auth_ttl",
+    "question": "How long are JWT access tokens and refresh tokens valid?",
+    "expected_sources": ["nebula_architecture_spec.pdf"],
+    "expected_keywords": ["15 minutes", "7 days"],
+    "unanswerable": false
+  },
+  {
+    "id": "q4_backup_retention",
+    "question": "What is the backup retention policy for hot and cold shard snapshots?",
+    "expected_sources": ["nebula_ops_runbook.pdf"],
+    "expected_keywords": ["30 days", "365 days"],
+    "unanswerable": false
+  },
+  {
+    "id": "q5_err_429_multihop",
+    "question": "At what burst queue capacity does ERR-ING-429 trigger, and how should on-call mitigate it?",
+    "expected_sources": ["nebula_architecture_spec.pdf", "nebula_ops_runbook.pdf"],
+    "expected_keywords": ["85%", "16", "40%"],
+    "unanswerable": false
+  },
+  {
+    "id": "q6_shards_escalation_multihop",
+    "question": "How many primary shards and replicas does a collection have, and when should on-call escalate to the Storage Guild Lead?",
+    "expected_sources": ["nebula_architecture_spec.pdf", "nebula_ops_runbook.pdf"],
+    "expected_keywords": ["16", "2", "45 minutes", "120 seconds"],
+    "unanswerable": false
+  },
+  {
+    "id": "q7_unanswerable_pricing",
+    "question": "What is the monthly Enterprise tier pricing per million vectors in Nebula?",
+    "expected_sources": [],
+    "expected_keywords": [],
+    "unanswerable": true
+  },
+  {
+    "id": "q8_unanswerable_helm",
+    "question": "Which Kubernetes Helm chart version is required to deploy Nebula v2.4?",
+    "expected_sources": [],
+    "expected_keywords": [],
+    "unanswerable": true
+  }
+]

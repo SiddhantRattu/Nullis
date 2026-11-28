@@ -1,0 +1,633 @@
+"""Structure-aware multi-format parsing, vision/OCR, contextual chunking, and sync."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import importlib.util
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Iterable
+
+import pymupdf
+import pymupdf4llm
+
+if TYPE_CHECKING:
+    from rag_agent.config import RagConfig
+    from rag_agent.embeddings import OllamaEmbedder
+    from rag_agent.providers.base import LLMProvider
+    from rag_agent.store import HybridStore
+
+SUPPORTED_EXTENSIONS = {".pdf", ".md", ".txt", ".docx", ".pptx", ".xlsx", ".csv"}
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+@dataclass
+class DocumentMeta:
+    doc_id: str
+    filename: str
+    path: str
+    sha256: str
+    page_count: int
+    chunk_count: int
+    indexed_at: str
+
+
+@dataclass
+class ChunkRecord:
+    doc_id: str
+    filename: str
+    page: int
+    section: str
+    chunk_index: int
+    text: str
+    contextual_text: str
+
+
+@dataclass
+class SyncResult:
+    indexed: int
+    skipped: int
+    deleted: int
+    empty: int
+    total_chunks: int
+    ocr_warning: str | None = None
+
+
+def ocr_available() -> bool:
+    """Return True if RapidOCR is installed for scanned PDF OCR."""
+    return (
+        importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        or importlib.util.find_spec("rapidocr") is not None
+    )
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def discover_files(target: Path) -> list[Path]:
+    """Recursively discover supported documents under target."""
+    if target.is_file():
+        return [target] if target.suffix.lower() in SUPPORTED_EXTENSIONS else []
+    if not target.exists():
+        return []
+    files = [
+        p
+        for p in target.rglob("*")
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+    return sorted(files)
+
+
+def _rows_to_markdown_table(rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    col_count = max(len(r) for r in rows)
+    if col_count == 0:
+        return ""
+    norm = [
+        [str(c).replace("\n", " ").replace("|", "\\|").strip() for c in r]
+        + [""] * (col_count - len(r))
+        for r in rows
+    ]
+    header = "| " + " | ".join(norm[0]) + " |"
+    sep = "| " + " | ".join("---" for _ in range(col_count)) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in norm[1:]]
+    return "\n".join([header, sep, *body])
+
+
+def _extract_docx(path: Path) -> list[tuple[int, str]]:
+    from docx import Document
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    doc = Document(str(path))
+    parts: list[str] = []
+
+    for child in doc.element.body.iterchildren():
+        if isinstance(child, CT_P):
+            para = Paragraph(child, doc)
+            text = para.text.strip()
+            if not text:
+                continue
+            style_name = (para.style.name or "").lower() if para.style else ""
+            if style_name.startswith("heading"):
+                digits = "".join(ch for ch in style_name if ch.isdigit())
+                level = min(max(int(digits) if digits else 1, 1), 6)
+                parts.append(f"{'#' * level} {text}")
+            elif style_name == "title":
+                parts.append(f"# {text}")
+            else:
+                parts.append(text)
+        elif isinstance(child, CT_Tbl):
+            tbl = Table(child, doc)
+            rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+            md_tbl = _rows_to_markdown_table(rows)
+            if md_tbl:
+                parts.append(md_tbl)
+
+    combined = "\n\n".join(parts).strip()
+    return [(1, combined)] if combined else []
+
+
+def _extract_pptx(path: Path) -> list[tuple[int, str]]:
+    from pptx import Presentation
+
+    prs = Presentation(str(path))
+    pages: list[tuple[int, str]] = []
+    for idx, slide in enumerate(prs.slides, start=1):
+        blocks: list[str] = []
+        title_text = ""
+        if slide.shapes.title and slide.shapes.title.text:
+            title_text = slide.shapes.title.text.strip()
+        heading = f"# Slide {idx}: {title_text}" if title_text else f"# Slide {idx}"
+        blocks.append(heading)
+
+        for shape in slide.shapes:
+            if shape == slide.shapes.title:
+                continue
+            if shape.has_text_frame:
+                lines = [
+                    p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip()
+                ]
+                if lines:
+                    blocks.append("\n".join(lines))
+            if shape.has_table:
+                rows = [
+                    [cell.text.strip() for cell in row.cells]
+                    for row in shape.table.rows
+                ]
+                md_tbl = _rows_to_markdown_table(rows)
+                if md_tbl:
+                    blocks.append(md_tbl)
+
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                blocks.append(f"**Speaker Notes:** {notes}")
+
+        slide_md = "\n\n".join(blocks).strip()
+        if slide_md:
+            pages.append((idx, slide_md))
+    return pages
+
+
+def _extract_xlsx(path: Path) -> list[tuple[int, str]]:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(str(path), read_only=True, data_only=True)
+    pages: list[tuple[int, str]] = []
+    try:
+        for idx, sheet_name in enumerate(wb.sheetnames, start=1):
+            ws = wb[sheet_name]
+            rows: list[list[str]] = []
+            for row in ws.iter_rows(values_only=True):
+                cells = [str(c).strip() if c is not None else "" for c in row]
+                if any(cells):
+                    rows.append(cells)
+            if not rows:
+                continue
+            md_tbl = _rows_to_markdown_table(rows)
+            pages.append((idx, f"# Sheet: {sheet_name}\n\n{md_tbl}"))
+    finally:
+        wb.close()
+    return pages
+
+
+def _extract_csv(path: Path) -> list[tuple[int, str]]:
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    rows = [
+        [c.strip() for c in row]
+        for row in csv.reader(raw.splitlines())
+        if any(c.strip() for c in row)
+    ]
+    if not rows:
+        return []
+    md_tbl = _rows_to_markdown_table(rows)
+    return [(1, f"# {path.stem}\n\n{md_tbl}")]
+
+
+def _describe_pdf_visuals(
+    path: Path,
+    pages: list[tuple[int, str]],
+    provider: LLMProvider,
+    llm_model: str,
+) -> list[tuple[int, str]]:
+    """Use a vision-capable model to describe charts, diagrams, or sparse PDF pages."""
+    try:
+        caps = provider.get_capabilities(llm_model)
+        if not caps.vision:
+            return pages
+    except Exception:
+        return pages
+
+    page_map = dict(pages)
+    updated: list[tuple[int, str]] = []
+    doc = pymupdf.open(str(path))
+    try:
+        for page_num in range(1, len(doc) + 1):
+            page = doc[page_num - 1]
+            existing = page_map.get(page_num, "")
+            has_images = len(page.get_images()) > 0
+            is_sparse = len(existing.strip()) < 120
+            if not (has_images or is_sparse):
+                if existing:
+                    updated.append((page_num, existing))
+                continue
+
+            try:
+                png_bytes = page.get_pixmap(dpi=150).tobytes("png")
+                resp = provider.chat(
+                    llm_model,
+                    [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Describe any charts, diagrams, schematics, or visual tables on this PDF page "
+                                "in concise, factual Markdown so they can be searched later. Skip decorative headers."
+                            ),
+                            "images": [png_bytes],
+                        }
+                    ],
+                    tools=None,
+                    temperature=0.1,
+                    num_ctx=4096,
+                    think=False,
+                )
+                desc = resp.content.strip()
+            except Exception:
+                desc = ""
+
+            if desc:
+                combined = (
+                    f"{existing}\n\n### Visual Content (Page {page_num})\n{desc}"
+                    if existing
+                    else f"### Visual Content (Page {page_num})\n{desc}"
+                )
+                updated.append((page_num, combined.strip()))
+            elif existing:
+                updated.append((page_num, existing))
+    finally:
+        doc.close()
+    return updated
+
+
+def _generate_chunk_context(
+    filename: str,
+    doc_preview: str,
+    section: str,
+    chunk_text: str,
+    provider: LLMProvider,
+    llm_model: str,
+) -> str:
+    """Generate a concise 1-2 sentence contextual summary situating the chunk."""
+    try:
+        resp = provider.chat(
+            llm_model,
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        f"Document: {filename}\n"
+                        f"Document excerpt:\n{doc_preview}\n\n"
+                        f"Section: {section}\n"
+                        f"Chunk:\n{chunk_text}\n\n"
+                        "Write 1-2 short factual sentences explaining what this chunk is about "
+                        "within the overall document. Return only the context sentences."
+                    ),
+                }
+            ],
+            tools=None,
+            temperature=0.1,
+            num_ctx=4096,
+            think=False,
+        )
+        return resp.content.replace("\n", " ").strip()
+    except Exception:
+        return ""
+
+
+def extract_pages(
+    path: Path,
+    enable_ocr: bool = False,
+    *,
+    enable_vision_parsing: bool = False,
+    provider: LLMProvider | None = None,
+    llm_model: str = "qwen3.5:4b",
+) -> list[tuple[int, str]]:
+    """Extract clean Markdown text per 1-based page across supported file formats."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        raw_pages = pymupdf4llm.to_markdown(
+            str(path), page_chunks=True, use_ocr=enable_ocr
+        )
+        pages: list[tuple[int, str]] = []
+        for idx, page_obj in enumerate(raw_pages, start=1):
+            text = (page_obj.get("text") or "").strip()
+            if text:
+                pages.append((idx, text))
+        if enable_vision_parsing and provider is not None:
+            pages = _describe_pdf_visuals(path, pages, provider, llm_model)
+        return pages
+
+    if suffix == ".docx":
+        return _extract_docx(path)
+    if suffix == ".pptx":
+        return _extract_pptx(path)
+    if suffix == ".xlsx":
+        return _extract_xlsx(path)
+    if suffix == ".csv":
+        return _extract_csv(path)
+
+    content = path.read_text(encoding="utf-8", errors="replace").strip()
+    return [(1, content)] if content else []
+
+
+def _split_oversized_block(block: str, max_chars: int) -> list[str]:
+    """Split a block larger than max_chars on sentence then whitespace boundaries."""
+    if len(block) <= max_chars:
+        return [block]
+
+    sentences = _SENTENCE_SPLIT_RE.split(block)
+    pieces: list[str] = []
+    current = ""
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if len(sentence) > max_chars:
+            if current:
+                pieces.append(current)
+                current = ""
+            words = sentence.split(" ")
+            buf = ""
+            for word in words:
+                candidate = f"{buf} {word}".strip() if buf else word
+                if len(candidate) <= max_chars:
+                    buf = candidate
+                else:
+                    if buf:
+                        pieces.append(buf)
+                    buf = word
+            if buf:
+                pieces.append(buf)
+            continue
+
+        candidate = f"{current} {sentence}".strip() if current else sentence
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                pieces.append(current)
+            current = sentence
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def _pack_blocks_with_overlap(
+    blocks: list[str],
+    chunk_size_chars: int,
+    chunk_overlap_chars: int,
+) -> list[str]:
+    """Pack paragraph blocks into chunks with tail overlap."""
+    expanded: list[str] = []
+    for block in blocks:
+        expanded.extend(_split_oversized_block(block, chunk_size_chars))
+
+    chunks: list[str] = []
+    current_parts: list[str] = []
+    current_len = 0
+
+    for part in expanded:
+        part_len = len(part)
+        sep_len = 2 if current_parts else 0
+        if current_parts and current_len + sep_len + part_len > chunk_size_chars:
+            chunk_text = "\n\n".join(current_parts).strip()
+            if chunk_text:
+                chunks.append(chunk_text)
+
+            if chunk_overlap_chars > 0 and chunk_text:
+                tail = chunk_text[-chunk_overlap_chars:].lstrip()
+                if len(chunk_text) > chunk_overlap_chars and " " in tail:
+                    tail = tail.split(" ", 1)[1].lstrip()
+                current_parts = [tail] if tail else []
+                current_len = len(tail)
+            else:
+                current_parts = []
+                current_len = 0
+
+        current_parts.append(part)
+        current_len += (2 if len(current_parts) > 1 else 0) + part_len
+
+    if current_parts:
+        final_text = "\n\n".join(current_parts).strip()
+        if final_text:
+            chunks.append(final_text)
+
+    return chunks
+
+
+def _segment_page_by_headings(
+    page_text: str,
+    heading_stack: list[tuple[int, str]],
+) -> Iterable[tuple[str, list[str]]]:
+    """Yield (section_path, paragraph_blocks) segments while updating heading_stack."""
+    lines = page_text.splitlines()
+    buf_lines: list[str] = []
+
+    def _current_section() -> str:
+        return " > ".join(title for _, title in heading_stack) if heading_stack else "Overview"
+
+    def _flush_paragraphs() -> list[str]:
+        raw = "\n".join(buf_lines).strip()
+        buf_lines.clear()
+        if not raw:
+            return []
+        return [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
+
+    for line in lines:
+        match = _HEADING_RE.match(line.strip())
+        if match:
+            blocks = _flush_paragraphs()
+            if blocks:
+                yield _current_section(), blocks
+            level = len(match.group(1))
+            title = match.group(2).strip(" *`_")
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, title))
+            buf_lines.append(line.strip())
+        else:
+            buf_lines.append(line)
+
+    trailing = _flush_paragraphs()
+    if trailing:
+        yield _current_section(), trailing
+
+
+def parse_and_chunk_file(
+    path: Path,
+    chunk_size_chars: int = 1600,
+    chunk_overlap_chars: int = 240,
+    enable_ocr: bool = False,
+    *,
+    enable_vision_parsing: bool = False,
+    enable_contextual_summaries: bool = False,
+    provider: LLMProvider | None = None,
+    llm_model: str = "qwen3.5:4b",
+) -> tuple[DocumentMeta, list[ChunkRecord]]:
+    """Parse a file into DocumentMeta and contextualized ChunkRecords."""
+    resolved = path.resolve()
+    sha256 = compute_sha256(resolved)
+    doc_id = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:12]
+    filename = resolved.name
+    pages = extract_pages(
+        resolved,
+        enable_ocr=enable_ocr,
+        enable_vision_parsing=enable_vision_parsing,
+        provider=provider,
+        llm_model=llm_model,
+    )
+
+    doc_preview = "\n\n".join(text for _, text in pages)[:1500]
+    heading_stack: list[tuple[int, str]] = []
+    chunks: list[ChunkRecord] = []
+    chunk_idx = 0
+
+    for page_num, page_text in pages:
+        for section_path, blocks in _segment_page_by_headings(page_text, heading_stack):
+            packed = _pack_blocks_with_overlap(blocks, chunk_size_chars, chunk_overlap_chars)
+            for text in packed:
+                header = f"[Document: {filename} | Page: {page_num} | Section: {section_path}]"
+                if enable_contextual_summaries and provider is not None:
+                    summary = _generate_chunk_context(
+                        filename, doc_preview, section_path, text, provider, llm_model
+                    )
+                    if summary:
+                        contextual = f"{header}\n[Context: {summary}]\n{text}"
+                    else:
+                        contextual = f"{header}\n{text}"
+                else:
+                    contextual = f"{header}\n{text}"
+
+                chunks.append(
+                    ChunkRecord(
+                        doc_id=doc_id,
+                        filename=filename,
+                        page=page_num,
+                        section=section_path,
+                        chunk_index=chunk_idx,
+                        text=text,
+                        contextual_text=contextual,
+                    )
+                )
+                chunk_idx += 1
+
+    meta = DocumentMeta(
+        doc_id=doc_id,
+        filename=filename,
+        path=str(resolved),
+        sha256=sha256,
+        page_count=len(pages),
+        chunk_count=len(chunks),
+        indexed_at=datetime.now(timezone.utc).isoformat(),
+    )
+    return meta, chunks
+
+
+def sync_paths(
+    paths: list[Path],
+    store: HybridStore,
+    embedder: OllamaEmbedder,
+    config: RagConfig,
+    *,
+    force: bool = False,
+    prune: bool = False,
+    provider: LLMProvider | None = None,
+) -> SyncResult:
+    """Synchronize files/folders into a workspace store, optionally pruning deleted files."""
+    if force:
+        store.clear()
+    else:
+        store.validate_embed_compatibility(config.embed_model)
+
+    ocr_warning: str | None = None
+    if config.enable_ocr and not ocr_available():
+        ocr_warning = (
+            "OCR requested (`enable_ocr=True`) but `rapidocr-onnxruntime` is not installed. "
+            "Scanned image PDFs may yield empty text until `rapidocr-onnxruntime` is installed."
+        )
+
+    discovered_map: dict[Path, Path] = {}
+    dir_roots: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            dir_roots.append(p.resolve())
+        for found in discover_files(p):
+            discovered_map[found.resolve()] = found.resolve()
+
+    indexed = 0
+    skipped = 0
+    empty = 0
+
+    for resolved_path in sorted(discovered_map.values()):
+        sha256 = compute_sha256(resolved_path)
+        doc_id = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:12]
+        if not force and store.get_document_sha256(doc_id) == sha256:
+            skipped += 1
+            continue
+
+        meta, chunks = parse_and_chunk_file(
+            resolved_path,
+            chunk_size_chars=config.chunk_size_chars,
+            chunk_overlap_chars=config.chunk_overlap_chars,
+            enable_ocr=config.enable_ocr,
+            enable_vision_parsing=config.enable_vision_parsing,
+            enable_contextual_summaries=config.enable_contextual_summaries,
+            provider=provider,
+            llm_model=config.llm_model,
+        )
+        if not chunks:
+            empty += 1
+            continue
+
+        vectors = embedder.embed_documents([c.contextual_text for c in chunks])
+        embed_dim = int(vectors.shape[1]) if vectors.ndim == 2 and vectors.shape[0] > 0 else 0
+        if embed_dim > 0:
+            store.validate_embed_compatibility(config.embed_model, embed_dim=embed_dim)
+            store.record_embed_info(config.embed_model, embed_dim)
+        store.upsert_document(meta, chunks, vectors)
+        indexed += 1
+
+    deleted = 0
+    if prune and dir_roots:
+        stale_ids: list[str] = []
+        for stored_path_str, (doc_id, _) in store.list_document_paths().items():
+            stored_path = Path(stored_path_str)
+            in_synced_scope = any(
+                stored_path.is_relative_to(root) for root in dir_roots
+            )
+            if in_synced_scope and not stored_path.exists():
+                stale_ids.append(doc_id)
+        if stale_ids:
+            deleted = store.delete_documents(stale_ids)
+
+    return SyncResult(
+        indexed=indexed,
+        skipped=skipped,
+        deleted=deleted,
+        empty=empty,
+        total_chunks=store.total_chunks(),
+        ocr_warning=ocr_warning,
+    )

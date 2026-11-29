@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -31,7 +32,7 @@ from test_phase9 import FakeEmbedder, FakeProvider, FakeReranker  # noqa: E402
 
 class Phase11Phase3Tests(unittest.TestCase):
     def test_create_no_window_prevents_console_flash(self) -> None:
-        create_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        create_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         seen_calls: list[dict[str, object]] = []
 
         def _fake_run(*args, **kwargs):

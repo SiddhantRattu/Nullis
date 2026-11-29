@@ -90,7 +90,7 @@ def _hidden_windows_subprocess_kwargs() -> dict[str, Any]:
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = subprocess.SW_HIDE
     return {
-        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         "startupinfo": si,
     }
 
@@ -117,7 +117,7 @@ def launch_ollama_background(*, prefer_gui: bool = False) -> bool:
             gui_candidates.append(([app_exe], True))
 
         ordered = (gui_candidates + cli_candidates) if prefer_gui else (cli_candidates + gui_candidates)
-        cli_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        cli_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
         gui_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

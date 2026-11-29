@@ -536,6 +536,7 @@ def extract_pages(
     enable_vision_parsing: bool = False,
     provider: LLMProvider | None = None,
     llm_model: str = "qwen3.5:4b",
+    ollama_host: str = "http://127.0.0.1:11434",
 ) -> list[tuple[int, str]]:
     """Extract clean Markdown text per 1-based page across supported file formats."""
     suffix = path.suffix.lower()
@@ -550,8 +551,18 @@ def extract_pages(
             text = (page_obj.get("text") or "").strip()
             if text:
                 pages.append((idx, text))
-        if enable_ocr and norm_ocr_engine == "ollama" and provider is not None:
-            pages = _ocr_pdf_with_ollama(path, pages, provider, ocr_model)
+        if enable_ocr and norm_ocr_engine == "ollama":
+            ocr_provider = provider
+            if (
+                ocr_provider is None
+                or type(ocr_provider).__name__ in {"HFLocalProvider", "OpenAICompatProvider"}
+                or getattr(ocr_provider, "name", "")
+                in {"huggingface", "openai", "openai-compatible", "openai_compat"}
+            ):
+                from rag_agent.providers.ollama_provider import OllamaProvider
+
+                ocr_provider = OllamaProvider(host=ollama_host)
+            pages = _ocr_pdf_with_ollama(path, pages, ocr_provider, ocr_model)
         if enable_vision_parsing and provider is not None:
             pages = _describe_pdf_visuals(path, pages, provider, llm_model)
         return pages
@@ -833,7 +844,7 @@ def sync_paths(
                 "OCR requested (`enable_ocr=True`) but `rapidocr-onnxruntime` is not installed. "
                 "Scanned image PDFs may yield empty text until `rapidocr-onnxruntime` is installed."
             )
-        elif config.ocr_engine == "ollama" and provider is None:
+        elif config.ocr_engine == "ollama" and provider is None and not getattr(config, "ollama_host", ""):
             ocr_warning = (
                 f"Ollama OCR requested (`ocr_model={config.ocr_model}`), but no LLM provider instance was supplied."
             )
@@ -856,6 +867,7 @@ def sync_paths(
         sha256 = compute_sha256(resolved_path)
         doc_id = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:12]
         prev_file_sha = None if force else store.get_document_sha256(doc_id)
+        is_update = prev_file_sha is not None and prev_file_sha != sha256
         if prev_file_sha == sha256:
             skipped += 1
             total_pages_skipped += len(store.get_document_page_hashes(doc_id))
@@ -869,6 +881,7 @@ def sync_paths(
             enable_vision_parsing=config.enable_vision_parsing,
             provider=provider,
             llm_model=config.llm_model,
+            ollama_host=config.ollama_host,
         )
         if not pages:
             empty += 1
@@ -966,7 +979,24 @@ def sync_paths(
 
         all_chunks = [rec for rec, _ in assembled]
         if pending_texts:
-            new_vectors = embedder.embed_documents(pending_texts)
+            if (
+                config.enable_late_chunking
+                and len(pending_texts) == len(all_chunks)
+                and hasattr(embedder, "embed_document_late_chunking")
+            ):
+                cursor = 0
+                parts: list[str] = []
+                spans: list[tuple[int, int]] = []
+                for idx_c, c_text in enumerate(pending_texts):
+                    if idx_c > 0:
+                        parts.append("\n\n")
+                        cursor += 2
+                    parts.append(c_text)
+                    spans.append((cursor, cursor + len(c_text)))
+                    cursor += len(c_text)
+                new_vectors = embedder.embed_document_late_chunking("".join(parts), spans)
+            else:
+                new_vectors = embedder.embed_documents(pending_texts)
             new_idx = 0
             ordered_vecs: list[np.ndarray] = []
             for _, old_vec in assembled:
@@ -999,7 +1029,13 @@ def sync_paths(
             chunk_count=len(all_chunks),
             indexed_at=datetime.now(timezone.utc).isoformat(),
         )
-        store.upsert_document(meta, all_chunks, vectors, page_hashes=new_page_hashes)
+        store.upsert_document(
+            meta,
+            all_chunks,
+            vectors,
+            page_hashes=new_page_hashes,
+            keep_history=is_update,
+        )
         indexed += 1
 
     deleted = 0

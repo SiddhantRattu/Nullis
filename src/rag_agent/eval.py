@@ -450,6 +450,9 @@ def run_four_pillar_benchmark(
                 openai_base_url=base_cfg.openai_base_url,
                 openai_api_key=base_cfg.openai_api_key,
                 llm_model=base_cfg.llm_model,
+                hf_models_dir=base_cfg.hf_models_dir,
+                hf_n_gpu_layers=base_cfg.hf_n_gpu_layers,
+                hf_token=base_cfg.hf_token,
                 embed_provider=base_cfg.embed_provider,
                 embed_model=base_cfg.embed_model,
                 embed_device=base_cfg.embed_device,
@@ -459,11 +462,13 @@ def run_four_pillar_benchmark(
                 temperature=base_cfg.temperature,
                 think=base_cfg.think,
                 rag_mode=base_cfg.rag_mode,
+                license_key=base_cfg.license_key,
+                config_file=base_cfg.config_file,
                 index_dir=tmp_root / pid / "index",
                 logs_dir=tmp_root / pid / "logs",
             )
             p_cfg.ensure_dirs()
-            store = HybridStore(p_cfg.index_dir / "workspaces" / "default" / "store.db")
+            store = HybridStore(p_cfg.index_dir / "workspaces" / "default")
             try:
                 sync_paths(doc_paths, store, embedder, p_cfg)
                 agent = RagAgent(p_cfg, store, embedder, reranker, provider)

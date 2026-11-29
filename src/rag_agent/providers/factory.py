@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from rag_agent.config import RagConfig
+from rag_agent.config import RagConfig, resolve_hf_models_dir, resolve_hf_runtime_dir
 from rag_agent.providers.base import LLMProvider
+from rag_agent.providers.hf_local import HFLocalProvider
 from rag_agent.providers.ollama_provider import OllamaProvider
 from rag_agent.providers.openai_compat import OpenAICompatibleProvider
 
@@ -18,6 +19,14 @@ def create_provider(config: RagConfig) -> LLMProvider:
             base_url=config.openai_base_url,
             api_key=config.openai_api_key,
         )
+    if provider_name == "huggingface":
+        return HFLocalProvider(
+            models_dir=resolve_hf_models_dir(config),
+            active_model=config.llm_model,
+            num_ctx=config.num_ctx,
+            n_gpu_layers=config.hf_n_gpu_layers,
+            runtime_dir=resolve_hf_runtime_dir(),
+        )
     raise ValueError(
-        f"Unsupported provider {config.provider!r}. Expected 'ollama' or 'openai_compatible'."
+        f"Unsupported provider {config.provider!r}. Expected 'ollama', 'openai_compatible', or 'huggingface'."
     )

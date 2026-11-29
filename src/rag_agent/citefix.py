@@ -49,7 +49,7 @@ def verify_citations(
 
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
     raw_claims: list[dict[str, Any]] = []
-    rerank_pairs: list[tuple[int, str, dict[str, Any]]] = []
+    rerank_pairs: list[tuple[int, str, list[dict[str, Any]]]] = []
 
     for sent in sentences:
         matches = list(_CITE_TAG_RE.finditer(sent))
@@ -60,27 +60,26 @@ def verify_citations(
             fname = m.group(1).strip()
             page = int(m.group(2))
             matched = by_file_page.get((fname.lower(), page)) or []
-            src = matched[0] if matched else None
             idx = len(raw_claims)
             raw_claims.append(
                 {
                     "sentence": claim_text or sent,
                     "filename": fname,
                     "page": page,
-                    "found_source": src is not None,
-                    "src": src,
+                    "found_source": bool(matched),
+                    "matched": matched,
                 }
             )
-            if src is not None and reranker is not None:
-                rerank_pairs.append((idx, claim_text or sent, src))
+            if matched and reranker is not None:
+                rerank_pairs.append((idx, claim_text or sent, matched))
 
     rerank_scores: dict[int, float] = {}
     if reranker is not None and rerank_pairs:
-        for idx, claim_s, src in rerank_pairs:
+        for idx, claim_s, cand_list in rerank_pairs:
             try:
                 ranked = reranker.rerank(
                     query=claim_s,
-                    candidates=[src],
+                    candidates=cand_list,
                     top_k=1,
                 )
                 if ranked and ranked[0].get("rerank_score") is not None:
@@ -91,8 +90,8 @@ def verify_citations(
     results: list[dict[str, Any]] = []
     supported_count = 0
     for idx, item in enumerate(raw_claims):
-        src = item["src"]
-        if src is None:
+        matched_chunks: list[dict[str, Any]] = item["matched"]
+        if not matched_chunks:
             results.append(
                 {
                     "filename": item["filename"],
@@ -106,7 +105,10 @@ def verify_citations(
             )
             continue
 
-        excerpt = str(src.get("text") or src.get("contextual_text") or "")
+        excerpt = "\n\n".join(
+            str(src.get("text") or src.get("contextual_text") or "")
+            for src in matched_chunks
+        )
         excerpt_low = excerpt.lower()
 
         # Check compound error/config codes (e.g., ERR-ING-429)

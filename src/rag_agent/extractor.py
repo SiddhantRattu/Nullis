@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from rag_agent.config import RagConfig
+from rag_agent.plugins import run_before_llm_request
 from rag_agent.providers.base import LLMProvider
 from rag_agent.store import HybridStore
 
@@ -55,7 +56,7 @@ def _get_doc_chunks(
         """
         SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
         FROM chunks
-        WHERE doc_id = ?
+        WHERE doc_id = ? AND archived = 0
         ORDER BY chunk_index ASC
         """,
         (doc_id,),
@@ -72,6 +73,20 @@ def _get_doc_chunks(
     if not filtered:
         filtered = doc_chunks[:top_k]
     return reranker.rerank(query=query, candidates=filtered, top_k=top_k)
+
+
+_SIGNED_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
+
+
+def _neutralize_csv_cell(val: Any) -> Any:
+    """Prefix spreadsheet-formula triggers with a single quote unless plain signed numeric."""
+    if not isinstance(val, str):
+        return val
+    if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        if val[0] in ("+", "-") and _SIGNED_NUMBER_RE.fullmatch(val.strip()):
+            return val
+        return "'" + val
+    return val
 
 
 def batch_extract(
@@ -113,8 +128,7 @@ def batch_extract(
             '"_pages" (a list of integer page numbers used). Use "Not found" if a field is absent.\n\n'
             f"Excerpts:\n{excerpts}"
         )
-        resp = provider.chat(
-            config.llm_model,
+        safe_msgs, _ = run_before_llm_request(
             [
                 {
                     "role": "system",
@@ -122,6 +136,17 @@ def batch_extract(
                 },
                 {"role": "user", "content": prompt},
             ],
+            {
+                "license_key": config.license_key,
+                "config_file": str(config.config_file),
+                "provider": config.provider,
+                "model": config.llm_model,
+                "workspace": config.active_workspace,
+            },
+        )
+        resp = provider.chat(
+            config.llm_model,
+            safe_msgs,
             tools=None,
             temperature=0.05,
             num_ctx=config.num_ctx,
@@ -145,7 +170,9 @@ def batch_extract(
     col_names = ["doc_id", "filename", *clean_fields, "evidence_pages"]
     writer = csv.DictWriter(csv_buf, fieldnames=col_names)
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(
+        {k: _neutralize_csv_cell(v) for k, v in r.items()} for r in rows
+    )
 
     return {
         "fields": clean_fields,

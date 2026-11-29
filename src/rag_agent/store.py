@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +43,7 @@ class HybridStore:
         self.db_path = self.index_dir / "store.db"
         self.emb_path = self.index_dir / "embeddings.npy"
 
-        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
@@ -74,7 +77,8 @@ class HybridStore:
                 sha256 TEXT NOT NULL,
                 page_count INTEGER NOT NULL,
                 chunk_count INTEGER NOT NULL,
-                indexed_at TEXT NOT NULL
+                indexed_at TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS chunks (
@@ -85,7 +89,10 @@ class HybridStore:
                 section TEXT NOT NULL,
                 chunk_index INTEGER NOT NULL,
                 text TEXT NOT NULL,
-                contextual_text TEXT NOT NULL
+                contextual_text TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                version INTEGER NOT NULL DEFAULT 1,
+                superseded_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_chunks_doc_chunk
@@ -98,6 +105,13 @@ class HybridStore:
                 PRIMARY KEY (doc_id, page)
             );
             """
+        )
+        self._ensure_column("documents", "version", "INTEGER NOT NULL DEFAULT 1")
+        self._ensure_column("chunks", "archived", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("chunks", "version", "INTEGER NOT NULL DEFAULT 1")
+        self._ensure_column("chunks", "superseded_at", "TEXT NOT NULL DEFAULT ''")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_doc_archived ON chunks (doc_id, archived, chunk_index)"
         )
         try:
             self.conn.execute(
@@ -112,6 +126,14 @@ class HybridStore:
             self._fts5_enabled = False
             self.lexical_backend = "bm25"
         self.conn.commit()
+
+    def _ensure_column(self, table: str, column: str, ddl_type: str) -> None:
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
     def close(self) -> None:
         self.conn.close()
@@ -267,7 +289,7 @@ class HybridStore:
     def _ensure_fts_synced(self) -> None:
         if not self._fts5_enabled:
             return
-        c_row = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+        c_row = self.conn.execute("SELECT COUNT(*) FROM chunks WHERE archived = 0").fetchone()
         if not c_row or int(c_row[0]) == 0:
             return
         f_row = self.conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()
@@ -275,7 +297,7 @@ class HybridStore:
             with self.conn:
                 self.conn.execute(
                     "INSERT INTO chunks_fts(rowid, contextual_text) "
-                    "SELECT row_idx, contextual_text FROM chunks"
+                    "SELECT row_idx, contextual_text FROM chunks WHERE archived = 0"
                 )
 
     def _ensure_vec_migrated(self) -> None:
@@ -285,7 +307,9 @@ class HybridStore:
         embs = self._load_embeddings()
         if embs.ndim != 2 or embs.shape[0] == 0:
             return
-        rows = self.conn.execute("SELECT row_idx FROM chunks ORDER BY row_idx ASC").fetchall()
+        rows = self.conn.execute(
+            "SELECT row_idx FROM chunks WHERE archived = 0 ORDER BY row_idx ASC"
+        ).fetchall()
         row_indices = [int(r["row_idx"]) for r in rows]
         if not row_indices or any(idx < 0 or idx >= embs.shape[0] for idx in row_indices):
             return
@@ -332,7 +356,7 @@ class HybridStore:
             """
             SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
             FROM chunks
-            WHERE doc_id = ?
+            WHERE doc_id = ? AND archived = 0
             ORDER BY page ASC, chunk_index ASC
             """,
             (doc_id,),
@@ -382,7 +406,7 @@ class HybridStore:
     def list_documents(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
-            SELECT doc_id, filename, path, page_count, chunk_count, indexed_at
+            SELECT doc_id, filename, path, page_count, chunk_count, indexed_at, version
             FROM documents
             ORDER BY filename ASC
             """
@@ -399,8 +423,9 @@ class HybridStore:
             for r in rows
         }
 
-    def total_chunks(self) -> int:
-        row = self.conn.execute("SELECT COUNT(*) AS c FROM chunks").fetchone()
+    def total_chunks(self, include_archived: bool = False) -> int:
+        sql = "SELECT COUNT(*) AS c FROM chunks" if include_archived else "SELECT COUNT(*) AS c FROM chunks WHERE archived = 0"
+        row = self.conn.execute(sql).fetchone()
         return int(row["c"]) if row else 0
 
     def _load_embeddings(self) -> np.ndarray:
@@ -422,16 +447,20 @@ class HybridStore:
             self._embeddings = np.zeros((0, 0), dtype=np.float32)
         return self._embeddings
 
-    def _load_all_chunks(self) -> list[dict[str, Any]]:
+    def _load_all_chunks(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_archived else "WHERE archived = 0"
         rows = self.conn.execute(
-            """
-            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            f"""
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
+                   archived, version, superseded_at
             FROM chunks
+            {where}
             ORDER BY row_idx ASC
             """
         ).fetchall()
         result = [dict(r) for r in rows]
-        self._chunk_cache = {c["row_idx"]: c for c in result}
+        if not include_archived:
+            self._chunk_cache = {c["row_idx"]: c for c in result}
         return result
 
     def _ensure_bm25(self) -> None:
@@ -453,7 +482,8 @@ class HybridStore:
             return dict(self._chunk_cache[row_idx])
         row = self.conn.execute(
             """
-            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
+                   archived, version, superseded_at
             FROM chunks
             WHERE row_idx = ?
             """,
@@ -470,7 +500,8 @@ class HybridStore:
         existing_emb = self._load_embeddings()
         remaining = self.conn.execute(
             """
-            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
+                   archived, version, superseded_at
             FROM chunks
             ORDER BY row_idx ASC
             """
@@ -489,8 +520,9 @@ class HybridStore:
             self.conn.execute(
                 """
                 INSERT INTO chunks (
-                    row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
+                    archived, version, superseded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_idx,
@@ -501,9 +533,12 @@ class HybridStore:
                     r["chunk_index"],
                     r["text"],
                     r["contextual_text"],
+                    int(r["archived"] or 0),
+                    int(r["version"] or 1),
+                    str(r["superseded_at"] or ""),
                 ),
             )
-            if self._fts5_enabled:
+            if self._fts5_enabled and not int(r["archived"] or 0):
                 self.conn.execute(
                     "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
                     (new_idx, r["contextual_text"]),
@@ -581,18 +616,101 @@ class HybridStore:
         self._invalidate_caches()
         return len(found_ids)
 
+    def _insert_doc_chunks_and_meta(
+        self,
+        *,
+        base_idx: int,
+        meta: DocumentMeta,
+        chunks: list[ChunkRecord],
+        new_version: int,
+        page_hashes: dict[int, str] | None,
+    ) -> None:
+        for offset, chunk in enumerate(chunks):
+            self.conn.execute(
+                """
+                INSERT INTO chunks (
+                    row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
+                    archived, version, superseded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')
+                """,
+                (
+                    base_idx + offset,
+                    chunk.doc_id,
+                    chunk.filename,
+                    chunk.page,
+                    chunk.section,
+                    chunk.chunk_index,
+                    chunk.text,
+                    chunk.contextual_text,
+                    new_version,
+                ),
+            )
+        if self._fts5_enabled and chunks:
+            self.conn.executemany(
+                "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
+                [(base_idx + offset, c.contextual_text) for offset, c in enumerate(chunks)],
+            )
+
+        self.conn.execute(
+            """
+            INSERT INTO documents (
+                doc_id, filename, path, sha256, page_count, chunk_count, indexed_at, version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                filename = excluded.filename,
+                path = excluded.path,
+                sha256 = excluded.sha256,
+                page_count = excluded.page_count,
+                chunk_count = excluded.chunk_count,
+                indexed_at = excluded.indexed_at,
+                version = excluded.version
+            """,
+            (
+                meta.doc_id,
+                meta.filename,
+                meta.path,
+                meta.sha256,
+                meta.page_count,
+                meta.chunk_count,
+                meta.indexed_at,
+                new_version,
+            ),
+        )
+
+        if page_hashes is not None:
+            self.conn.execute(
+                "DELETE FROM document_pages WHERE doc_id = ?", (meta.doc_id,)
+            )
+            if page_hashes:
+                self.conn.executemany(
+                    "INSERT INTO document_pages (doc_id, page, page_sha256) VALUES (?, ?, ?)",
+                    [(meta.doc_id, int(p), str(h)) for p, h in page_hashes.items()],
+                )
+
     def upsert_document(
         self,
         meta: DocumentMeta,
         chunks: list[ChunkRecord],
         embeddings: np.ndarray,
         page_hashes: dict[int, str] | None = None,
+        *,
+        keep_history: bool = False,
     ) -> None:
-        """Insert or replace a document's chunks and keep vectors synchronized."""
+        """Insert or replace a document's chunks; archive prior active version if keep_history=True."""
         if len(chunks) != len(embeddings):
             raise ValueError(
                 f"Chunk count ({len(chunks)}) != embedding count ({len(embeddings)})"
             )
+
+        doc_row = self.conn.execute(
+            "SELECT version FROM documents WHERE doc_id = ?", (meta.doc_id,)
+        ).fetchone()
+        old_ver = int(doc_row["version"]) if doc_row and doc_row["version"] else 0
+        old_rows = self.conn.execute(
+            "SELECT row_idx FROM chunks WHERE doc_id = ? AND archived = 0", (meta.doc_id,)
+        ).fetchall()
+        new_version = old_ver + 1 if (keep_history and old_rows) else max(1, old_ver)
+        now_iso = datetime.now(timezone.utc).isoformat()
 
         if self._vec_enabled:
             self._ensure_vec_migrated()
@@ -601,10 +719,6 @@ class HybridStore:
                 if embeddings.ndim == 2 and embeddings.shape[0] > 0
                 else 0
             )
-            old_rows = self.conn.execute(
-                "SELECT row_idx FROM chunks WHERE doc_id = ?", (meta.doc_id,)
-            ).fetchall()
-
             with self.conn:
                 if old_rows:
                     if self._has_vec_table():
@@ -617,36 +731,18 @@ class HybridStore:
                             "DELETE FROM chunks_fts WHERE rowid = ?",
                             [(int(r["row_idx"]),) for r in old_rows],
                         )
-                    self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (meta.doc_id,))
+                    if keep_history:
+                        self.conn.execute(
+                            "UPDATE chunks SET archived = 1, superseded_at = ? WHERE doc_id = ? AND archived = 0",
+                            (now_iso, meta.doc_id),
+                        )
+                    else:
+                        self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (meta.doc_id,))
 
                 row = self.conn.execute(
                     "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
                 ).fetchone()
                 base_idx = int(row["m"]) + 1
-
-                for offset, chunk in enumerate(chunks):
-                    self.conn.execute(
-                        """
-                        INSERT INTO chunks (
-                            row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            base_idx + offset,
-                            chunk.doc_id,
-                            chunk.filename,
-                            chunk.page,
-                            chunk.section,
-                            chunk.chunk_index,
-                            chunk.text,
-                            chunk.contextual_text,
-                        ),
-                    )
-                if self._fts5_enabled and chunks:
-                    self.conn.executemany(
-                        "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
-                        [(base_idx + offset, c.contextual_text) for offset, c in enumerate(chunks)],
-                    )
 
                 if dim > 0 and chunks:
                     self._ensure_vec_table(dim)
@@ -670,118 +766,45 @@ class HybridStore:
                             vec_rows,
                         )
 
-                self.conn.execute(
-                    """
-                    INSERT INTO documents (
-                        doc_id, filename, path, sha256, page_count, chunk_count, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(doc_id) DO UPDATE SET
-                        filename = excluded.filename,
-                        path = excluded.path,
-                        sha256 = excluded.sha256,
-                        page_count = excluded.page_count,
-                        chunk_count = excluded.chunk_count,
-                        indexed_at = excluded.indexed_at
-                    """,
-                    (
-                        meta.doc_id,
-                        meta.filename,
-                        meta.path,
-                        meta.sha256,
-                        meta.page_count,
-                        meta.chunk_count,
-                        meta.indexed_at,
-                    ),
+                self._insert_doc_chunks_and_meta(
+                    base_idx=base_idx,
+                    meta=meta,
+                    chunks=chunks,
+                    new_version=new_version,
+                    page_hashes=page_hashes,
                 )
-
-                if page_hashes is not None:
-                    self.conn.execute(
-                        "DELETE FROM document_pages WHERE doc_id = ?", (meta.doc_id,)
-                    )
-                    if page_hashes:
-                        self.conn.executemany(
-                            "INSERT INTO document_pages (doc_id, page, page_sha256) VALUES (?, ?, ?)",
-                            [(meta.doc_id, int(p), str(h)) for p, h in page_hashes.items()],
-                        )
 
             self._invalidate_caches()
             return
 
         existing_emb = self._load_embeddings()
-        old_rows = self.conn.execute(
-            "SELECT row_idx FROM chunks WHERE doc_id = ?", (meta.doc_id,)
-        ).fetchall()
-
         with self.conn:
             if old_rows:
-                existing_emb = self._compact_without_docs({meta.doc_id})
-                row = self.conn.execute(
-                    "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
-                ).fetchone()
-                base_idx = int(row["m"]) + 1
-            else:
-                row = self.conn.execute(
-                    "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
-                ).fetchone()
-                base_idx = int(row["m"]) + 1
-
-            for offset, chunk in enumerate(chunks):
-                self.conn.execute(
-                    """
-                    INSERT INTO chunks (
-                        row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        base_idx + offset,
-                        chunk.doc_id,
-                        chunk.filename,
-                        chunk.page,
-                        chunk.section,
-                        chunk.chunk_index,
-                        chunk.text,
-                        chunk.contextual_text,
-                    ),
-                )
-            if self._fts5_enabled and chunks:
-                self.conn.executemany(
-                    "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
-                    [(base_idx + offset, c.contextual_text) for offset, c in enumerate(chunks)],
-                )
-
-            self.conn.execute(
-                """
-                INSERT INTO documents (
-                    doc_id, filename, path, sha256, page_count, chunk_count, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(doc_id) DO UPDATE SET
-                    filename = excluded.filename,
-                    path = excluded.path,
-                    sha256 = excluded.sha256,
-                    page_count = excluded.page_count,
-                    chunk_count = excluded.chunk_count,
-                    indexed_at = excluded.indexed_at
-                """,
-                (
-                    meta.doc_id,
-                    meta.filename,
-                    meta.path,
-                    meta.sha256,
-                    meta.page_count,
-                    meta.chunk_count,
-                    meta.indexed_at,
-                ),
-            )
-
-            if page_hashes is not None:
-                self.conn.execute(
-                    "DELETE FROM document_pages WHERE doc_id = ?", (meta.doc_id,)
-                )
-                if page_hashes:
-                    self.conn.executemany(
-                        "INSERT INTO document_pages (doc_id, page, page_sha256) VALUES (?, ?, ?)",
-                        [(meta.doc_id, int(p), str(h)) for p, h in page_hashes.items()],
+                if keep_history:
+                    if self._fts5_enabled:
+                        self.conn.executemany(
+                            "DELETE FROM chunks_fts WHERE rowid = ?",
+                            [(int(r["row_idx"]),) for r in old_rows],
+                        )
+                    self.conn.execute(
+                        "UPDATE chunks SET archived = 1, superseded_at = ? WHERE doc_id = ? AND archived = 0",
+                        (now_iso, meta.doc_id),
                     )
+                else:
+                    existing_emb = self._compact_without_docs({meta.doc_id})
+
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
+            ).fetchone()
+            base_idx = int(row["m"]) + 1
+
+            self._insert_doc_chunks_and_meta(
+                base_idx=base_idx,
+                meta=meta,
+                chunks=chunks,
+                new_version=new_version,
+                page_hashes=page_hashes,
+            )
 
         if embeddings.size > 0:
             if existing_emb.size > 0:
@@ -792,7 +815,13 @@ class HybridStore:
             merged = existing_emb
 
         if merged.size > 0:
-            np.save(self.emb_path, merged)
+            tmp_emb = self.emb_path.with_name(f".{self.emb_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with open(tmp_emb, "wb") as fh:
+                    np.save(fh, merged)
+                os.replace(tmp_emb, self.emb_path)
+            finally:
+                tmp_emb.unlink(missing_ok=True)
         elif self.emb_path.exists():
             self.emb_path.unlink()
         self._invalidate_caches()
@@ -838,7 +867,7 @@ class HybridStore:
             results: list[dict[str, Any]] = []
             for rank, row in enumerate(rows, start=1):
                 chunk = self._get_chunk_by_row(int(row["row_idx"]))
-                if chunk is None:
+                if chunk is None or chunk.get("archived"):
                     continue
                 chunk["dense_score"] = float(1.0 - float(row["distance"]))
                 chunk["dense_rank"] = rank
@@ -850,21 +879,17 @@ class HybridStore:
             return []
 
         scores = emb @ query_vec.astype(np.float32, copy=False)
-        k = min(top_k, len(scores))
-        if k == len(scores):
-            top_indices = np.argsort(-scores)
-        else:
-            part = np.argpartition(-scores, k - 1)[:k]
-            top_indices = part[np.argsort(-scores[part])]
-
+        top_indices = np.argsort(-scores)
         results = []
-        for rank, idx in enumerate(top_indices, start=1):
+        for idx in top_indices:
             chunk = self._get_chunk_by_row(int(idx))
-            if chunk is None:
+            if chunk is None or int(chunk.get("archived") or 0):
                 continue
             chunk["dense_score"] = float(scores[idx])
-            chunk["dense_rank"] = rank
+            chunk["dense_rank"] = len(results) + 1
             results.append(chunk)
+            if len(results) >= top_k:
+                break
         return results
 
     def bm25_search(self, query: str, top_k: int) -> list[dict[str, Any]]:
@@ -891,7 +916,7 @@ class HybridStore:
             results: list[dict[str, Any]] = []
             for rank, row in enumerate(rows, start=1):
                 chunk = self._get_chunk_by_row(int(row["row_idx"]))
-                if chunk is None:
+                if chunk is None or chunk.get("archived"):
                     continue
                 chunk["bm25_score"] = max(1e-6, -float(row["rank_score"]))
                 chunk["bm25_rank"] = rank
@@ -974,12 +999,36 @@ class HybridStore:
             """
             SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
             FROM chunks
-            WHERE doc_id = ? AND chunk_index BETWEEN ? AND ?
+            WHERE doc_id = ? AND archived = 0 AND chunk_index BETWEEN ? AND ?
             ORDER BY chunk_index ASC
             """,
             (doc_id, low, high),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_document_history(self, doc_id: str) -> dict[str, Any]:
+        """Return current document version plus archived superseded chunks for audit/history."""
+        doc_row = self.conn.execute(
+            "SELECT doc_id, filename, path, version, indexed_at FROM documents WHERE doc_id = ?",
+            (doc_id,),
+        ).fetchone()
+        arch_rows = self.conn.execute(
+            """
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text,
+                   version, superseded_at
+            FROM chunks
+            WHERE doc_id = ? AND archived = 1
+            ORDER BY version DESC, chunk_index ASC
+            """,
+            (doc_id,),
+        ).fetchall()
+        return {
+            "doc_id": doc_id,
+            "filename": str(doc_row["filename"]) if doc_row else None,
+            "current_version": int(doc_row["version"]) if doc_row and doc_row["version"] else None,
+            "indexed_at": str(doc_row["indexed_at"]) if doc_row else None,
+            "archived_chunks": [dict(r) for r in arch_rows],
+        }
 
     def exact_text_search(self, pattern: str, max_results: int = 5) -> list[dict[str, Any]]:
         """Case-insensitive regex/substring search across raw chunk text."""

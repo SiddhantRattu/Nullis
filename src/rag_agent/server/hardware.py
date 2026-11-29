@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import shutil
 import subprocess
 from typing import Any
 
@@ -72,8 +74,157 @@ def inspect_ollama_kv_cache(env: dict[str, str] | None = None) -> dict[str, Any]
     }
 
 
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+def _hidden_windows_subprocess_kwargs() -> dict[str, Any]:
+    """Return subprocess flags and STARTUPINFO to suppress console windows on Windows."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "startupinfo": si,
+    }
+
+
+def launch_ollama_background(*, prefer_gui: bool = False) -> bool:
+    """Best-effort background launch of local Ollama without popping a console window."""
+    if os.name == "nt":
+        from pathlib import Path
+
+        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        cli_candidates: list[tuple[list[str], bool]] = []
+        seen_cli: set[str] = set()
+        for raw_exe in (shutil.which("ollama"), str(local_app / "Programs" / "Ollama" / "ollama.exe")):
+            if not raw_exe:
+                continue
+            p = Path(raw_exe)
+            if not p.is_file():
+                continue
+            norm = str(p.resolve()).lower()
+            if norm in seen_cli:
+                continue
+            seen_cli.add(norm)
+            cli_candidates.append(([str(p), "serve"], False))
+
+        gui_candidates: list[tuple[list[str], bool]] = []
+        app_exe = local_app / "Programs" / "Ollama" / "ollama app.exe"
+        if app_exe.is_file():
+            gui_candidates.append(([str(app_exe)], True))
+
+        ordered = (gui_candidates + cli_candidates) if prefer_gui else (cli_candidates + gui_candidates)
+        cli_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+        gui_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        for cmd, is_gui in ordered:
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=gui_flags if is_gui else cli_flags,
+                )
+                return True
+            except OSError:
+                continue
+        return False
+
+    exe = shutil.which("ollama")
+    if not exe:
+        return False
+    try:
+        subprocess.Popen(
+            [exe, "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _query_nvidia_gpus_nvml() -> list[dict[str, Any]] | None:
+    """Query GPU name and VRAM metrics directly via NVML without spawning a subprocess."""
+    lib = None
+    if os.name == "nt":
+        candidates = [
+            "nvml.dll",
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
+        ]
+        for candidate in candidates:
+            try:
+                lib = ctypes.WinDLL(candidate)
+                break
+            except OSError:
+                continue
+    else:
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+        except OSError:
+            lib = None
+
+    if lib is None:
+        return None
+
+    try:
+        if lib.nvmlInit_v2() != 0:
+            return None
+    except Exception:
+        return None
+
+    gpus: list[dict[str, Any]] = []
+    try:
+        cnt = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) != 0:
+            return None
+        for idx in range(cnt.value):
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(idx), ctypes.byref(handle)) != 0:
+                continue
+            name_buf = ctypes.create_string_buffer(96)
+            if lib.nvmlDeviceGetName(handle, name_buf, ctypes.c_uint(96)) != 0:
+                continue
+            mem = _NvmlMemory()
+            if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0:
+                continue
+            name = name_buf.value.decode("utf-8", errors="replace").strip()
+            gpus.append(
+                {
+                    "name": name,
+                    "vram_total_gb": round(mem.total / (1024.0**3), 2),
+                    "vram_used_gb": round(mem.used / (1024.0**3), 2),
+                    "vram_free_gb": round(mem.free / (1024.0**3), 2),
+                }
+            )
+        return gpus
+    except Exception:
+        return None
+    finally:
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
+
+
 def _query_nvidia_gpus() -> list[dict[str, Any]]:
-    """Query nvidia-smi for GPU name and VRAM metrics in MiB."""
+    """Query NVML first, falling back to hidden nvidia-smi for GPU name and VRAM metrics."""
+    nvml_gpus = _query_nvidia_gpus_nvml()
+    if nvml_gpus is not None:
+        return nvml_gpus
+
     try:
         proc = subprocess.run(
             [
@@ -85,8 +236,9 @@ def _query_nvidia_gpus() -> list[dict[str, Any]]:
             text=True,
             timeout=3,
             check=False,
+            **_hidden_windows_subprocess_kwargs(),
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return []
 
     if proc.returncode != 0 or not proc.stdout.strip():

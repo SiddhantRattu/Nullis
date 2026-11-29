@@ -74,7 +74,7 @@ def check_for_updates(
 ) -> dict[str, Any]:
     """Check GitHub Releases API (`owner/repo`) for a newer release without raising."""
     cleaned_repo = repo.strip().strip("/")
-    if not cleaned_repo or "/" not in cleaned_repo:
+    if not cleaned_repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cleaned_repo):
         return {
             "configured": False,
             "repo": cleaned_repo,

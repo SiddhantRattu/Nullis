@@ -697,6 +697,13 @@ def desktop(
     browser: Annotated[
         bool, typer.Option("--browser", help="Open in default browser with system tray instead of PyWebView")
     ] = False,
+    minimize_to_tray: Annotated[
+        bool,
+        typer.Option(
+            "--minimize-to-tray",
+            help="Hide window to system tray instead of exiting when closed",
+        ),
+    ] = False,
 ) -> None:
     """Launch the Windows Desktop App (PyWebView window + system tray + FastAPI server)."""
     from rag_agent.desktop import run_desktop_app
@@ -706,6 +713,7 @@ def desktop(
         port=port,
         enable_watcher=not no_watch,
         browser_only=browser,
+        minimize_to_tray=minimize_to_tray,
     )
 
 
@@ -988,10 +996,17 @@ def quick_add_cmd(
     ] = None,
 ) -> None:
     """Quick-index a file or folder (used by Windows Explorer right-click integration)."""
-    _ = project_root
+    from rag_agent.desktop import ensure_windowless_stdio
+
+    ensure_windowless_stdio()
     try:
-        res = quick_add_path(path, workspace=workspace, server_url=server_url)
-    except (FileNotFoundError, EmbeddingMismatchError) as exc:
+        res = quick_add_path(
+            path,
+            workspace=workspace,
+            server_url=server_url,
+            project_root=project_root,
+        )
+    except (FileNotFoundError, EmbeddingMismatchError, RuntimeError) as exc:
         console.print(f"[red]Quick-add failed:[/red] {exc}")
         raise typer.Exit(code=1)
     sync_stats = res.get("sync", {})

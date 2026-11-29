@@ -10,11 +10,13 @@ from rag_agent.providers.base import (
     ToolUnsupportedError,
 )
 from rag_agent.providers.factory import create_provider
+from rag_agent.providers.hf_local import HFLocalProvider
 from rag_agent.providers.ollama_provider import OllamaProvider
 from rag_agent.providers.openai_compat import OpenAICompatibleProvider
 
 __all__ = [
     "ChatResponse",
+    "HFLocalProvider",
     "LLMProvider",
     "ModelCapabilities",
     "ModelInfo",

@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from rag_agent import __version__, win_integration
 from rag_agent.agent import serialize_sources
 from rag_agent.citefix import verify_citations
-from rag_agent.embeddings import ONNX_EMBED_PRESETS
+from rag_agent.config import is_packaged_windows_app, resolve_hf_models_dir, resolve_hf_runtime_dir
+from rag_agent.embeddings import DEFAULT_ONNX_EMBED_MODEL, ONNX_EMBED_PRESETS
 from rag_agent.enterprise import (
     export_audit_log_report,
     get_template,
@@ -34,6 +39,18 @@ from rag_agent.export import export_thread_docx, export_thread_markdown, export_
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
 from rag_agent.ingestion import SUPPORTED_EXTENSIONS, sync_paths
+from rag_agent.model_hub import (
+    CURATED_HF_MODELS,
+    build_catalog,
+    get_hf_download_manager,
+    list_installed_models,
+    list_repo_gguf_files,
+    recommended_llama_backend,
+    safe_model_path,
+    search_hf_gguf_models,
+    verify_hf_token,
+)
+from rag_agent.pdf_inspector import render_pdf_page_with_highlights
 from rag_agent.plugins import (
     ProFeatureRequiredError,
     get_active_policy_overrides,
@@ -41,9 +58,16 @@ from rag_agent.plugins import (
     is_pro_plugin_installed,
     register_plugin_routes,
     run_before_export,
+    run_before_llm_request,
 )
 from rag_agent.providers import create_provider
-from rag_agent.server.hardware import inspect_hardware, provision_ollama_kv_cache
+from rag_agent.providers.hf_local import find_llama_server_binary, get_llama_server_manager
+from rag_agent.providers.ollama_provider import OllamaProvider
+from rag_agent.server.hardware import (
+    inspect_hardware,
+    launch_ollama_background,
+    provision_ollama_kv_cache,
+)
 from rag_agent.server.runtime import ServerRuntime
 from rag_agent.server.watcher import FolderWatcherManager
 from rag_agent.settings import (
@@ -52,6 +76,7 @@ from rag_agent.settings import (
     reset_user_settings,
     save_user_settings,
     set_user_setting,
+    update_user_settings,
 )
 from rag_agent.store import EmbeddingMismatchError
 from rag_agent.updater import check_for_updates
@@ -63,6 +88,32 @@ class ProviderTestRequest(BaseModel):
     ollama_host: str | None = None
     openai_base_url: str | None = None
     openai_api_key: str | None = None
+
+
+class ProviderReconnectRequest(BaseModel):
+    auto_start: bool = True
+    wait_seconds: float = Field(default=12.0, ge=0.5, le=20.0)
+
+
+class HFDownloadRequest(BaseModel):
+    model_id: str | None = None
+    repo_id: str | None = None
+    filename: str | None = None
+
+
+class HFActivateRequest(BaseModel):
+    filename: str
+    start_server: bool = True
+
+
+class HFRuntimeInstallRequest(BaseModel):
+    backend: str = "auto"
+    force: bool = False
+
+
+class HFTokenUpdateRequest(BaseModel):
+    token: str = ""
+    verify: bool = True
 
 
 class WorkspaceCreateRequest(BaseModel):
@@ -228,7 +279,7 @@ def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
     effective: dict[str, Any] = {}
     for key in SETTINGS_KEYS:
         val = getattr(cfg, key)
-        if key in {"openai_api_key", "license_key"} and val:
+        if key in {"openai_api_key", "hf_token", "license_key"} and val:
             effective[key] = "***set***"
         else:
             effective[key] = val
@@ -240,6 +291,108 @@ def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
         "policy_allowed_models": list(policy["allowed_models"]),
         "policy_source": policy["source"],
     }
+
+
+_VAULT_LOCKED_PREFIXES: tuple[str, ...] = (
+    "/api/workspaces",
+    "/api/onboarding/init-samples",
+    "/api/threads",
+    "/api/bookmarks",
+    "/api/messages",
+    "/api/memory",
+    "/api/search",
+    "/api/extract",
+    "/api/audit",
+    "/api/eval",
+    "/api/finetune",
+    "/api/traces",
+)
+
+_ALLOWED_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_ALLOWED_ORIGIN_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "tauri.localhost"}
+_MAX_UPLOAD_BYTES: int = 200 * 1024 * 1024  # 200 MB per file
+_WINDOWS_RESERVED_NAMES: set[str] = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _extract_host_name(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+def _is_trusted_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in {"http", "https", "tauri"} and host in _ALLOWED_ORIGIN_HOSTS
+
+
+def _sanitize_export_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw or "")).strip("._")
+    return cleaned or "export"
+
+
+def _normalize_ws_or_400(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return normalize_workspace_name(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+_VAULT_LOCKED_DOC_REPLY = (
+    "I cannot access your documents right now because your Encrypted Local Vault is locked. "
+    "Unlock your vault in **Pro Suite** to search or analyze workspace files, or switch to "
+    "**General** mode to keep chatting with Nullis while your documents stay encrypted."
+)
+
+
+def _build_locked_general_messages(
+    question: str,
+    history: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Build chat messages for General Nullis conversation while documents remain sealed."""
+    msgs: list[dict[str, str]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are Nullis, a helpful local AI assistant. "
+                "Note: the user's Encrypted Local Vault is currently locked, so if they ask "
+                "you to read or search local documents, politely inform them that you cannot "
+                "access their documents until the vault is unlocked."
+            ),
+        }
+    ]
+    for item in history or []:
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "")
+        if role in {"user", "assistant"} and content:
+            msgs.append({"role": role, "content": content})
+    msgs.append({"role": "user", "content": question})
+    return msgs
+
+
+def _is_vault_locked(index_dir: Path) -> bool:
+    """Return True if an encrypted Nullis Pro vault currently holds sealed files."""
+    meta_file = Path(index_dir) / "vault_meta.json"
+    if not meta_file.exists():
+        return False
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        return bool(meta.get("sealed_files"))
+    except Exception:
+        return False
 
 
 def create_app(
@@ -259,6 +412,8 @@ def create_app(
         audit_log = None
         try:
             cfg = rt.load_config()
+            if _is_vault_locked(cfg.index_dir):
+                return
             audit_log = rt.open_audit_log(cfg)
             audit_log.record(action, workspace=workspace, details=details)
         except Exception:
@@ -268,6 +423,8 @@ def create_app(
                 audit_log.close()
 
     def _watcher_sync_cb(workspace: str, folders: list[Path]) -> dict[str, Any]:
+        if _is_vault_locked(rt.load_config().index_dir):
+            return {"indexed": 0, "skipped": 0, "deleted": 0, "total_chunks": 0, "vault_locked": True}
         res = rt.sync_workspace(workspace, folders, force=False, prune=True)
         return asdict(res)
 
@@ -284,6 +441,10 @@ def create_app(
             yield
         finally:
             watcher.stop()
+            try:
+                get_llama_server_manager().stop()
+            except Exception:
+                pass
 
     app = FastAPI(
         title="Nullis API",
@@ -291,6 +452,41 @@ def create_app(
         description="Nullis — Local Hybrid RAG (Ollama / OpenAI-compatible + BM25 + ONNX Reranker) API.",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def localhost_security_guard(request: Request, call_next):
+        host = request.headers.get("host")
+        if host and _extract_host_name(host) not in _ALLOWED_HOSTS:
+            return JSONResponse(status_code=403, content={"detail": "Forbidden Host header."})
+
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin and not _is_trusted_origin(origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin mutating request blocked."},
+                )
+            sec_fetch_site = request.headers.get("sec-fetch-site")
+            if sec_fetch_site and sec_fetch_site.strip().lower() == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-site mutating request blocked."},
+                )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def vault_lock_guard(request: Request, call_next):
+        path = request.url.path
+        if any(path == p or path.startswith(p + "/") for p in _VAULT_LOCKED_PREFIXES):
+            if _is_vault_locked(rt.load_config().index_dir):
+                return JSONResponse(
+                    status_code=423,
+                    content={
+                        "detail": "Encrypted Vault is locked. Unlock your vault in Pro Suite to access workspaces, documents, and chats.",
+                        "vault_locked": True,
+                    },
+                )
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -325,6 +521,29 @@ def create_app(
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         cfg = rt.load_config()
+        locked = _is_vault_locked(cfg.index_dir)
+        if locked:
+            return {
+                "status": "ok",
+                "version": __version__,
+                "provider": cfg.provider,
+                "llm_model": cfg.llm_model,
+                "embed_provider": cfg.embed_provider,
+                "embed_model": cfg.embed_model,
+                "embed_device": cfg.embed_device,
+                "reranker_model": cfg.reranker_model,
+                "ocr_engine": cfg.ocr_engine,
+                "ocr_model": cfg.ocr_model,
+                "active_workspace": cfg.active_workspace,
+                "doc_count": 0,
+                "chunk_count": 0,
+                "vector_backend": "locked",
+                "lexical_backend": "locked",
+                "watcher_active": watcher.status()["active"],
+                "ui_mode": cfg.ui_mode,
+                "vault_locked": True,
+            }
+
         ws_mgr = WorkspaceManager(cfg.index_dir)
         store = ws_mgr.open_store(cfg.active_workspace)
         try:
@@ -351,6 +570,8 @@ def create_app(
             "vector_backend": vector_backend,
             "lexical_backend": lexical_backend,
             "watcher_active": watcher.status()["active"],
+            "ui_mode": cfg.ui_mode,
+            "vault_locked": False,
         }
 
     @app.get("/api/hardware")
@@ -369,8 +590,13 @@ def create_app(
     @app.get("/api/plugins")
     def plugin_capabilities() -> dict[str, Any]:
         cfg = rt.load_config()
+        lic = verify_license_key(cfg.license_key)
+        tier = str(lic.get("tier") or "community").lower()
         return {
             "pro_installed": is_pro_plugin_installed(),
+            "pro_active": bool(lic.get("valid")) and tier in {"pro", "team", "enterprise"},
+            "license_tier": tier,
+            "ui_mode": cfg.ui_mode,
             "ui_modules": get_plugin_ui_modules(),
             "policy": get_active_policy_overrides(cfg),
         }
@@ -378,11 +604,14 @@ def create_app(
     @app.get("/api/onboarding")
     def onboarding_status() -> dict[str, Any]:
         cfg = rt.load_config()
-        store = rt.open_store(cfg, cfg.active_workspace)
-        try:
-            doc_count = len(store.list_documents())
-        finally:
-            store.close()
+        if _is_vault_locked(cfg.index_dir):
+            doc_count = 0
+        else:
+            store = rt.open_store(cfg, cfg.active_workspace)
+            try:
+                doc_count = len(store.list_documents())
+            finally:
+                store.close()
 
         provider_ok = False
         model_names: list[str] = []
@@ -398,15 +627,23 @@ def create_app(
             cfg.embed_provider.strip().lower() == "onnx"
             or cfg.embed_model.strip() in ONNX_EMBED_PRESETS
         )
-        has_embed = (
-            True
-            if using_onnx_embed
-            else (
-                _model_present(cfg.embed_model, model_names)
-                if (provider_ok and cfg.provider == "ollama")
-                else provider_ok
-            )
-        )
+        if using_onnx_embed:
+            has_embed = True
+        elif cfg.provider == "ollama":
+            has_embed = bool(provider_ok and _model_present(cfg.embed_model, model_names))
+        elif cfg.embed_provider.strip().lower() == "ollama":
+            try:
+                ollama_names = [
+                    m.name
+                    for m in OllamaProvider(host=cfg.ollama_host).list_models(
+                        include_capabilities=False
+                    )
+                ]
+                has_embed = _model_present(cfg.embed_model, ollama_names)
+            except Exception:
+                has_embed = False
+        else:
+            has_embed = provider_ok
         reranker_cached = _hf_model_cached(cfg.reranker_model)
         needs_onboarding = not (provider_ok and has_llm and has_embed)
         return {
@@ -422,6 +659,7 @@ def create_app(
             "active_workspace": cfg.active_workspace,
             "has_documents": doc_count > 0,
             "doc_count": doc_count,
+            "vault_locked": _is_vault_locked(cfg.index_dir),
         }
 
     @app.post("/api/onboarding/pull-model")
@@ -507,6 +745,29 @@ def create_app(
             ],
         }
 
+    @app.get("/api/providers/status")
+    def provider_status() -> dict[str, Any]:
+        cfg = rt.load_config()
+        llm_provider = rt.create_provider(cfg)
+        t0 = time.perf_counter()
+        try:
+            models = llm_provider.list_models(include_capabilities=False)
+            return {
+                "ok": True,
+                "provider": cfg.provider,
+                "model_count": len(models),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "provider": cfg.provider,
+                "model_count": 0,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": str(exc),
+            }
+
     @app.post("/api/providers/test")
     def test_provider(req: ProviderTestRequest) -> dict[str, Any]:
         cfg = rt.load_config(
@@ -544,6 +805,447 @@ def create_app(
                 "error": str(exc),
             }
 
+    @app.post("/api/providers/reconnect")
+    def reconnect_provider(
+        req: ProviderReconnectRequest | None = None,
+    ) -> dict[str, Any]:
+        opts = req or ProviderReconnectRequest()
+        cfg = rt.load_config()
+        llm_provider = rt.create_provider(cfg)
+        t0 = time.perf_counter()
+        last_exc: Exception | None = None
+
+        if cfg.provider == "huggingface":
+            models_dir = resolve_hf_models_dir(cfg)
+            runtime_dir = resolve_hf_runtime_dir()
+            mgr = get_llama_server_manager()
+            try:
+                models = llm_provider.list_models(include_capabilities=False)
+                if opts.auto_start:
+                    target_path = None
+                    if cfg.llm_model.lower().endswith(".gguf"):
+                        try:
+                            cand = safe_model_path(models_dir, cfg.llm_model)
+                            if cand.is_file():
+                                target_path = cand
+                        except ValueError:
+                            target_path = None
+                    if target_path is None:
+                        target_path = models_dir / models[0].name
+                    mgr.ensure_running(
+                        target_path,
+                        num_ctx=cfg.num_ctx,
+                        n_gpu_layers=cfg.hf_n_gpu_layers,
+                        runtime_dir=runtime_dir,
+                    )
+                return {
+                    "ok": True,
+                    "provider": cfg.provider,
+                    "started_ollama": False,
+                    "model_count": len(models),
+                    "models": [m.name for m in models],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "error": None,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "provider": cfg.provider,
+                    "started_ollama": False,
+                    "model_count": 0,
+                    "models": [],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "error": str(exc),
+                }
+
+        try:
+            models = llm_provider.list_models(include_capabilities=False)
+            return {
+                "ok": True,
+                "provider": cfg.provider,
+                "started_ollama": False,
+                "model_count": len(models),
+                "models": [m.name for m in models],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": None,
+            }
+        except Exception as exc:
+            last_exc = exc
+
+        started = False
+        if cfg.provider == "ollama" and opts.auto_start:
+            started = launch_ollama_background()
+            tried_gui_fallback = False
+            if not started and os.name == "nt":
+                tried_gui_fallback = True
+                started = launch_ollama_background(prefer_gui=True)
+            if started:
+                deadline = time.perf_counter() + float(opts.wait_seconds)
+                halfway = time.perf_counter() + (float(opts.wait_seconds) / 2.0)
+                while True:
+                    time.sleep(0.4)
+                    try:
+                        models = llm_provider.list_models(include_capabilities=False)
+                        return {
+                            "ok": True,
+                            "provider": cfg.provider,
+                            "started_ollama": True,
+                            "model_count": len(models),
+                            "models": [m.name for m in models],
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "error": None,
+                        }
+                    except Exception as poll_exc:
+                        last_exc = poll_exc
+                    if os.name == "nt" and not tried_gui_fallback and time.perf_counter() >= halfway:
+                        tried_gui_fallback = True
+                        if launch_ollama_background(prefer_gui=True):
+                            started = True
+                    if time.perf_counter() >= deadline:
+                        break
+
+        return {
+            "ok": False,
+            "provider": cfg.provider,
+            "started_ollama": started,
+            "model_count": 0,
+            "models": [],
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": str(last_exc) if last_exc is not None else "Provider unreachable.",
+        }
+
+    # ---- Built-in Hugging Face Model Hub & Managed llama-server ----
+
+    @app.get("/api/hf/catalog")
+    def hf_catalog() -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        runtime_dir = resolve_hf_runtime_dir()
+        hw = inspect_hardware()
+        installed = list_installed_models(models_dir)
+        return {
+            "catalog": build_catalog(
+                models_dir,
+                hw,
+                active_provider=cfg.provider,
+                active_model=cfg.llm_model,
+            ),
+            "installed_models": installed,
+            "models_dir": str(models_dir),
+            "runtime": get_llama_server_manager().status(runtime_dir),
+            "recommended_backend": recommended_llama_backend(hw),
+            "has_hf_token": bool(cfg.hf_token),
+            "active_provider": cfg.provider,
+            "active_model": cfg.llm_model,
+            "jobs": get_hf_download_manager().list_jobs(),
+        }
+
+    @app.get("/api/hf/search")
+    def hf_search(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=12, ge=1, le=30),
+    ) -> dict[str, Any]:
+        cfg = rt.load_config()
+        try:
+            results = search_hf_gguf_models(q, limit=limit, token=cfg.hf_token)
+            return {"query": q, "results": results}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Hugging Face search failed: {exc}") from exc
+
+    @app.get("/api/hf/repo-files")
+    def hf_repo_files(repo_id: str = Query(...)) -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        hw = inspect_hardware()
+        try:
+            return list_repo_gguf_files(
+                repo_id,
+                models_dir=models_dir,
+                hw=hw,
+                active_provider=cfg.provider,
+                active_model=cfg.llm_model,
+                token=cfg.hf_token,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            msg = str(exc)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in {401, 403} or "gated" in msg.lower() or "401" in msg or "403" in msg:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"Access denied for '{repo_id}'. If this is a gated repository, "
+                        "save a valid Hugging Face token above and accept the repository license on Hugging Face."
+                    ),
+                ) from exc
+            if status == 404 or "404" in msg or "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=f"Repository '{repo_id}' not found on Hugging Face.") from exc
+            raise HTTPException(status_code=502, detail=f"Failed to list files for '{repo_id}': {msg}") from exc
+
+    @app.post("/api/hf/token")
+    def hf_set_token(req: HFTokenUpdateRequest) -> dict[str, Any]:
+        cfg = rt.load_config()
+        policy = get_active_policy_overrides(cfg)
+        locked = policy["locked_settings"]
+        token_val = req.token.strip()
+        if "hf_token" in locked and token_val != locked["hf_token"]:
+            raise HTTPException(status_code=403, detail="Setting 'hf_token' is locked by IT policy.")
+
+        username = ""
+        if token_val and req.verify:
+            check = verify_hf_token(token_val)
+            if not check.get("ok"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid Hugging Face token: {check.get('error') or 'verification failed'}",
+                )
+            username = str(check.get("username") or "")
+
+        set_user_setting("hf_token", token_val, path=cfg.config_file)
+        _record_audit("hf_token_update", details={"configured": bool(token_val), "verified": bool(req.verify)})
+        return {"ok": True, "has_hf_token": bool(token_val), "username": username}
+
+    @app.delete("/api/hf/token")
+    def hf_clear_token() -> dict[str, Any]:
+        cfg = rt.load_config()
+        policy = get_active_policy_overrides(cfg)
+        locked = policy["locked_settings"]
+        if "hf_token" in locked and locked["hf_token"] != "":
+            raise HTTPException(status_code=403, detail="Setting 'hf_token' is locked by IT policy.")
+        set_user_setting("hf_token", "", path=cfg.config_file)
+        _record_audit("hf_token_update", details={"configured": False})
+        return {"ok": True, "has_hf_token": False}
+
+    @app.get("/api/hf/models")
+    def hf_list_models() -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        runtime_dir = resolve_hf_runtime_dir()
+        return {
+            "models": list_installed_models(models_dir),
+            "models_dir": str(models_dir),
+            "runtime": get_llama_server_manager().status(runtime_dir),
+        }
+
+    @app.post("/api/hf/runtime/install")
+    def hf_install_runtime(req: HFRuntimeInstallRequest | None = None) -> dict[str, Any]:
+        if is_packaged_windows_app():
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Runtime executable downloads are disabled in packaged Microsoft Store builds (Policy 10.2.3). "
+                    "Use the bundled llama-server runtime or Ollama."
+                ),
+            )
+        opts = req or HFRuntimeInstallRequest()
+        norm_backend = str(opts.backend or "auto").strip().lower()
+        if norm_backend not in {"auto", "cuda", "vulkan", "cpu", "metal"}:
+            raise HTTPException(
+                status_code=400,
+                detail="backend must be 'auto', 'cuda', 'vulkan', 'cpu', or 'metal'.",
+            )
+        runtime_dir = resolve_hf_runtime_dir()
+        mgr = get_llama_server_manager()
+        if not opts.force and find_llama_server_binary(runtime_dir) is not None:
+            return {"already_installed": True, "runtime": mgr.status(runtime_dir)}
+        if opts.force:
+            mgr.stop()
+        hw = inspect_hardware()
+        try:
+            job = get_hf_download_manager().start_runtime_install(
+                runtime_dir,
+                has_gpu=bool(hw.get("gpus")),
+                backend=norm_backend,
+                force=opts.force,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"already_installed": False, "job_id": job["job_id"], "job": job}
+
+    @app.post("/api/hf/runtime/stop")
+    def hf_stop_runtime() -> dict[str, Any]:
+        runtime_dir = resolve_hf_runtime_dir()
+        mgr = get_llama_server_manager()
+        mgr.stop()
+        return {"ok": True, "runtime": mgr.status(runtime_dir)}
+
+    @app.post("/api/hf/download")
+    def hf_download_model(req: HFDownloadRequest) -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        repo_id = (req.repo_id or "").strip()
+        filename = (req.filename or "").strip() or None
+        model_id = (req.model_id or "").strip() or None
+        if model_id:
+            match = next((m for m in CURATED_HF_MODELS if m["id"] == model_id), None)
+            if match is None:
+                raise HTTPException(status_code=404, detail=f"Unknown curated model id '{model_id}'.")
+            repo_id = match["repo_id"]
+            filename = match["filename"]
+        if not repo_id:
+            raise HTTPException(status_code=400, detail="Specify model_id or repo_id.")
+        try:
+            job = get_hf_download_manager().start_model_download(
+                models_dir,
+                repo_id=repo_id,
+                filename=filename,
+                model_id=model_id,
+                token=cfg.hf_token,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _record_audit("hf_model_download", details={"repo_id": repo_id, "filename": filename or ""})
+        return {"job_id": job["job_id"], "job": job}
+
+    @app.get("/api/hf/jobs")
+    def hf_list_jobs() -> dict[str, Any]:
+        return {"jobs": get_hf_download_manager().list_jobs()}
+
+    @app.get("/api/hf/jobs/{job_id}")
+    def hf_get_job(job_id: str) -> dict[str, Any]:
+        job = get_hf_download_manager().get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Download job '{job_id}' not found.")
+        return job
+
+    @app.delete("/api/hf/jobs/{job_id}")
+    def hf_cancel_job(job_id: str) -> dict[str, Any]:
+        cancelled = get_hf_download_manager().cancel_job(job_id)
+        if not cancelled:
+            raise HTTPException(status_code=404, detail=f"Download job '{job_id}' not found.")
+        return {"cancelled": True, "job_id": job_id}
+
+    @app.post("/api/hf/activate")
+    def hf_activate_model(req: HFActivateRequest) -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        runtime_dir = resolve_hf_runtime_dir()
+        try:
+            model_path = safe_model_path(models_dir, req.filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not model_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Model '{model_path.name}' is not downloaded yet.")
+
+        policy = get_active_policy_overrides(cfg)
+        locked = policy["locked_settings"]
+        allowed_models = policy["allowed_models"]
+        if "provider" in locked and locked["provider"] != "huggingface":
+            raise HTTPException(
+                status_code=403,
+                detail="Setting 'provider' is locked by IT policy.",
+            )
+        if "llm_model" in locked and locked["llm_model"] != model_path.name:
+            raise HTTPException(
+                status_code=403,
+                detail="Setting 'llm_model' is locked by IT policy.",
+            )
+        if allowed_models and model_path.name not in allowed_models:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{model_path.name}' is not permitted by IT policy allowed_models.",
+            )
+
+        set_user_setting("provider", "huggingface", path=cfg.config_file)
+        set_user_setting("llm_model", model_path.name, path=cfg.config_file)
+
+        # Auto-configure zero-VRAM ONNX embeddings if embedder still points to offline Ollama on an empty workspace
+        if (
+            cfg.embed_provider.strip().lower() == "ollama"
+            and cfg.embed_model.strip() not in ONNX_EMBED_PRESETS
+            and "embed_provider" not in locked
+            and "embed_model" not in locked
+        ):
+            ws_chunks = 0
+            if not _is_vault_locked(cfg.index_dir):
+                try:
+                    ws_store = rt.open_store(cfg, cfg.active_workspace)
+                    try:
+                        ws_chunks = ws_store.total_chunks()
+                    finally:
+                        ws_store.close()
+                except Exception:
+                    ws_chunks = 0
+            if ws_chunks == 0:
+                ollama_ok = False
+                try:
+                    OllamaProvider(host=cfg.ollama_host).list_models(include_capabilities=False)
+                    ollama_ok = True
+                except Exception:
+                    ollama_ok = False
+                if not ollama_ok:
+                    update_user_settings(
+                        {"embed_provider": "onnx", "embed_model": DEFAULT_ONNX_EMBED_MODEL},
+                        path=cfg.config_file,
+                    )
+
+        _record_audit("hf_model_activate", details={"filename": model_path.name})
+
+        mgr = get_llama_server_manager()
+        server_started = False
+        server_error: str | None = None
+        if req.start_server and find_llama_server_binary(runtime_dir) is not None:
+            try:
+                mgr.ensure_running(
+                    model_path,
+                    num_ctx=cfg.num_ctx,
+                    n_gpu_layers=cfg.hf_n_gpu_layers,
+                    runtime_dir=runtime_dir,
+                )
+                server_started = True
+            except Exception as exc:
+                server_error = str(exc)
+
+        return {
+            "ok": True,
+            "provider": "huggingface",
+            "llm_model": model_path.name,
+            "runtime": mgr.status(runtime_dir),
+            "server_started": server_started,
+            "server_error": server_error,
+        }
+
+    @app.delete("/api/hf/models/{filename:path}")
+    def hf_delete_model(filename: str) -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        runtime_dir = resolve_hf_runtime_dir()
+        try:
+            target = safe_model_path(models_dir, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Model '{target.name}' not found.")
+
+        dl = get_hf_download_manager()
+        for job in dl.list_jobs():
+            if (
+                job.get("kind") == "model"
+                and job.get("filename") == target.name
+                and job.get("status") in {"queued", "downloading"}
+            ):
+                dl.cancel_job(job["job_id"])
+
+        mgr = get_llama_server_manager()
+        if mgr.status(runtime_dir).get("loaded_model") == target.name:
+            mgr.stop()
+        try:
+            target.unlink(missing_ok=True)
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model '{target.name}' is currently in use and could not be removed.",
+            ) from exc
+        try:
+            Path(str(target) + ".part").unlink(missing_ok=True)
+        except OSError:
+            pass
+        _record_audit("hf_model_delete", details={"filename": target.name})
+        return {"deleted": True, "filename": target.name}
+
     # ---- Settings ----
 
     @app.get("/api/settings")
@@ -557,7 +1259,13 @@ def create_app(
         policy = get_active_policy_overrides(cfg)
         locked = policy["locked_settings"]
         allowed_models = policy["allowed_models"]
+        filtered: dict[str, Any] = {}
         for key, val in updates.items():
+            if key in {"openai_api_key", "hf_token", "license_key"} and val == "***set***":
+                continue
+            filtered[key] = val
+
+        for key, val in filtered.items():
             if key in locked and val != locked[key]:
                 raise HTTPException(
                     status_code=403,
@@ -568,20 +1276,29 @@ def create_app(
                     status_code=403,
                     detail=f"Model '{val}' is not permitted by IT policy allowed_models.",
                 )
-        for key, val in updates.items():
-            try:
-                set_user_setting(key, val, path=cfg_path)
-            except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if "watched_folders" in updates and enable_watcher:
+        try:
+            update_user_settings(filtered, path=cfg_path)
+        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if "watched_folders" in filtered and enable_watcher:
             watcher.reload(rt.load_config().watched_folders)
-        _record_audit("settings_change", details={"keys": sorted(updates.keys())})
+        _record_audit("settings_change", details={"keys": sorted(filtered.keys())})
         return _effective_settings_payload(rt)
 
     @app.post("/api/settings/reset")
     def reset_settings_endpoint() -> dict[str, Any]:
-        cfg_path = rt.load_config().config_file
+        cfg = rt.load_config()
+        cfg_path = cfg.config_file
+        prev_license = cfg.license_key
+        policy = get_active_policy_overrides(cfg)
         reset_user_settings(cfg_path)
+        if prev_license:
+            set_user_setting("license_key", prev_license, path=cfg_path)
+        for locked_key, locked_val in policy["locked_settings"].items():
+            try:
+                set_user_setting(locked_key, locked_val, path=cfg_path)
+            except Exception:
+                pass
         if enable_watcher:
             watcher.reload(rt.load_config().watched_folders)
         return _effective_settings_payload(rt)
@@ -685,21 +1402,44 @@ def create_app(
             raw_name = Path(uf.filename or "").name
             if not raw_name:
                 continue
+            if any(ord(ch) < 32 for ch in raw_name) or Path(raw_name).stem.upper() in _WINDOWS_RESERVED_NAMES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid or reserved filename '{raw_name}'.",
+                )
             if Path(raw_name).suffix.lower() not in SUPPORTED_EXTENSIONS:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Unsupported file type for '{raw_name}'. Allowed: {sorted(SUPPORTED_EXTENSIONS)}",
                 )
             dest = upload_dir / raw_name
-            content = await uf.read()
-            dest.write_bytes(content)
+            total_read = 0
+            try:
+                with dest.open("wb") as out_fh:
+                    while True:
+                        chunk = await uf.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > _MAX_UPLOAD_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Uploaded file '{raw_name}' exceeds the 200 MB limit.",
+                            )
+                        out_fh.write(chunk)
+            except HTTPException:
+                dest.unlink(missing_ok=True)
+                for p in saved_paths:
+                    p.unlink(missing_ok=True)
+                raise
             saved_paths.append(dest)
 
         if not saved_paths:
             raise HTTPException(status_code=400, detail="No valid files uploaded.")
 
         try:
-            res = rt.sync_workspace(
+            res = await asyncio.to_thread(
+                rt.sync_workspace,
                 norm,
                 saved_paths,
                 force=False,
@@ -754,8 +1494,10 @@ def create_app(
                 detail=f"Document '{doc_id}' not found in workspace '{norm}'.",
             )
         if delete_file and doc_path and doc_path.exists():
+            uploads_root = (cfg.index_dir.parent / "data" / "uploads").resolve()
             try:
-                doc_path.unlink()
+                if doc_path.resolve().is_relative_to(uploads_root):
+                    doc_path.unlink()
             except OSError:
                 pass
         _record_audit(
@@ -769,6 +1511,59 @@ def create_app(
             "doc_id": doc_id,
             "remaining_chunks": remaining_chunks,
         }
+
+    @app.get("/api/workspaces/{name}/documents/{doc_id}/page-preview", include_in_schema=False)
+    def pdf_page_preview(
+        name: str,
+        doc_id: str,
+        page: int = Query(default=1, ge=1),
+        q: str = Query(default=""),
+    ) -> Response:
+        try:
+            norm = normalize_workspace_name(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cfg = rt.load_config()
+        store = rt.open_store(cfg, norm)
+        try:
+            docs = store.list_documents()
+            target = next((d for d in docs if d["doc_id"] == doc_id), None)
+        finally:
+            store.close()
+        if not target:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        doc_path = Path(str(target.get("path") or ""))
+        if doc_path.suffix.lower() != ".pdf" or not doc_path.exists():
+            raise HTTPException(status_code=404, detail="Source PDF file not available on disk.")
+
+        try:
+            png_bytes, boxes = render_pdf_page_with_highlights(doc_path, page, excerpt=q)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"X-Highlight-Count": str(len(boxes))},
+        )
+
+    @app.get("/api/workspaces/{name}/documents/{doc_id}/history")
+    def document_history(name: str, doc_id: str) -> dict[str, Any]:
+        try:
+            norm = normalize_workspace_name(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cfg = rt.load_config()
+        store = rt.open_store(cfg, norm)
+        try:
+            hist = store.get_document_history(doc_id)
+        finally:
+            store.close()
+        if hist["current_version"] is None and not hist["archived_chunks"]:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        return {"workspace": norm, **hist}
 
     @app.post("/api/workspaces/{name}/watch")
     def watch_folder(name: str, req: WatchFolderRequest) -> dict[str, Any]:
@@ -856,9 +1651,7 @@ def create_app(
     @app.post("/api/search")
     def search_endpoint(req: SearchRequest) -> dict[str, Any]:
         cfg = rt.load_config(
-            active_workspace=normalize_workspace_name(req.workspace)
-            if req.workspace
-            else None
+            active_workspace=_normalize_ws_or_400(req.workspace),
         )
         store = rt.open_store(cfg, cfg.active_workspace)
         try:
@@ -977,9 +1770,7 @@ def create_app(
     @app.post("/api/chat")
     def chat_endpoint(req: ChatRequest) -> dict[str, Any]:
         cfg = rt.load_config(
-            active_workspace=normalize_workspace_name(req.workspace)
-            if req.workspace
-            else None,
+            active_workspace=_normalize_ws_or_400(req.workspace),
             provider=req.provider,
             llm_model=req.model,
             rag_mode=req.rag_mode,
@@ -988,6 +1779,71 @@ def create_app(
         a_mode = (req.assistant_mode or "rag").strip().lower()
         if a_mode not in {"rag", "general", "analyst"}:
             a_mode = "rag"
+
+        policy = get_active_policy_overrides(cfg)
+        allowed_models = policy["allowed_models"]
+        requested_model = (req.model or "").strip()
+        if allowed_models and (
+            (requested_model and requested_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = requested_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
+
+        if _is_vault_locked(cfg.index_dir):
+            if a_mode != "general":
+                return {
+                    "thread_id": req.thread_id or "",
+                    "msg_id": "",
+                    "answer": _VAULT_LOCKED_DOC_REPLY,
+                    "thinking": "",
+                    "mode": "vault_locked",
+                    "provider": cfg.provider,
+                    "model": cfg.llm_model,
+                    "workspace": cfg.active_workspace,
+                    "tool_calls": [],
+                    "top_rerank_score": 0.0,
+                    "latency_s": 0.0,
+                    "sources": [],
+                    "citation_verification": None,
+                }
+            t0 = time.perf_counter()
+            llm_provider = rt.create_provider(cfg)
+            safe_msgs, _ = run_before_llm_request(
+                _build_locked_general_messages(req.question, req.history),
+                {
+                    "license_key": cfg.license_key,
+                    "config_file": str(cfg.config_file),
+                    "provider": cfg.provider,
+                    "model": cfg.llm_model,
+                    "workspace": cfg.active_workspace,
+                },
+            )
+            resp = llm_provider.chat(
+                cfg.llm_model,
+                safe_msgs,
+                temperature=cfg.temperature,
+                num_ctx=cfg.num_ctx,
+                think=cfg.think,
+            )
+            return {
+                "thread_id": req.thread_id or "",
+                "msg_id": "",
+                "answer": resp.content,
+                "thinking": resp.thinking,
+                "mode": "general_ephemeral",
+                "provider": llm_provider.name,
+                "model": cfg.llm_model,
+                "workspace": cfg.active_workspace,
+                "tool_calls": [],
+                "top_rerank_score": 0.0,
+                "latency_s": round(time.perf_counter() - t0, 3),
+                "sources": [],
+                "citation_verification": None,
+            }
 
         store = rt.open_store(cfg, cfg.active_workspace)
         chat_store = rt.open_chat_store(cfg)
@@ -1064,9 +1920,7 @@ def create_app(
     @app.post("/api/chat/stream")
     def chat_stream_endpoint(req: ChatRequest) -> StreamingResponse:
         cfg = rt.load_config(
-            active_workspace=normalize_workspace_name(req.workspace)
-            if req.workspace
-            else None,
+            active_workspace=_normalize_ws_or_400(req.workspace),
             provider=req.provider,
             llm_model=req.model,
             rag_mode=req.rag_mode,
@@ -1076,7 +1930,90 @@ def create_app(
         if a_mode not in {"rag", "general", "analyst"}:
             a_mode = "rag"
 
+        policy = get_active_policy_overrides(cfg)
+        allowed_models = policy["allowed_models"]
+        requested_model = (req.model or "").strip()
+        if allowed_models and (
+            (requested_model and requested_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = requested_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
+
         def event_generator():
+            if _is_vault_locked(cfg.index_dir):
+                if a_mode != "general":
+                    yield _sse_frame("token", {"text": _VAULT_LOCKED_DOC_REPLY})
+                    yield _sse_frame(
+                        "done",
+                        {
+                            "thread_id": req.thread_id or "",
+                            "msg_id": "",
+                            "answer": _VAULT_LOCKED_DOC_REPLY,
+                            "thinking": "",
+                            "mode": "vault_locked",
+                            "provider": cfg.provider,
+                            "model": cfg.llm_model,
+                            "workspace": cfg.active_workspace,
+                            "tool_calls": [],
+                            "top_rerank_score": 0.0,
+                            "latency_s": 0.0,
+                            "citation_verification": None,
+                        },
+                    )
+                    return
+                try:
+                    t0 = time.perf_counter()
+                    llm_provider = rt.create_provider(cfg)
+                    safe_msgs, _ = run_before_llm_request(
+                        _build_locked_general_messages(req.question, req.history),
+                        {
+                            "license_key": cfg.license_key,
+                            "config_file": str(cfg.config_file),
+                            "provider": cfg.provider,
+                            "model": cfg.llm_model,
+                            "workspace": cfg.active_workspace,
+                        },
+                    )
+                    thinking_parts: list[str] = []
+                    answer_parts: list[str] = []
+                    for chunk in llm_provider.stream_chat(
+                        cfg.llm_model,
+                        safe_msgs,
+                        temperature=cfg.temperature,
+                        num_ctx=cfg.num_ctx,
+                        think=cfg.think,
+                    ):
+                        if chunk.kind == "thinking" and chunk.text:
+                            thinking_parts.append(chunk.text)
+                            yield _sse_frame("thinking", {"text": chunk.text})
+                        elif chunk.kind == "token" and chunk.text:
+                            answer_parts.append(chunk.text)
+                            yield _sse_frame("token", {"text": chunk.text})
+                    yield _sse_frame(
+                        "done",
+                        {
+                            "thread_id": req.thread_id or "",
+                            "msg_id": "",
+                            "answer": "".join(answer_parts),
+                            "thinking": "".join(thinking_parts),
+                            "mode": "general_ephemeral",
+                            "provider": llm_provider.name,
+                            "model": cfg.llm_model,
+                            "workspace": cfg.active_workspace,
+                            "tool_calls": [],
+                            "top_rerank_score": 0.0,
+                            "latency_s": round(time.perf_counter() - t0, 3),
+                            "citation_verification": None,
+                        },
+                    )
+                except Exception as exc:
+                    yield _sse_frame("error", {"detail": str(exc)})
+                return
+
             store = rt.open_store(cfg, cfg.active_workspace)
             chat_store = rt.open_chat_store(cfg)
             mem_store = rt.open_memory_store(cfg)
@@ -1192,13 +2129,9 @@ def create_app(
     @app.post("/api/threads")
     def create_thread(req: ThreadCreateRequest) -> dict[str, Any]:
         cfg = rt.load_config()
+        ws = _normalize_ws_or_400(req.workspace) or cfg.active_workspace
         chat_store = rt.open_chat_store(cfg)
         try:
-            ws = (
-                normalize_workspace_name(req.workspace)
-                if req.workspace
-                else cfg.active_workspace
-            )
             return chat_store.create_thread(
                 title=req.title,
                 workspace=ws,
@@ -1259,7 +2192,7 @@ def create_app(
         finally:
             chat_store.close()
 
-        slug = f"research_{thread_id}"
+        slug = f"research_{_sanitize_export_slug(thread_id)}"
         try:
             hooked = run_before_export(
                 {
@@ -1273,6 +2206,7 @@ def create_app(
                     "workspace": thread.get("workspace", cfg.active_workspace),
                     "license_key": cfg.license_key,
                     "model": cfg.llm_model,
+                    "config_file": str(cfg.config_file),
                 },
             )
         except ProFeatureRequiredError as exc:
@@ -1372,9 +2306,7 @@ def create_app(
     @app.post("/api/extract")
     def extract_endpoint(req: ExtractRequest) -> dict[str, Any]:
         cfg = rt.load_config(
-            active_workspace=normalize_workspace_name(req.workspace)
-            if req.workspace
-            else None,
+            active_workspace=_normalize_ws_or_400(req.workspace),
             provider=req.provider,
             llm_model=req.model,
         )
@@ -1483,14 +2415,26 @@ def create_app(
     @app.post("/api/eval/run")
     def run_eval_endpoint(req: EvalRequest) -> dict[str, Any]:
         cfg = rt.load_config(
-            active_workspace=normalize_workspace_name(req.workspace)
-            if req.workspace
-            else None,
+            active_workspace=_normalize_ws_or_400(req.workspace),
             provider=req.provider,
             llm_model=req.model,
             rag_mode=req.rag_mode,
             think=req.think,
         )
+        eval_path: Path | None = None
+        if req.questions is None:
+            eval_root = Path("eval").resolve()
+            if req.eval_file:
+                raw_path = Path(req.eval_file)
+                cand = (raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)).resolve()
+                if not cand.is_relative_to(eval_root) or cand.suffix.lower() != ".json":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="eval_file must be a .json file inside the eval/ directory.",
+                    )
+                eval_path = cand
+            else:
+                eval_path = Path("eval/sample_questions.json")
         store = rt.open_store(cfg, cfg.active_workspace)
         try:
             if store.total_chunks() == 0:
@@ -1499,14 +2443,13 @@ def create_app(
                     detail=f"Workspace '{cfg.active_workspace}' has no indexed chunks.",
                 )
             agent = rt.create_agent(cfg, store)
-            eval_path = Path(req.eval_file) if req.eval_file else Path("eval/sample_questions.json")
-            if req.questions is None and not eval_path.exists():
+            if eval_path is not None and not eval_path.exists():
                 raise HTTPException(
                     status_code=404, detail=f"Evaluation file not found: {eval_path}"
                 )
             return run_evaluation(
                 agent=agent,
-                eval_file=eval_path if req.questions is None else None,
+                eval_file=eval_path,
                 compare_baseline=req.compare_baseline,
                 questions_data=req.questions,
                 quiet=True,

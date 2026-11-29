@@ -131,7 +131,7 @@ export function registerKnowledgeView() {
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
-          <h2>Knowledge Base &amp; Retrieval Debugger</h2>
+          <h2>Knowledge Base<span class="dev-only"> &amp; Retrieval Debugger</span></h2>
           <button class="btn btn-primary" id="btn-sync-now">Sync Watched Folders</button>
         </header>
 
@@ -170,7 +170,7 @@ export function registerKnowledgeView() {
             <div class="row-gap mt-sm wrap">
               <label class="check-label"><input type="checkbox" id="ingest-ocr"> OCR (Scanned PDFs)</label>
               <label class="check-label"><input type="checkbox" id="ingest-vision"> Vision Diagrams</label>
-              <label class="check-label"><input type="checkbox" id="ingest-contextual"> Contextual Summaries</label>
+              <label class="check-label dev-only"><input type="checkbox" id="ingest-contextual"> Contextual Summaries</label>
             </div>
             <div class="muted small mt-sm" id="upload-status"></div>
           </div>
@@ -208,7 +208,7 @@ export function registerKnowledgeView() {
             <ul class="watch-list" id="watch-list"></ul>
           </div>
 
-          <div class="card">
+          <div class="card dev-only">
             <h3>Retrieval Debugger (Stage 1 vs Stage 2)</h3>
             <div class="row-gap">
               <input type="text" id="debug-search-input" placeholder="Test a search query...">
@@ -243,24 +243,52 @@ export function registerKnowledgeView() {
 
       $("btn-ws-activate").addEventListener("click", async () => {
         const name = $("kb-ws-select").value;
-        await apiJson(`/api/workspaces/${encodeURIComponent(name)}/activate`, { method: "POST" });
-        showToast(`Active workspace: ${name}`, "ok");
-        emit("app:refresh");
-        await loadKnowledgeBase();
+        try {
+          await apiJson(`/api/workspaces/${encodeURIComponent(name)}/activate`, { method: "POST" });
+          showToast(`Active workspace: ${name}`, "ok");
+          emit("app:refresh");
+          await loadKnowledgeBase();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
 
       $("btn-ws-delete").addEventListener("click", async () => {
-        const name = $("kb-ws-select").value;
+        const sel = $("kb-ws-select");
+        const name = sel.value;
         if (!confirm(`Delete workspace '${name}' and all its chunks?`)) return;
-        await apiJson(`/api/workspaces/${encodeURIComponent(name)}`, { method: "DELETE" });
-        showToast(`Deleted workspace '${name}'`, "ok");
-        emit("app:refresh");
-        await loadKnowledgeBase();
+        try {
+          await apiJson(`/api/workspaces/${encodeURIComponent(name)}`, { method: "DELETE" });
+          Array.from(sel.options).forEach((opt) => {
+            if (opt.value === name) opt.remove();
+          });
+          if (!sel.options.length) {
+            sel.add(new Option("default", "default", true, true));
+          }
+          const nextWs =
+            appState.workspace !== name &&
+            Array.from(sel.options).some((opt) => opt.value === appState.workspace)
+              ? appState.workspace
+              : sel.options[0].value;
+          sel.value = nextWs;
+          if (appState.workspace === name) {
+            appState.workspace = nextWs;
+            const sideWs = $("sidebar-ws");
+            if (sideWs) sideWs.textContent = nextWs;
+          }
+          showToast(`Deleted workspace '${name}'`, "ok");
+          emit("app:refresh");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
 
       const dz = $("dropzone");
       $("btn-browse-files").addEventListener("click", () => $("file-input").click());
-      $("file-input").addEventListener("change", (e) => uploadFiles(e.target.files));
+      $("file-input").addEventListener("change", (e) => {
+        uploadFiles(e.target.files);
+        e.target.value = "";
+      });
       dz.addEventListener("dragover", (e) => {
         e.preventDefault();
         dz.classList.add("dragover");
@@ -276,13 +304,17 @@ export function registerKnowledgeView() {
         const btn = e.target.closest("[data-del-doc]");
         if (!btn) return;
         const ws = $("kb-ws-select").value;
-        await apiJson(
-          `/api/workspaces/${encodeURIComponent(ws)}/documents/${encodeURIComponent(btn.dataset.delDoc)}`,
-          { method: "DELETE" }
-        );
-        showToast("Document removed from index", "ok");
-        emit("app:refresh");
-        await loadKnowledgeBase();
+        try {
+          await apiJson(
+            `/api/workspaces/${encodeURIComponent(ws)}/documents/${encodeURIComponent(btn.dataset.delDoc)}`,
+            { method: "DELETE" }
+          );
+          showToast("Document removed from index", "ok");
+          emit("app:refresh");
+          await loadKnowledgeBase();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
 
       $("btn-add-watch").addEventListener("click", async () => {
@@ -307,13 +339,17 @@ export function registerKnowledgeView() {
         const btn = e.target.closest("[data-unwatch]");
         if (!btn) return;
         const ws = $("kb-ws-select").value;
-        await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/watch`, {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folder: btn.dataset.unwatch }),
-        });
-        showToast("Removed watched folder", "ok");
-        await loadKnowledgeBase();
+        try {
+          await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/watch`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder: btn.dataset.unwatch }),
+          });
+          showToast("Removed watched folder", "ok");
+          await loadKnowledgeBase();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
 
       $("btn-sync-now").addEventListener("click", async () => {
@@ -350,11 +386,15 @@ export function registerKnowledgeView() {
       on("app:state-synced", () => {
         const kbSel = $("kb-ws-select");
         if (kbSel) {
-          const current = kbSel.value || appState.workspace;
+          const prev = kbSel.value;
+          const current = appState.workspaces.includes(prev) ? prev : appState.workspace;
           kbSel.innerHTML = "";
           appState.workspaces.forEach((name) => {
             kbSel.add(new Option(name, name, false, name === current));
           });
+          if (appState.activeView === "knowledge") {
+            void loadKnowledgeBase();
+          }
         }
       });
       on("kb:sync-active", () => $("btn-sync-now")?.click());

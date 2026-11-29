@@ -64,15 +64,16 @@ class FolderWatcherManager:
         self._observer: Observer | None = None
         self._watched: dict[str, list[str]] = {}
         self._file_hashes: dict[str, dict[str, str]] = {}
+        self._pending_hashes: dict[str, dict[str, str | None]] = {}
         self._skipped_events = 0
         self._timers: dict[str, threading.Timer] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self._last_sync: dict[str, dict[str, Any]] = {}
         self._active = False
 
-    def _seed_hashes_unlocked(self) -> None:
+    def _compute_watched_hashes(self, watched: dict[str, list[str]]) -> dict[str, dict[str, str]]:
         seeded: dict[str, dict[str, str]] = {}
-        for ws, folders in self._watched.items():
+        for ws, folders in watched.items():
             ws_map: dict[str, str] = {}
             for folder in folders:
                 for fpath in discover_files(Path(folder)):
@@ -82,16 +83,19 @@ class FolderWatcherManager:
                     except OSError:
                         continue
             seeded[ws] = ws_map
-        self._file_hashes = seeded
+        return seeded
 
     def start(self, watched_folders: dict[str, list[str]]) -> None:
+        normalized = {
+            ws: [str(Path(f).resolve()) for f in folders if Path(f).exists()]
+            for ws, folders in watched_folders.items()
+        }
+        seeded = self._compute_watched_hashes(normalized)
         with self._lock:
             self._stop_unlocked()
-            self._watched = {
-                ws: [str(Path(f).resolve()) for f in folders if Path(f).exists()]
-                for ws, folders in watched_folders.items()
-            }
-            self._seed_hashes_unlocked()
+            self._watched = normalized
+            self._file_hashes = seeded
+            self._pending_hashes = {}
             has_targets = any(self._watched.values())
             if not has_targets:
                 self._active = False
@@ -124,28 +128,37 @@ class FolderWatcherManager:
             self._stop_unlocked()
 
     def _schedule_sync(self, workspace: str, event_type: str, file_path: str) -> None:
-        with self._lock:
-            ws_hashes = self._file_hashes.setdefault(workspace, {})
-            skipped = False
+        try:
+            resolved_path = Path(file_path).resolve()
+            key = str(resolved_path)
+        except OSError:
+            resolved_path = Path(file_path)
+            key = file_path
+
+        new_sha: str | None = None
+        if event_type != "deleted" and resolved_path.is_file():
             try:
-                resolved_path = Path(file_path).resolve()
-                key = str(resolved_path)
+                new_sha = compute_sha256(resolved_path)
             except OSError:
-                resolved_path = Path(file_path)
-                key = file_path
+                # File may be transiently locked right after write; let sync retry cleanly
+                new_sha = None
+
+        with self._lock:
+            ws_hashes = self._file_hashes.get(workspace, {})
+            ws_pending = self._pending_hashes.setdefault(workspace, {})
+            skipped = False
 
             if event_type == "deleted":
-                ws_hashes.pop(key, None)
-            elif resolved_path.is_file():
-                try:
-                    new_sha = compute_sha256(resolved_path)
-                    if ws_hashes.get(key) == new_sha:
-                        skipped = True
-                    else:
-                        ws_hashes[key] = new_sha
-                except OSError:
-                    # File may be transiently locked right after write; let sync retry cleanly
-                    pass
+                ws_pending[key] = None
+            elif new_sha is not None:
+                if key in ws_pending:
+                    known_sha = ws_pending[key]
+                else:
+                    known_sha = ws_hashes.get(key)
+                if known_sha == new_sha:
+                    skipped = True
+                else:
+                    ws_pending[key] = new_sha
 
             self._recent_events.appendleft(
                 {
@@ -173,12 +186,20 @@ class FolderWatcherManager:
     def _run_sync(self, workspace: str) -> None:
         with self._lock:
             self._timers.pop(workspace, None)
+            pending_batch = self._pending_hashes.pop(workspace, {})
             folders = [Path(f) for f in self._watched.get(workspace, [])]
         if not folders:
             return
         try:
             summary = self.sync_callback(workspace, folders)
             with self._lock:
+                if not summary.get("vault_locked"):
+                    ws_hashes = self._file_hashes.setdefault(workspace, {})
+                    for key, sha in pending_batch.items():
+                        if sha is None:
+                            ws_hashes.pop(key, None)
+                        else:
+                            ws_hashes[key] = sha
                 self._last_sync[workspace] = {
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "ok": True,

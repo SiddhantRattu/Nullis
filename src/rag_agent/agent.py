@@ -19,6 +19,15 @@ from rag_agent.reranker import HfReranker
 from rag_agent.store import HybridStore
 from rag_agent.tools_extra import run_sandboxed_python, search_web
 
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
 SYSTEM_PROMPT = """You are a precise technical assistant backed by a local document retrieval system.
 
 Rules:
@@ -394,6 +403,7 @@ class RagAgent:
                 "model": self.config.llm_model,
                 "workspace": self.config.active_workspace,
                 "license_key": self.config.license_key,
+                "config_file": str(self.config.config_file),
                 "purpose": purpose,
             },
         )
@@ -468,10 +478,12 @@ class RagAgent:
         collected_chunks: list[dict[str, Any]],
         seen_keys: set[tuple[str, int]],
     ) -> tuple[str, float]:
+        if not isinstance(args, dict):
+            args = {}
         top_score = 0.0
         if name == "search_documents":
-            query = str(args.get("query", "")).strip()
-            top_k = min(max(int(args.get("top_k", self.config.final_top_k)), 1), 8)
+            query = str(args.get("query") or "").strip()
+            top_k = min(max(_safe_int(args.get("top_k"), self.config.final_top_k), 1), 8)
             if not query:
                 return "Error: query must be non-empty.", 0.0
             hits = self.retrieve(query, top_k=top_k)
@@ -492,9 +504,9 @@ class RagAgent:
             return formatted, top_score
 
         if name == "read_surrounding_context":
-            doc_id = str(args.get("doc_id", "")).strip()
-            chunk_index = int(args.get("chunk_index", 0))
-            window = min(max(int(args.get("window", 2)), 1), 4)
+            doc_id = str(args.get("doc_id") or "").strip()
+            chunk_index = _safe_int(args.get("chunk_index"), 0)
+            window = min(max(_safe_int(args.get("window"), 2), 1), 4)
             hits = self.store.read_surrounding_context(doc_id, chunk_index, window=window)
             for h in hits:
                 key = (h["doc_id"], int(h["chunk_index"]))
@@ -504,8 +516,8 @@ class RagAgent:
             return _format_chunks_for_tool(hits, include_score=False), 0.0
 
         if name == "exact_text_search":
-            pattern = str(args.get("pattern", "")).strip()
-            max_results = min(max(int(args.get("max_results", 5)), 1), 10)
+            pattern = str(args.get("pattern") or "").strip()
+            max_results = min(max(_safe_int(args.get("max_results"), 5), 1), 10)
             hits = self.store.exact_text_search(pattern, max_results=max_results)
             for h in hits:
                 key = (h["doc_id"], int(h["chunk_index"]))
@@ -540,17 +552,14 @@ class RagAgent:
             return json.dumps(payload, indent=2), 0.0
 
         if name == "query_table":
-            sql = str(args.get("sql", ""))
-            try:
-                max_rows = int(args.get("max_rows", 100))
-            except (TypeError, ValueError):
-                max_rows = 100
+            sql = str(args.get("sql") or "")
+            max_rows = _safe_int(args.get("max_rows"), 100)
             return execute_table_query(self.store, sql=sql, max_rows=max_rows), 0.0
 
         if name == "run_python_calc":
             if not self.config.enable_python_tool:
                 return "Error: Python calculation tool is disabled in settings.", 0.0
-            code = str(args.get("code", ""))
+            code = str(args.get("code") or "")
             res = run_sandboxed_python(code)
             if res["ok"]:
                 return res["stdout"] or "(executed with no stdout output)", 0.0
@@ -559,8 +568,8 @@ class RagAgent:
         if name == "web_search":
             if not self.config.enable_web_search:
                 return "Error: Web search tool is disabled in settings.", 0.0
-            q = str(args.get("query", "")).strip()
-            max_results = min(max(int(args.get("max_results", 5)), 1), 8)
+            q = str(args.get("query") or "").strip()
+            max_results = min(max(_safe_int(args.get("max_results"), 5), 1), 8)
             if not q:
                 return "Error: query must be non-empty.", 0.0
             try:
@@ -1114,9 +1123,10 @@ class RagAgent:
                         tool_output, score = _TAINT_BLOCK_MSG, 0.0
                         blocked = True
                     elif tc.name == "search_documents":
-                        q = str(tc.arguments.get("query", "")).strip()
+                        tc_args = tc.arguments if isinstance(tc.arguments, dict) else {}
+                        q = str(tc_args.get("query") or "").strip()
                         top_k_arg = min(
-                            max(int(tc.arguments.get("top_k", self.config.final_top_k)), 1),
+                            max(_safe_int(tc_args.get("top_k"), self.config.final_top_k), 1),
                             8,
                         )
                         yield {

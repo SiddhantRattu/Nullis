@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 import sys
 import tempfile
@@ -88,6 +89,25 @@ def _apply_win32_window_icon(window_title: str, icon_path: Path | None) -> None:
         return
     try:
         user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
         hwnd = user32.FindWindowW(None, window_title)
         if not hwnd:
             return
@@ -153,7 +173,9 @@ def ensure_windowless_stdio() -> None:
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
-        log_dir = Path("logs")
+        from rag_agent.config import default_data_root
+
+        log_dir = default_data_root() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         stream = open(log_dir / "desktop.log", "a", encoding="utf-8", errors="replace")
     except Exception:
@@ -162,6 +184,106 @@ def ensure_windowless_stdio() -> None:
         sys.stdout = stream
     if sys.stderr is None:
         sys.stderr = stream
+
+
+class _SingleInstanceGuard:
+    """Enforces single-instance execution per local Nullis desktop port."""
+
+    def __init__(self, port: int) -> None:
+        self.port = int(port)
+        self._mutex_name = f"Local\\NullisDesktopInstance_{self.port}"
+        self._handle: Any = None
+        self._kernel32: Any = None
+        self._lock_fh: Any = None
+
+    def acquire(self) -> bool:
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateMutexW.argtypes = [
+                    wintypes.LPVOID,
+                    wintypes.BOOL,
+                    wintypes.LPCWSTR,
+                ]
+                kernel32.CreateMutexW.restype = wintypes.HANDLE
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                ctypes.set_last_error(0)
+                handle = kernel32.CreateMutexW(None, False, self._mutex_name)
+                err = ctypes.get_last_error()
+                if not handle:
+                    return True
+                if err == 183:  # ERROR_ALREADY_EXISTS
+                    kernel32.CloseHandle(handle)
+                    return False
+                self._kernel32 = kernel32
+                self._handle = handle
+                return True
+            except Exception:
+                return True
+
+        try:
+            import fcntl
+
+            lock_path = Path(tempfile.gettempdir()) / f"nullis_desktop_{self.port}.lock"
+            fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                fh.close()
+                return False
+            self._lock_fh = fh
+            return True
+        except Exception:
+            return True
+
+    def release(self) -> None:
+        if sys.platform == "win32":
+            if self._handle and self._kernel32 is not None:
+                try:
+                    self._kernel32.CloseHandle(self._handle)
+                except Exception:
+                    pass
+            self._handle = None
+            return
+        if self._lock_fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._lock_fh.close()
+            except Exception:
+                pass
+            self._lock_fh = None
+
+
+def _focus_existing_window(window_title: str = "Nullis") -> bool:
+    """Show and bring an existing Win32 Nullis window to the foreground."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return False
+        sw_show = 5
+        sw_restore = 9
+        user32.ShowWindow(hwnd, sw_show)
+        user32.ShowWindow(hwnd, sw_restore)
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
 
 
 def _server_already_healthy(host: str, port: int) -> bool:
@@ -179,120 +301,143 @@ def run_desktop_app(
     port: int = 8420,
     enable_watcher: bool = True,
     browser_only: bool = False,
+    minimize_to_tray: bool = False,
 ) -> None:
     """Launch the FastAPI backend, system tray icon, and native desktop window."""
     ensure_windowless_stdio()
     _apply_windows_app_id()
-    app_icon = resolve_app_icon_path()
 
+    instance_guard = _SingleInstanceGuard(port)
+    if not instance_guard.acquire():
+        focused = _focus_existing_window("Nullis")
+        if not focused and _server_already_healthy(host, port):
+            webbrowser.open(f"http://{host}:{port}")
+        return
+
+    app_icon = resolve_app_icon_path()
     url = f"http://{host}:{port}"
     owned_server: _BackgroundServer | None = None
-    if not _server_already_healthy(host, port):
-        owned_server = _BackgroundServer(host, port, enable_watcher=enable_watcher)
-        owned_server.start()
-        if not owned_server.wait_ready(timeout=25.0):
-            owned_server.stop()
-            raise RuntimeError(f"Local API server failed to start on {url}")
-
-    import pystray
-
-    quitting = threading.Event()
-    window_ref: dict[str, Any] = {"window": None}
-
-    def _open_ui(_icon: Any = None, _item: Any = None) -> None:
-        win = window_ref["window"]
-        if win is not None:
-            try:
-                win.show()
-                win.restore()
-                return
-            except Exception:
-                pass
-        webbrowser.open(url)
-
-    def _open_browser(_icon: Any = None, _item: Any = None) -> None:
-        webbrowser.open(url)
-
-    def _sync_watched(_icon: Any = None, _item: Any = None) -> None:
-        def _worker() -> None:
-            try:
-                with httpx.Client(timeout=120.0) as client:
-                    h = client.get(f"{url}/api/health").json()
-                    ws = h.get("active_workspace", "default")
-                    client.post(f"{url}/api/workspaces/{ws}/sync", json={})
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _quit(icon: Any, _item: Any = None) -> None:
-        quitting.set()
-        win = window_ref["window"]
-        if win is not None:
-            try:
-                win.destroy()
-            except Exception:
-                pass
-        icon.stop()
-
-    tray = pystray.Icon(
-        "Nullis",
-        create_tray_image(),
-        "Nullis",
-        menu=pystray.Menu(
-            pystray.MenuItem("Open Nullis", _open_ui, default=True),
-            pystray.MenuItem("Sync Watched Folders", _sync_watched),
-            pystray.MenuItem("Open in Browser", _open_browser),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", _quit),
-        ),
-    )
-    tray.run_detached()
-
+    tray: Any = None
     try:
-        if browser_only:
+        if not _server_already_healthy(host, port):
+            owned_server = _BackgroundServer(host, port, enable_watcher=enable_watcher)
+            owned_server.start()
+            if not owned_server.wait_ready(timeout=25.0):
+                raise RuntimeError(f"Local API server failed to start on {url}")
+
+        import pystray
+
+        quitting = threading.Event()
+        window_ref: dict[str, Any] = {"window": None}
+
+        def _open_ui(_icon: Any = None, _item: Any = None) -> None:
+            win = window_ref["window"]
+            if win is not None:
+                try:
+                    win.show()
+                    win.restore()
+                    return
+                except Exception:
+                    pass
             webbrowser.open(url)
-            while not quitting.is_set():
-                quitting.wait(0.5)
-        else:
-            try:
-                import webview
 
-                win = webview.create_window(
-                    "Nullis",
-                    url,
-                    width=1320,
-                    height=860,
-                    min_size=(960, 640),
-                )
-                window_ref["window"] = win
+        def _open_browser(_icon: Any = None, _item: Any = None) -> None:
+            webbrowser.open(url)
 
-                def _on_shown() -> None:
-                    _apply_win32_window_icon("Nullis", app_icon)
+        def _sync_watched(_icon: Any = None, _item: Any = None) -> None:
+            def _worker() -> None:
+                try:
+                    with httpx.Client(timeout=120.0) as client:
+                        h = client.get(f"{url}/api/health").json()
+                        ws = h.get("active_workspace", "default")
+                        client.post(f"{url}/api/workspaces/{ws}/sync", json={})
+                except Exception:
+                    pass
 
-                def _on_closing() -> bool:
-                    if quitting.is_set():
-                        return True
-                    try:
-                        win.hide()
-                    except Exception:
-                        return True
-                    return False
+            threading.Thread(target=_worker, daemon=True).start()
 
-                win.events.shown += _on_shown
-                win.events.closing += _on_closing
-                webview.start(icon=str(app_icon) if app_icon else None)
-            except Exception:
-                window_ref["window"] = None
+        def _quit(icon: Any, _item: Any = None) -> None:
+            quitting.set()
+            win = window_ref["window"]
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+            icon.stop()
+
+        tray = pystray.Icon(
+            "Nullis",
+            create_tray_image(),
+            "Nullis",
+            menu=pystray.Menu(
+                pystray.MenuItem("Open Nullis", _open_ui, default=True),
+                pystray.MenuItem("Sync Watched Folders", _sync_watched),
+                pystray.MenuItem("Open in Browser", _open_browser),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit", _quit),
+            ),
+        )
+        tray.run_detached()
+
+        try:
+            if browser_only:
                 webbrowser.open(url)
                 while not quitting.is_set():
                     quitting.wait(0.5)
-    except KeyboardInterrupt:
-        quitting.set()
+            else:
+                try:
+                    import webview
+
+                    win = webview.create_window(
+                        "Nullis",
+                        url,
+                        width=1320,
+                        height=860,
+                        min_size=(960, 640),
+                    )
+                    window_ref["window"] = win
+
+                    def _on_shown() -> None:
+                        _apply_win32_window_icon("Nullis", app_icon)
+
+                    def _on_closing() -> bool:
+                        if minimize_to_tray and not quitting.is_set():
+                            try:
+                                win.hide()
+                            except Exception:
+                                return True
+                            return False
+                        quitting.set()
+                        if tray is not None:
+                            try:
+                                tray.stop()
+                            except Exception:
+                                pass
+                        return True
+
+                    win.events.shown += _on_shown
+                    win.events.closing += _on_closing
+                    webview.start(icon=str(app_icon) if app_icon else None)
+                except Exception:
+                    window_ref["window"] = None
+                    webbrowser.open(url)
+                    while not quitting.is_set():
+                        quitting.wait(0.5)
+        except KeyboardInterrupt:
+            quitting.set()
     finally:
-        try:
-            tray.stop()
-        except Exception:
-            pass
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
         if owned_server is not None:
             owned_server.stop()
+        try:
+            from rag_agent.providers.hf_local import get_llama_server_manager
+
+            get_llama_server_manager().stop()
+        except Exception:
+            pass
+        instance_guard.release()

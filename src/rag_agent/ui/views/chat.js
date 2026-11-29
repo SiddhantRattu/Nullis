@@ -1,8 +1,28 @@
-import { $, apiJson, esc, renderMarkdown, showToast } from "../core/api.js";
+import { $, apiJson, copyText, esc, extractErrorDetail, renderMarkdown, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { appState, emit, navigate, on, registerView } from "../core/registry.js";
 
 let _showingBookmarks = false;
+let _activeStreamController = null;
+let _streamSeq = 0;
+let _onboardingDismissed = false;
+let _lastSyncedProvider = null;
+
+function cancelActiveStream() {
+  _streamSeq += 1;
+  if (_activeStreamController) {
+    try {
+      _activeStreamController.abort();
+    } catch {
+      // ignore abort errors
+    }
+    _activeStreamController = null;
+  }
+  appState.streaming = false;
+  setStepper(null);
+  const sendBtn = $("btn-send");
+  if (sendBtn) sendBtn.disabled = false;
+}
 
 function autoSizeInput(el) {
   if (!el) return;
@@ -40,21 +60,46 @@ function renderSourceDrawer(sources, highlightFile = null, highlightPage = null)
 
     const card = document.createElement("div");
     card.className = `source-card${match ? " highlight" : ""}`;
+    const isPdf = String(s.filename || "").toLowerCase().endsWith(".pdf") && Boolean(s.doc_id);
+    const ws = encodeURIComponent(appState.workspace || "default");
+    const previewUrl = isPdf
+      ? `/api/workspaces/${ws}/documents/${encodeURIComponent(s.doc_id)}/page-preview?page=${encodeURIComponent(s.page)}&q=${encodeURIComponent(String(s.text || "").slice(0, 260))}`
+      : "";
+    const inspectBtnHtml = isPdf
+      ? `<button type="button" class="btn btn-ghost btn-xs btn-inspect-pdf" title="Visual bounding-box inspection">Inspect PDF Page</button>`
+      : "";
     card.innerHTML = `
       <div class="source-card-header">
         <span class="source-card-title">${esc(s.filename)} · p.${esc(s.page)}</span>
         <div class="row-gap">
           <span class="badge ${numScore != null && numScore >= 0.7 ? "badge-ok" : ""}">${esc(scoreText)}</span>
+          ${inspectBtnHtml}
           <button type="button" class="btn btn-ghost btn-xs btn-copy-src" title="Copy excerpt">${icon("copy")}</button>
         </div>
       </div>
       <div class="source-card-sub">${esc(s.section)} · chunk ${esc(s.chunk_index)}</div>
       <div class="score-bar"><div class="score-fill ${barCls}" style="width:${pct}%"></div></div>
       <div class="source-card-text">${esc(s.text)}</div>
+      ${isPdf ? `<div class="pdf-preview-wrap${match ? "" : " hidden"} mt-sm"><img class="pdf-preview-img" loading="lazy" alt="PDF Page ${esc(s.page)}" style="width:100%;border-radius:6px;border:1px solid var(--border,#334155);"${match ? ` src="${previewUrl}"` : ""}></div>` : ""}
     `;
+    if (isPdf) {
+      const inspBtn = card.querySelector(".btn-inspect-pdf");
+      const wrap = card.querySelector(".pdf-preview-wrap");
+      const imgEl = card.querySelector(".pdf-preview-img");
+      imgEl?.addEventListener("error", () => {
+        if (!wrap) return;
+        wrap.innerHTML =
+          '<div class="muted small" style="padding:8px 10px;border:1px dashed var(--border,#334155);border-radius:6px;">PDF page preview unavailable (source file moved/deleted or vault is locked).</div>';
+      });
+      inspBtn?.addEventListener("click", () => {
+        if (imgEl && imgEl.isConnected && !imgEl.getAttribute("src")) {
+          imgEl.setAttribute("src", previewUrl);
+        }
+        wrap?.classList.toggle("hidden");
+      });
+    }
     card.querySelector(".btn-copy-src")?.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(s.text || "");
-      showToast("Excerpt copied", "ok");
+      await copyText(s.text || "", "Excerpt copied");
     });
     list.appendChild(card);
     if (match) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -96,12 +141,21 @@ function bindAssistantFooter(botEl, msgData, userQuestion = "") {
     });
   }
 
-  if (!msgId) return;
   actions.classList.remove("hidden");
 
   const bmBtn = actions.querySelector(".btn-bookmark");
   const upBtn = actions.querySelector(".btn-thumb-up");
   const downBtn = actions.querySelector(".btn-thumb-down");
+  if (!msgId) {
+    bmBtn?.classList.add("hidden");
+    upBtn?.classList.add("hidden");
+    downBtn?.classList.add("hidden");
+    return;
+  }
+  bmBtn?.classList.remove("hidden");
+  upBtn?.classList.remove("hidden");
+  downBtn?.classList.remove("hidden");
+
   const corrBox = botEl.querySelector(".correction-box");
   const corrInput = botEl.querySelector(".correction-input");
   const corrSave = botEl.querySelector(".btn-save-correction");
@@ -365,6 +419,7 @@ async function refreshThreadsList() {
 }
 
 async function openThread(threadId) {
+  cancelActiveStream();
   try {
     const thread = await apiJson(`/api/threads/${encodeURIComponent(threadId)}`);
     appState.threadId = thread.thread_id;
@@ -403,8 +458,7 @@ async function openThread(threadId) {
         botEl.querySelector(".msg-meta").textContent =
           `Mode=${m.mode || "-"} · Tools=${(m.tool_calls || []).length} · Rerank=${Number(m.top_rerank_score || 0).toFixed(3)} · ${Number(m.latency_s || 0).toFixed(2)}s`;
         botEl.querySelector(".btn-copy-ans").addEventListener("click", async () => {
-          await navigator.clipboard.writeText(m.content);
-          showToast("Copied answer", "ok");
+          await copyText(m.content, "Copied answer");
         });
         bindAssistantFooter(botEl, m, lastUserText);
         feed.appendChild(botEl);
@@ -422,10 +476,33 @@ async function openThread(threadId) {
 
 async function refreshOnboarding() {
   try {
-    const ob = await apiJson("/api/onboarding");
     const banner = $("onboarding-banner");
     const items = $("onboarding-items");
     if (!banner || !items) return;
+    if (_onboardingDismissed) {
+      banner.classList.add("hidden");
+      return;
+    }
+    const ob = await apiJson("/api/onboarding");
+    if (ob.vault_locked) {
+      if (!appState.proInstalled) {
+        banner.classList.add("hidden");
+        return;
+      }
+      banner.classList.remove("hidden");
+      items.innerHTML = "";
+      const lockBadge = document.createElement("span");
+      lockBadge.className = "badge badge-err";
+      lockBadge.textContent = "Vault Locked · Encrypted workspace sealed";
+      items.appendChild(lockBadge);
+      const unlockBtn = document.createElement("button");
+      unlockBtn.type = "button";
+      unlockBtn.className = "btn btn-primary btn-sm";
+      unlockBtn.textContent = "Unlock Vault";
+      unlockBtn.addEventListener("click", () => navigate("pro-hub"));
+      items.appendChild(unlockBtn);
+      return;
+    }
     if (!ob.needs_onboarding && ob.has_documents) {
       banner.classList.add("hidden");
       return;
@@ -444,10 +521,30 @@ async function refreshOnboarding() {
     addPill(ob.has_embed_model, `Embed (${ob.embed_model})`);
     addPill(ob.has_documents, `Documents (${ob.doc_count})`);
 
+    if (!ob.provider_ok) {
+      const recBtn = document.createElement("button");
+      recBtn.type = "button";
+      recBtn.className = "btn btn-primary btn-sm";
+      recBtn.textContent = "Reconnect";
+      recBtn.addEventListener("click", () => emit("provider:reconnect"));
+      items.appendChild(recBtn);
+    }
+
+    if ((ob.provider === "huggingface" && (!ob.provider_ok || !ob.has_llm_model)) || (!ob.provider_ok && ob.provider !== "huggingface")) {
+      const hfBtn = document.createElement("button");
+      hfBtn.type = "button";
+      hfBtn.className = "btn btn-ghost btn-sm";
+      hfBtn.textContent = "Open Models (HF)";
+      hfBtn.addEventListener("click", () => navigate("models"));
+      items.appendChild(hfBtn);
+    }
+
     if (ob.provider === "ollama" && ob.provider_ok && !ob.has_llm_model) {
+      const origLabel = `Pull ${ob.llm_model}`;
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "btn btn-primary btn-sm";
-      b.textContent = `Pull ${ob.llm_model}`;
+      b.textContent = origLabel;
       b.addEventListener("click", async () => {
         b.disabled = true;
         b.textContent = `Pulling ${ob.llm_model}...`;
@@ -462,15 +559,18 @@ async function refreshOnboarding() {
         } catch (err) {
           showToast(`Pull failed: ${err.message}`, "err");
           b.disabled = false;
+          b.textContent = origLabel;
         }
       });
       items.appendChild(b);
     }
 
     if (ob.provider === "ollama" && ob.provider_ok && !ob.has_embed_model) {
+      const origLabel = `Pull ${ob.embed_model}`;
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "btn btn-primary btn-sm";
-      b.textContent = `Pull ${ob.embed_model}`;
+      b.textContent = origLabel;
       b.addEventListener("click", async () => {
         b.disabled = true;
         b.textContent = `Pulling ${ob.embed_model}...`;
@@ -485,15 +585,18 @@ async function refreshOnboarding() {
         } catch (err) {
           showToast(`Pull failed: ${err.message}`, "err");
           b.disabled = false;
+          b.textContent = origLabel;
         }
       });
       items.appendChild(b);
     }
 
-    if (!ob.has_documents && ob.has_embed_model) {
+    if (!ob.vault_locked && !ob.has_documents && ob.has_embed_model) {
+      const origLabel = "Load Sample PDFs";
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "btn btn-primary btn-sm";
-      b.textContent = "Load Sample PDFs";
+      b.textContent = origLabel;
       b.addEventListener("click", async () => {
         b.disabled = true;
         b.textContent = "Indexing samples...";
@@ -504,6 +607,7 @@ async function refreshOnboarding() {
         } catch (err) {
           showToast(`Init samples failed: ${err.message}`, "err");
           b.disabled = false;
+          b.textContent = origLabel;
         }
       });
       items.appendChild(b);
@@ -570,11 +674,15 @@ async function sendChat(question) {
   let toolTrace = [];
   let answerText = "";
   let finalMeta = null;
+  const seq = ++_streamSeq;
+  const controller = new AbortController();
+  _activeStreamController = controller;
 
   try {
     const resp = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         question,
         thread_id: appState.threadId || null,
@@ -588,7 +696,14 @@ async function sendChat(question) {
     });
 
     if (!resp.ok || !resp.body) {
-      throw new Error(`HTTP ${resp.status}`);
+      const rawErr = await resp.text().catch(() => "");
+      let parsedErr = {};
+      try {
+        parsedErr = rawErr ? JSON.parse(rawErr) : {};
+      } catch {
+        parsedErr = { detail: rawErr };
+      }
+      throw new Error(extractErrorDetail(parsedErr, `HTTP ${resp.status}`));
     }
 
     const reader = resp.body.getReader();
@@ -653,14 +768,16 @@ async function sendChat(question) {
 
     while (true) {
       const { value, done } = await reader.read();
+      if (seq !== _streamSeq) return;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const parts = buffer.split(/\r?\n\r?\n/);
       buffer = parts.pop() || "";
       parts.forEach((p) => {
-        if (p.trim()) handleFrame(p);
+        if (seq === _streamSeq && p.trim()) handleFrame(p);
       });
     }
+    if (seq !== _streamSeq) return;
     if (buffer.trim()) handleFrame(buffer);
 
     if (finalMeta) {
@@ -678,8 +795,7 @@ async function sendChat(question) {
       }
       metaEl.innerHTML = `Mode=${esc(finalMeta.mode)} · Tools=${toolCount} · Rerank=${Number(finalMeta.top_rerank_score || 0).toFixed(3)} · ${esc(finalMeta.latency_s)}s${citeBadgeHtml}`;
       copyAnsBtn.addEventListener("click", async () => {
-        await navigator.clipboard.writeText(finalMeta.answer || answerText);
-        showToast("Copied answer to clipboard", "ok");
+        await copyText(finalMeta.answer || answerText, "Copied answer to clipboard");
       });
       bindAssistantFooter(
         botEl,
@@ -694,14 +810,50 @@ async function sendChat(question) {
       appState.history.push({ role: "user", content: question });
       appState.history.push({ role: "assistant", content: finalMeta.answer || answerText });
       refreshThreadsList();
+    } else {
+      const warnDiv = document.createElement("div");
+      warnDiv.className = "mt-sm";
+      warnDiv.innerHTML = `<span class="badge badge-warn">Stream ended unexpectedly before completion.</span>`;
+      ansBody.appendChild(warnDiv);
+      copyAnsBtn.addEventListener("click", async () => {
+        await copyText(answerText, "Copied answer to clipboard");
+      });
+      bindAssistantFooter(
+        botEl,
+        { msg_id: "", content: answerText, bookmarked: false, feedback_rating: 0 },
+        question
+      );
     }
   } catch (err) {
-    ansBody.innerHTML = `<span class="badge badge-err">Error: ${esc(err.message)}</span>`;
+    if (err?.name === "AbortError" || seq !== _streamSeq) {
+      return;
+    }
+    const rawMsg = String(err?.message || "Unknown error");
+    const looksOffline = /connect|refused|offline|unreachable|ollama|502|503|failed to fetch|timed? ?out/i.test(
+      rawMsg
+    );
+    const reconnectLbl = appState.provider === "huggingface" ? "Reconnect HF Engine" : "Reconnect Ollama";
+    const hfBtnLbl = appState.provider === "huggingface" ? "Open Models (HF)" : "Use Built-in HF Models";
+    ansBody.innerHTML = `<span class="badge badge-err">Error: ${esc(rawMsg)}</span>${
+      looksOffline
+        ? `<button type="button" class="btn btn-primary btn-xs btn-inline-reconnect" style="margin-left:8px;">${esc(reconnectLbl)}</button><button type="button" class="btn btn-ghost btn-xs btn-inline-hf" style="margin-left:6px;">${esc(hfBtnLbl)}</button>`
+        : ""
+    }`;
+    ansBody.querySelector(".btn-inline-reconnect")?.addEventListener("click", () => {
+      emit("provider:reconnect");
+    });
+    ansBody.querySelector(".btn-inline-hf")?.addEventListener("click", () => {
+      navigate("models");
+    });
+    emit("provider:check");
   } finally {
-    setStepper(null);
-    appState.streaming = false;
-    $("btn-send").disabled = false;
-    scrollWrap.scrollTop = scrollWrap.scrollHeight;
+    if (seq === _streamSeq) {
+      _activeStreamController = null;
+      setStepper(null);
+      appState.streaming = false;
+      $("btn-send").disabled = false;
+      scrollWrap.scrollTop = scrollWrap.scrollHeight;
+    }
   }
 }
 
@@ -793,7 +945,7 @@ export function registerChatView() {
                       ${icon("paperclip")} Attach
                     </button>
                     <input type="file" id="chat-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.csv" hidden>
-                    <span class="composer-pill">Engine:
+                    <span class="composer-pill dev-only">Engine:
                       <select id="chat-mode-select" aria-label="RAG Mode">
                         <option value="auto">auto</option>
                         <option value="agent">agent</option>
@@ -879,6 +1031,7 @@ export function registerChatView() {
       };
 
       const resetNewChat = () => {
+        cancelActiveStream();
         appState.threadId = null;
         appState.history = [];
         appState.lastSources = [];
@@ -898,12 +1051,14 @@ export function registerChatView() {
       inputEl.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
+          if (appState.streaming) return;
           $("chat-form").requestSubmit();
         }
       });
 
       $("chat-form").addEventListener("submit", (e) => {
         e.preventDefault();
+        if (appState.streaming) return;
         const val = inputEl.value;
         inputEl.value = "";
         autoSizeInput(inputEl);
@@ -960,15 +1115,13 @@ export function registerChatView() {
         if (copyCode) {
           const pre = copyCode.closest(".code-wrap")?.querySelector("code");
           if (pre) {
-            await navigator.clipboard.writeText(pre.textContent || "");
-            showToast("Code copied", "ok");
+            await copyText(pre.textContent || "", "Code copied");
           }
           return;
         }
         const csvBtn = e.target.closest(".btn-chart-csv");
         if (csvBtn && csvBtn.dataset.chartCsv) {
-          await navigator.clipboard.writeText(decodeURIComponent(csvBtn.dataset.chartCsv));
-          showToast("Chart CSV copied", "ok");
+          await copyText(decodeURIComponent(csvBtn.dataset.chartCsv), "Chart CSV copied");
           return;
         }
         const svgBtn = e.target.closest(".btn-chart-svg");
@@ -1009,10 +1162,14 @@ export function registerChatView() {
         const delBtn = e.target.closest("[data-del-thread]");
         if (delBtn) {
           const tid = delBtn.dataset.delThread;
-          await apiJson(`/api/threads/${encodeURIComponent(tid)}`, { method: "DELETE" });
-          if (appState.threadId === tid) resetNewChat();
-          else refreshThreadsList();
-          showToast("Deleted saved chat", "ok");
+          try {
+            await apiJson(`/api/threads/${encodeURIComponent(tid)}`, { method: "DELETE" });
+            if (appState.threadId === tid) resetNewChat();
+            else refreshThreadsList();
+            showToast("Deleted saved chat", "ok");
+          } catch (err) {
+            showToast(err.message, "err");
+          }
         }
       });
 
@@ -1082,27 +1239,51 @@ export function registerChatView() {
       $("memory-list").addEventListener("change", async (e) => {
         const chk = e.target.closest(".mem-toggle");
         if (!chk) return;
-        await apiJson(`/api/memory/${encodeURIComponent(chk.dataset.memId)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: chk.checked }),
-        });
-        refreshMemoryList();
+        try {
+          await apiJson(`/api/memory/${encodeURIComponent(chk.dataset.memId)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: chk.checked }),
+          });
+          refreshMemoryList();
+        } catch (err) {
+          chk.checked = !chk.checked;
+          showToast(err.message, "err");
+        }
       });
       $("memory-list").addEventListener("click", async (e) => {
         const del = e.target.closest(".mem-del");
         if (!del) return;
-        await apiJson(`/api/memory/${encodeURIComponent(del.dataset.memId)}`, {
-          method: "DELETE",
-        });
-        showToast("Memory removed", "ok");
-        refreshMemoryList();
+        try {
+          await apiJson(`/api/memory/${encodeURIComponent(del.dataset.memId)}`, {
+            method: "DELETE",
+          });
+          showToast("Memory removed", "ok");
+          refreshMemoryList();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
-      $("chat-ws-select").addEventListener("change", (e) => {
-        appState.workspace = e.target.value;
-        $("sidebar-ws").textContent = appState.workspace;
+      $("chat-ws-select").addEventListener("change", async (e) => {
+        const prev = appState.workspace;
+        const next = e.target.value;
+        appState.workspace = next;
+        $("sidebar-ws").textContent = next;
+        try {
+          await apiJson(`/api/workspaces/${encodeURIComponent(next)}/activate`, {
+            method: "POST",
+          });
+          emit("app:refresh");
+          showToast(`Active workspace: ${next}`, "ok");
+        } catch (err) {
+          appState.workspace = prev;
+          e.target.value = prev;
+          $("sidebar-ws").textContent = prev;
+          showToast(err.message, "err");
+        }
       });
       $("btn-dismiss-onboarding").addEventListener("click", () => {
+        _onboardingDismissed = true;
         $("onboarding-banner").classList.add("hidden");
       });
 
@@ -1116,7 +1297,27 @@ export function registerChatView() {
         }
         const mSel = $("chat-model-select");
         if (mSel) {
+          const prevSelected = mSel.value;
+          const keepPrev =
+            Boolean(prevSelected) &&
+            _lastSyncedProvider === appState.provider &&
+            appState.models.some((m) => m.name === prevSelected);
+          const targetModel = keepPrev ? prevSelected : appState.activeModel;
+          _lastSyncedProvider = appState.provider;
+
           mSel.innerHTML = "";
+          const hasActiveInList = appState.models.some((m) => m.name === targetModel);
+          if (!keepPrev && appState.activeModel && !hasActiveInList) {
+            const suffix = appState.models.length === 0 ? "offline" : "configured";
+            mSel.add(
+              new Option(
+                `${appState.activeModel} (${suffix})`,
+                appState.activeModel,
+                false,
+                true
+              )
+            );
+          }
           appState.models.forEach((m) => {
             const caps = m.capabilities || {};
             const tags = [
@@ -1127,7 +1328,7 @@ export function registerChatView() {
               .filter(Boolean)
               .join(",");
             const label = tags ? `${m.name} (${tags})` : m.name;
-            mSel.add(new Option(label, m.name, false, m.name === appState.activeModel));
+            mSel.add(new Option(label, m.name, false, m.name === targetModel));
           });
         }
         refreshOnboarding();

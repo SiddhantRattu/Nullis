@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import atexit
 import html
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +63,8 @@ FORBIDDEN_ATTRS = {
     "func_globals",
     "func_code",
     "co_consts",
+    "format",
+    "format_map",
     "mro",
     "subclasses",
 }
@@ -252,6 +255,26 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
     )
     script = f"USER_CODE = {code!r}\n" + wrapper
 
+    allowed_env_keys = (
+        ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "PATH")
+        if os.name == "nt"
+        else ("PATH", "LANG", "LC_ALL", "TMPDIR")
+    )
+    safe_env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
+    safe_env["PYTHONUTF8"] = "1"
+
+    sub_kwargs: dict[str, Any] = {"env": safe_env}
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        sub_kwargs.update(
+            {
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                "startupinfo": si,
+            }
+        )
+
     with tempfile.TemporaryDirectory() as empty_cwd:
         try:
             proc = subprocess.run(
@@ -261,6 +284,7 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
                 text=True,
                 timeout=timeout_s,
                 check=False,
+                **sub_kwargs,
             )
             stdout = (proc.stdout or "")[:4000]
             stderr = (proc.stderr or "")[:2000]

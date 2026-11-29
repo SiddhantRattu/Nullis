@@ -1,4 +1,4 @@
-import { $, apiJson, esc, showToast } from "../core/api.js";
+import { $, apiJson, esc, extractErrorDetail, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { registerView } from "../core/registry.js";
 
@@ -46,6 +46,7 @@ export function registerFinetuneView() {
     icon: "🧬",
     iconHtml: icon("finetune"),
     order: 35,
+    devOnly: true,
     onActivate: () => loadFinetuneStats(),
     render: (panel) => {
       panel.innerHTML = `
@@ -111,7 +112,16 @@ export function registerFinetuneView() {
               include_high_conf_traces: $("ft-include-traces").checked,
             }),
           });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          if (!resp.ok) {
+            const rawErr = await resp.text().catch(() => "");
+            let parsedErr = {};
+            try {
+              parsedErr = rawErr ? JSON.parse(rawErr) : {};
+            } catch {
+              parsedErr = { detail: rawErr };
+            }
+            throw new Error(extractErrorDetail(parsedErr, `HTTP ${resp.status}`));
+          }
           const blob = await resp.blob();
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");

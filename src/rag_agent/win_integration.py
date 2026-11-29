@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from rag_agent.config import RagConfig
+from rag_agent.config import RagConfig, is_packaged_windows_app
 from rag_agent.embeddings import create_embedder
 from rag_agent.ingestion import sync_paths
 from rag_agent.workspaces import WorkspaceManager, normalize_workspace_name
@@ -228,6 +228,7 @@ def quick_add_path(
     workspace: str | None = None,
     server_url: str = "http://127.0.0.1:8420",
     config_path: Path | None = None,
+    project_root: Path | None = None,
     embedder_factory: Callable[[RagConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Ingest a file or folder via running local server API, falling back to direct sync."""
@@ -237,6 +238,10 @@ def quick_add_path(
 
     ws_override = normalize_workspace_name(workspace) if workspace else None
     cfg = RagConfig.load(config_path=config_path, active_workspace=ws_override)
+    if project_root is not None and not is_packaged_windows_app():
+        resolved_root = Path(project_root).resolve()
+        cfg.index_dir = resolved_root / "data" / "index"
+        cfg.logs_dir = resolved_root / "logs"
     cfg.ensure_dirs()
     target_ws = cfg.active_workspace
 
@@ -263,6 +268,16 @@ def quick_add_path(
                         "path": str(resolved),
                         "sync": body.get("sync", {}),
                     }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="ignore")
+        except OSError:
+            pass
+        if 400 <= exc.code < 500:
+            raise RuntimeError(
+                f"Server rejected quick-add (HTTP {exc.code}): {detail or exc.reason}"
+            ) from exc
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
         pass
 

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
+import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from rag_agent.plugins import ProFeatureRequiredError, get_pro_plugin
 
 GENESIS_HASH = "0" * 64
+_AUDIT_LOCK = threading.Lock()
 
 COMMUNITY_FEATURES: list[str] = [
     "hybrid_rag",
@@ -78,7 +80,7 @@ def verify_license_key(
 ) -> dict[str, Any]:
     """Verify a commercial license via the Nullis Pro plugin, or return Community status."""
     plugin = get_pro_plugin()
-    if plugin is not None:
+    if plugin is not None and callable(getattr(plugin, "verify_license", None)):
         res = dict(plugin.verify_license(key, public_key=public_key, today=today))
         res["pro_installed"] = True
         return res
@@ -234,8 +236,10 @@ class AuditLog:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -268,22 +272,32 @@ class AuditLog:
     ) -> dict[str, Any]:
         ts = datetime.now(timezone.utc).isoformat()
         details_json = json.dumps(details or {}, sort_keys=True, ensure_ascii=False)
-        row = self.conn.execute(
-            "SELECT entry_hash FROM audit_events ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        prev_hash = str(row["entry_hash"]) if row else GENESIS_HASH
-        entry_hash = _compute_entry_hash(
-            prev_hash, ts, action, workspace, actor, details_json
-        )
-        cur = self.conn.execute(
-            """
-            INSERT INTO audit_events (
-                timestamp, action, workspace, actor, details_json, prev_hash, entry_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (ts, action, workspace, actor, details_json, prev_hash, entry_hash),
-        )
-        self.conn.commit()
+        with _AUDIT_LOCK:
+            try:
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                row = self.conn.execute(
+                    "SELECT entry_hash FROM audit_events ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = str(row["entry_hash"]) if row else GENESIS_HASH
+                entry_hash = _compute_entry_hash(
+                    prev_hash, ts, action, workspace, actor, details_json
+                )
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO audit_events (
+                        timestamp, action, workspace, actor, details_json, prev_hash, entry_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts, action, workspace, actor, details_json, prev_hash, entry_hash),
+                )
+                self.conn.commit()
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                raise
         return {
             "id": int(cur.lastrowid),
             "timestamp": ts,

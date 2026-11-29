@@ -56,6 +56,9 @@ _ENV_MAP: dict[str, str] = {
     "ollama_host": "RAG_OLLAMA_HOST",
     "openai_base_url": "RAG_OPENAI_BASE_URL",
     "openai_api_key": "RAG_OPENAI_API_KEY",
+    "hf_token": "RAG_HF_TOKEN",
+    "hf_models_dir": "RAG_HF_MODELS_DIR",
+    "hf_n_gpu_layers": "RAG_HF_N_GPU_LAYERS",
     "llm_model": "RAG_LLM_MODEL",
     "embed_provider": "RAG_EMBED_PROVIDER",
     "embed_model": "RAG_EMBED_MODEL",
@@ -71,11 +74,13 @@ _ENV_MAP: dict[str, str] = {
     "ocr_model": "RAG_OCR_MODEL",
     "enable_vision_parsing": "RAG_ENABLE_VISION_PARSING",
     "enable_contextual_summaries": "RAG_ENABLE_CONTEXTUAL_SUMMARIES",
+    "enable_late_chunking": "RAG_ENABLE_LATE_CHUNKING",
     "enable_python_tool": "RAG_ENABLE_PYTHON_TOOL",
     "enable_web_search": "RAG_ENABLE_WEB_SEARCH",
     "github_repo": "RAG_GITHUB_REPO",
     "active_template": "RAG_ACTIVE_TEMPLATE",
     "license_key": "RAG_LICENSE_KEY",
+    "ui_mode": "RAG_UI_MODE",
     "active_workspace": "RAG_ACTIVE_WORKSPACE",
     "watched_folders": "RAG_WATCHED_FOLDERS",
     "chunk_size_chars": "RAG_CHUNK_SIZE_CHARS",
@@ -106,6 +111,15 @@ class RagConfig:
     )
     openai_api_key: str = field(
         default_factory=lambda: os.getenv("RAG_OPENAI_API_KEY", "")
+    )
+    hf_token: str = field(
+        default_factory=lambda: os.getenv("RAG_HF_TOKEN") or os.getenv("HF_TOKEN") or ""
+    )
+    hf_models_dir: str = field(
+        default_factory=lambda: os.getenv("RAG_HF_MODELS_DIR", "")
+    )
+    hf_n_gpu_layers: int = field(
+        default_factory=lambda: int(os.getenv("RAG_HF_N_GPU_LAYERS", "-1"))
     )
     llm_model: str = field(
         default_factory=lambda: os.getenv("RAG_LLM_MODEL", "qwen3.5:4b")
@@ -152,6 +166,9 @@ class RagConfig:
     enable_contextual_summaries: bool = field(
         default_factory=lambda: _env_bool("RAG_ENABLE_CONTEXTUAL_SUMMARIES", False)
     )
+    enable_late_chunking: bool = field(
+        default_factory=lambda: _env_bool("RAG_ENABLE_LATE_CHUNKING", False)
+    )
     enable_python_tool: bool = field(
         default_factory=lambda: _env_bool("RAG_ENABLE_PYTHON_TOOL", True)
     )
@@ -166,6 +183,9 @@ class RagConfig:
     )
     license_key: str = field(
         default_factory=lambda: os.getenv("RAG_LICENSE_KEY", "")
+    )
+    ui_mode: str = field(
+        default_factory=lambda: os.getenv("RAG_UI_MODE", "general")
     )
     active_workspace: str = field(
         default_factory=lambda: os.getenv("RAG_ACTIVE_WORKSPACE", "default")
@@ -236,3 +256,30 @@ class RagConfig:
     def ensure_dirs(self) -> None:
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_hf_models_dir(cfg: RagConfig) -> Path:
+    """Return the writable directory for downloaded Hugging Face GGUF models."""
+    raw = str(getattr(cfg, "hf_models_dir", "") or "").strip()
+    if raw:
+        return Path(raw)
+    return default_data_root() / "models"
+
+
+def resolve_hf_runtime_dir() -> Path:
+    """Return the writable directory for the managed llama-server runtime binary."""
+    return default_data_root() / "runtime" / "llama-server"
+
+
+def bundled_hf_runtime_dir() -> Path | None:
+    """Return the read-only bundled llama-server directory inside packaged/frozen builds."""
+    if not (is_packaged_windows_app() or bool(getattr(sys, "frozen", False))):
+        return None
+    candidates: list[Path] = [Path(sys.executable).resolve().parent / "runtime" / "llama-server"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(str(meipass)) / "runtime" / "llama-server")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None

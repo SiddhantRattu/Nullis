@@ -125,6 +125,7 @@ code {
 
 .app-shell.sidebar-collapsed .brand-copy,
 .app-shell.sidebar-collapsed #health-text,
+.app-shell.sidebar-collapsed #btn-sidebar-reconnect,
 .app-shell.sidebar-collapsed .ws-badge,
 .app-shell.sidebar-collapsed .nav-label,
 .app-shell.sidebar-collapsed .quick-jump-btn,
@@ -147,6 +148,8 @@ code {
   flex-direction: column;
   padding: 14px;
   gap: 10px;
+  min-height: 0;
+  overflow: hidden;
   user-select: none;
 }
 
@@ -958,6 +961,7 @@ input:focus, select:focus, textarea:focus {
   color: var(--text-secondary);
 }
 .badge-ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(34, 197, 94, 0.35); }
+.badge-warn { color: #f59e0b; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
 .badge-err { color: var(--err); background: var(--err-soft); border-color: rgba(239, 68, 68, 0.35); }
 
 /* Command Palette */
@@ -1145,8 +1149,58 @@ input:focus, select:focus, textarea:focus {
 .row-gap.wrap { flex-wrap: wrap; }
 .row-gap input, .row-gap select { flex: 1; }
 .row-between { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.table-wrap { width: 100%; overflow-x: auto; }
 .mt-sm { margin-top: 10px; }
+.mt-md { margin-top: 16px; }
 .mb-sm { margin-bottom: 10px; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .hidden { display: none !important; }
+
+/* General vs Developer UI Mode */
+html[data-ui-mode="general"] .dev-only { display: none !important; }
+html[data-ui-mode="developer"] .general-only { display: none !important; }
+
+.mode-choice-grid,
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.mode-choice-card,
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 6px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.mode-choice-card:hover,
+.preset-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.mode-choice-card.active,
+.preset-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mode-choice-head,
+.preset-head {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}

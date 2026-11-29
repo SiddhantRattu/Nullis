@@ -1,0 +1,9 @@
+{
+  "backend": "cuda",
+  "release_tag": "b12845",
+  "assets": [
+    "llama-b12845-bin-win-cuda-13.5-x64.zip",
+    "cudart-llama-bin-win-cuda-13.5-x64.zip"
+  ],
+  "installed_at": "2026-11-29T14:23:44.748666+00:00"
+}

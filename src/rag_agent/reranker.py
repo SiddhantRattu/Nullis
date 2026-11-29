@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,7 @@ class HfReranker:
 
     def __init__(self, config: RagConfig) -> None:
         self.config = config
+        self._lock = threading.Lock()
         self._session: Any | None = None
         self._tokenizer: Any | None = None
         self._input_names: set[str] = set()
@@ -114,59 +116,63 @@ class HfReranker:
         if self._session is not None and self._tokenizer is not None:
             return self._session, self._tokenizer
 
-        import onnxruntime as ort
-        from tokenizers import Tokenizer
+        with self._lock:
+            if self._session is not None and self._tokenizer is not None:
+                return self._session, self._tokenizer
 
-        repo_id, onnx_file = resolve_onnx_model(self.config.reranker_model)
-        self._repo_id = repo_id
-        self._onnx_file = onnx_file
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
 
-        tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
-        model_path = hf_hub_download(repo_id=repo_id, filename=onnx_file)
+            repo_id, onnx_file = resolve_onnx_model(self.config.reranker_model)
+            self._repo_id = repo_id
+            self._onnx_file = onnx_file
 
-        # Download external weights file if the ONNX file uses external data
-        data_candidate = f"{onnx_file}_data"
-        try:
-            repo_files = HfApi().list_repo_files(repo_id)
-            if data_candidate in repo_files:
-                hf_hub_download(repo_id=repo_id, filename=data_candidate)
-        except Exception:
-            pass
+            tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
+            model_path = hf_hub_download(repo_id=repo_id, filename=onnx_file)
 
-        tokenizer = Tokenizer.from_file(str(Path(tok_path)))
-        max_len = _resolve_reranker_max_length(self.config.reranker_model)
-        tokenizer.enable_truncation(max_length=max_len)
-        pad_id = 0
-        pad_tok = "<pad>"
-        for cand in ("<pad>", "[PAD]"):
-            tid = tokenizer.token_to_id(cand)
-            if tid is not None:
-                pad_id = int(tid)
-                pad_tok = cand
-                break
-        tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_tok)
+            # Download external weights file if the ONNX file uses external data
+            data_candidate = f"{onnx_file}_data"
+            try:
+                repo_files = HfApi().list_repo_files(repo_id)
+                if data_candidate in repo_files:
+                    hf_hub_download(repo_id=repo_id, filename=data_candidate)
+            except Exception:
+                pass
 
-        opts = ort.SessionOptions()
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            tokenizer = Tokenizer.from_file(str(Path(tok_path)))
+            max_len = _resolve_reranker_max_length(self.config.reranker_model)
+            tokenizer.enable_truncation(max_length=max_len)
+            pad_id = 0
+            pad_tok = "<pad>"
+            for cand in ("<pad>", "[PAD]"):
+                tid = tokenizer.token_to_id(cand)
+                if tid is not None:
+                    pad_id = int(tid)
+                    pad_tok = cand
+                    break
+            tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_tok)
 
-        available = ort.get_available_providers()
-        if (
-            self.config.reranker_device.strip().lower() == "cuda"
-            and "CUDAExecutionProvider" in available
-        ):
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        else:
-            providers = ["CPUExecutionProvider"]
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        session = ort.InferenceSession(
-            str(Path(model_path)),
-            sess_options=opts,
-            providers=providers,
-        )
-        self._session = session
-        self._tokenizer = tokenizer
-        self._input_names = {inp.name for inp in session.get_inputs()}
-        return session, tokenizer
+            available = ort.get_available_providers()
+            if (
+                self.config.reranker_device.strip().lower() == "cuda"
+                and "CUDAExecutionProvider" in available
+            ):
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            else:
+                providers = ["CPUExecutionProvider"]
+
+            session = ort.InferenceSession(
+                str(Path(model_path)),
+                sess_options=opts,
+                providers=providers,
+            )
+            self._input_names = {inp.name for inp in session.get_inputs()}
+            self._tokenizer = tokenizer
+            self._session = session
+            return session, tokenizer
 
     def _score_pairs(self, pairs: list[tuple[str, str]], batch_size: int = 16) -> np.ndarray:
         session, tokenizer = self._ensure_session()
@@ -215,7 +221,10 @@ class HfReranker:
             return []
 
         limit = top_k if top_k is not None else self.config.final_top_k
-        pairs = [(query, c["contextual_text"]) for c in candidates]
+        pairs = [
+            (query, str(c.get("contextual_text") or c.get("text") or ""))
+            for c in candidates
+        ]
         raw_scores = self._score_pairs(pairs)
         probs = np.clip(_sigmoid(raw_scores), 0.0, 1.0)
 

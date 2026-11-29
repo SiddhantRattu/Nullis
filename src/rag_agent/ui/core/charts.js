@@ -27,7 +27,13 @@ const SERIES_SHADES = [
 function buildCsvDataUri(spec, labels, seriesList) {
   const rows = [];
   const headers = ["label", ...seriesList.map((s) => s.label || "value")];
-  const csvEsc = (c) => `"${String(c ?? "").replaceAll('"', '""')}"`;
+  const csvEsc = (c) => {
+    let s = String(c ?? "");
+    if (s && /^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(?:\.\d+)?%?$/.test(s.trim())) {
+      s = `'${s}`;
+    }
+    return `"${s.replaceAll('"', '""')}"`;
+  };
   rows.push(headers.map(csvEsc).join(","));
   labels.forEach((lbl, idx) => {
     const vals = seriesList.map((s) => (s.values && s.values[idx] != null ? s.values[idx] : ""));
@@ -205,25 +211,39 @@ function renderPieSvg(spec, labels, seriesList, isDonut = false) {
     const largeArc = angle > Math.PI ? 1 : 0;
     const shade = SERIES_SHADES[idx % SERIES_SHADES.length];
     const opacity = Math.max(0.25, 1 - (idx % 5) * 0.16);
+    const tip = `<title>${escSvg(lbl)}: ${escSvg(fmtNum(v))} (${((v / total) * 100).toFixed(1)}%)</title>`;
 
-    const x1 = cx + r * Math.cos(startAngle);
-    const y1 = cy + r * Math.sin(startAngle);
-    const x2 = cx + r * Math.cos(endAngle);
-    const y2 = cy + r * Math.sin(endAngle);
+    if (v > 0 && angle >= Math.PI * 2 - 1e-4) {
+      if (ir > 0) {
+        const d = `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx} ${cy + r} A ${r} ${r} 0 1 1 ${cx} ${cy - r} M ${cx} ${cy - ir} A ${ir} ${ir} 0 1 0 ${cx} ${cy + ir} A ${ir} ${ir} 0 1 0 ${cx} ${cy - ir} Z`;
+        parts.push(
+          `<path d="${d}" fill="${shade}" fill-rule="evenodd" opacity="${opacity.toFixed(2)}" stroke="var(--bg-card)" stroke-width="1.5">${tip}</path>`
+        );
+      } else {
+        parts.push(
+          `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${shade}" opacity="${opacity.toFixed(2)}" stroke="var(--bg-card)" stroke-width="1.5">${tip}</circle>`
+        );
+      }
+    } else if (v > 0) {
+      const x1 = cx + r * Math.cos(startAngle);
+      const y1 = cy + r * Math.sin(startAngle);
+      const x2 = cx + r * Math.cos(endAngle);
+      const y2 = cy + r * Math.sin(endAngle);
 
-    let d;
-    if (ir > 0) {
-      const ix1 = cx + ir * Math.cos(endAngle);
-      const iy1 = cy + ir * Math.sin(endAngle);
-      const ix2 = cx + ir * Math.cos(startAngle);
-      const iy2 = cy + ir * Math.sin(startAngle);
-      d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${ix1.toFixed(1)} ${iy1.toFixed(1)} A ${ir} ${ir} 0 ${largeArc} 0 ${ix2.toFixed(1)} ${iy2.toFixed(1)} Z`;
-    } else {
-      d = `M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z`;
+      let d;
+      if (ir > 0) {
+        const ix1 = cx + ir * Math.cos(endAngle);
+        const iy1 = cy + ir * Math.sin(endAngle);
+        const ix2 = cx + ir * Math.cos(startAngle);
+        const iy2 = cy + ir * Math.sin(startAngle);
+        d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${ix1.toFixed(1)} ${iy1.toFixed(1)} A ${ir} ${ir} 0 ${largeArc} 0 ${ix2.toFixed(1)} ${iy2.toFixed(1)} Z`;
+      } else {
+        d = `M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z`;
+      }
+      parts.push(
+        `<path d="${d}" fill="${shade}" opacity="${opacity.toFixed(2)}" stroke="var(--bg-card)" stroke-width="1.5">${tip}</path>`
+      );
     }
-    parts.push(
-      `<path d="${d}" fill="${shade}" opacity="${opacity.toFixed(2)}" stroke="var(--bg-card)" stroke-width="1.5"><title>${escSvg(lbl)}: ${escSvg(fmtNum(v))} (${((v / total) * 100).toFixed(1)}%)</title></path>`
-    );
 
     if (idx < 8) {
       const ly = 26 + idx * 22;

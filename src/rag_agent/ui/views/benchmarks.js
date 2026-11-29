@@ -16,8 +16,14 @@ async function loadEvalSets() {
 
 async function runEval() {
   const evalFile = $("eval-set-select").value;
-  if (!evalFile) return;
+  if (!evalFile) {
+    showToast("No evaluation benchmark sets found.", "err");
+    return;
+  }
+  const compareBaseline = $("eval-baseline-check").checked;
+  const think = $("eval-think-check").checked;
   $("btn-run-eval").disabled = true;
+  $("btn-run-pillars").disabled = true;
   $("eval-status").textContent = "Running benchmark (this may take a couple minutes)...";
   try {
     const data = await apiJson("/api/eval/run", {
@@ -26,8 +32,8 @@ async function runEval() {
       body: JSON.stringify({
         eval_file: evalFile,
         workspace: appState.workspace,
-        compare_baseline: $("eval-baseline-check").checked,
-        think: $("eval-think-check").checked,
+        compare_baseline: compareBaseline,
+        think,
       }),
     });
     const ret = data.retrieval;
@@ -57,7 +63,7 @@ async function runEval() {
       tr.innerHTML = `
         <td>${esc(r.id)}</td>
         <td>${esc(r.question)}</td>
-        <td>${$("eval-baseline-check").checked ? esc(baseText) : "-"}</td>
+        <td>${compareBaseline ? esc(baseText) : "-"}</td>
         <td>${esc(ragText)}</td>
         <td>${r.rag_cited ? "Y" : "N"}</td>
         <td>${Number(r.rag_top_rerank || 0).toFixed(2)}</td>
@@ -72,6 +78,7 @@ async function runEval() {
     showToast(err.message, "err");
   } finally {
     $("btn-run-eval").disabled = false;
+    $("btn-run-pillars").disabled = false;
   }
 }
 
@@ -82,6 +89,7 @@ export function registerBenchmarksView() {
     icon: "📊",
     iconHtml: icon("eval"),
     order: 40,
+    devOnly: true,
     onActivate: () => loadEvalSets(),
     render: (panel) => {
       panel.innerHTML = `
@@ -123,6 +131,7 @@ export function registerBenchmarksView() {
       $("btn-run-eval").addEventListener("click", runEval);
       $("btn-run-pillars").addEventListener("click", async () => {
         $("btn-run-pillars").disabled = true;
+        $("btn-run-eval").disabled = true;
         $("eval-status").textContent = "Running 4-pillar suite (FRAMES, Legal, FinanceBench, KramaBench)...";
         try {
           const rep = await apiJson("/api/eval/pillars/run", {
@@ -138,6 +147,24 @@ export function registerBenchmarksView() {
             <div class="hw-stat"><div class="label">Avg QA Pass</div><div class="val">${((ov.avg_pass_rate || 0) * 100).toFixed(0)}%</div></div>
             <div class="hw-stat"><div class="label">3-Tier Errors</div><div class="val">Ret ${eb.retrieval_error || 0} · Reas ${eb.reasoning_error || 0} · Halluc ${eb.hallucination || 0}</div></div>
           `;
+          const tbody = $("eval-details-body");
+          if (tbody) {
+            tbody.innerHTML = (rep.pillars || [])
+              .map(
+                (p) => `
+                  <tr>
+                    <td>${esc(p.pillar)}</td>
+                    <td>${esc(p.name || p.pillar)}</td>
+                    <td>-</td>
+                    <td>${Math.round(Number(p.qa?.pass_rate || 0) * 100)}%</td>
+                    <td>${Math.round(Number(p.qa?.citation_rate || 0) * 100)}%</td>
+                    <td>${Number(p.retrieval?.reranked_recall_at_5 || 0).toFixed(2)}</td>
+                    <td><span class="badge ${Number(p.qa?.pass_rate || 0) >= 0.7 ? "badge-ok" : "badge-warn"}">PILLAR</span></td>
+                  </tr>
+                `
+              )
+              .join("");
+          }
           $("eval-status").textContent = `4-pillar suite complete (${rep.model}).`;
           showToast("4-pillar benchmark complete", "ok");
         } catch (err) {
@@ -145,6 +172,7 @@ export function registerBenchmarksView() {
           showToast(err.message, "err");
         } finally {
           $("btn-run-pillars").disabled = false;
+          $("btn-run-eval").disabled = false;
         }
       });
     },

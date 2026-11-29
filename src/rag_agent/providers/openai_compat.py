@@ -92,11 +92,14 @@ def _parse_openai_tool_calls(raw_calls: list[dict[str, Any]] | None) -> list[Too
         raw_args = fn.get("arguments") or {}
         if isinstance(raw_args, str):
             try:
-                args = json.loads(raw_args) if raw_args.strip() else {}
+                loaded = json.loads(raw_args) if raw_args.strip() else {}
+                args = loaded if isinstance(loaded, dict) else {}
             except json.JSONDecodeError:
                 args = {}
-        else:
+        elif isinstance(raw_args, dict):
             args = dict(raw_args)
+        else:
+            args = {}
         if name:
             parsed.append(
                 ToolCall(
@@ -119,9 +122,11 @@ class OpenAICompatibleProvider(LLMProvider):
         api_key: str = "",
         timeout: float = 120.0,
         transport: httpx.BaseTransport | None = None,
+        supports_thinking_toggle: bool = False,
     ) -> None:
         self.base_url = _normalize_base_url(base_url)
         self.api_key = api_key
+        self.supports_thinking_toggle = bool(supports_thinking_toggle)
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -171,6 +176,7 @@ class OpenAICompatibleProvider(LLMProvider):
         tools: list[dict[str, Any]] | None,
         temperature: float,
         stream: bool,
+        think: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
@@ -180,12 +186,21 @@ class OpenAICompatibleProvider(LLMProvider):
         }
         if tools:
             payload["tools"] = tools
+        if self.supports_thinking_toggle:
+            payload["chat_template_kwargs"] = {"enable_thinking": bool(think)}
         return payload
 
     def _maybe_raise_tool_error(
         self, model: str, resp: httpx.Response, tools: list[dict[str, Any]] | None
     ) -> None:
-        if tools and resp.status_code in {400, 422} and "tool" in resp.text.lower():
+        low_text = resp.text.lower()
+        if tools and (
+            (resp.status_code in {400, 422} and "tool" in low_text)
+            or (
+                resp.status_code == 500
+                and any(tok in low_text for tok in ("tool", "jinja", "template"))
+            )
+        ):
             caps = self.get_capabilities(model)
             caps.tools = False
             raise ToolUnsupportedError(resp.text)
@@ -201,9 +216,9 @@ class OpenAICompatibleProvider(LLMProvider):
         num_ctx: int = 8192,
         think: bool = False,
     ) -> ChatResponse:
-        del num_ctx, think
+        del num_ctx
         payload = self._build_payload(
-            model, messages, tools=tools, temperature=temperature, stream=False
+            model, messages, tools=tools, temperature=temperature, stream=False, think=think
         )
         resp = self.client.post("/chat/completions", json=payload)
         self._maybe_raise_tool_error(model, resp, tools)
@@ -226,9 +241,9 @@ class OpenAICompatibleProvider(LLMProvider):
         num_ctx: int = 8192,
         think: bool = False,
     ) -> Iterator[StreamChunk]:
-        del num_ctx, think
+        del num_ctx
         payload = self._build_payload(
-            model, messages, tools=tools, temperature=temperature, stream=True
+            model, messages, tools=tools, temperature=temperature, stream=True, think=think
         )
         accum_calls: dict[int, dict[str, str]] = {}
 
@@ -279,7 +294,8 @@ class OpenAICompatibleProvider(LLMProvider):
             if not entry["name"]:
                 continue
             try:
-                args = json.loads(entry["arguments"]) if entry["arguments"].strip() else {}
+                loaded = json.loads(entry["arguments"]) if entry["arguments"].strip() else {}
+                args = loaded if isinstance(loaded, dict) else {}
             except json.JSONDecodeError:
                 args = {}
             yield StreamChunk(

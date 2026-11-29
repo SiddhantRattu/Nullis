@@ -20,6 +20,7 @@ export function registerEnterpriseView() {
     icon: "🛡️",
     iconHtml: icon("shield"),
     order: 45,
+    devOnly: true,
     onActivate: () => _refreshFn && _refreshFn(),
     render: (panel) => {
       panel.innerHTML = `
@@ -260,13 +261,29 @@ export function registerEnterpriseView() {
       };
 
       const refreshAll = async () => {
-        await Promise.all([
-          loadTemplates(),
-          loadWinIntegration(),
-          loadLicense(),
-          loadAudit(),
-          loadSettingsDefaults(),
-        ]);
+        try {
+          const results = await Promise.allSettled([
+            loadTemplates(),
+            loadWinIntegration(),
+            loadLicense(),
+            loadAudit(),
+            loadSettingsDefaults(),
+          ]);
+          const auditResult = results[3];
+          if (auditResult && auditResult.status === "rejected") {
+            const badge = $("audit-integrity-badge");
+            if (badge) {
+              badge.textContent = "Unavailable (vault locked)";
+              badge.className = "badge badge-warn";
+            }
+            const tbody = $("audit-events-body");
+            if (tbody) {
+              tbody.innerHTML = `<tr><td colspan="6" class="muted small">Audit log unavailable (${esc(auditResult.reason?.message || "vault locked or offline")}).</td></tr>`;
+            }
+          }
+        } catch (err) {
+          showToast(err.message || "Failed to refresh admin panel", "err");
+        }
       };
       _refreshFn = refreshAll;
 
@@ -327,7 +344,8 @@ export function registerEnterpriseView() {
             body: JSON.stringify({ license_key: key }),
           });
           showToast(`Edition: ${lic.label}`, "ok");
-          await Promise.all([loadLicense(), loadAudit()]);
+          emit("app:refresh");
+          await Promise.allSettled([loadLicense(), loadTemplates(), loadAudit()]);
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -342,30 +360,38 @@ export function registerEnterpriseView() {
       });
 
       $("btn-verify-audit").addEventListener("click", async () => {
-        const res = await apiJson("/api/audit/verify");
-        showToast(
-          res.valid
-            ? `Audit hash chain verified (${res.total_events} events)`
-            : `Audit chain broken at #${res.broken_at_id}`,
-          res.valid ? "ok" : "err"
-        );
-        await loadAudit();
+        try {
+          const res = await apiJson("/api/audit/verify");
+          showToast(
+            res.valid
+              ? `Audit hash chain verified (${res.total_events} events)`
+              : `Audit chain broken at #${res.broken_at_id}`,
+            res.valid ? "ok" : "err"
+          );
+          await loadAudit();
+        } catch (err) {
+          showToast(err.message || "Audit verification failed", "err");
+        }
       });
 
       const exportAudit = async (fmt, filename, mimeType) => {
-        const resp = await fetch(`/api/audit/export?format=${fmt}`);
-        if (!resp.ok) {
-          let msg = `Audit export requires Nullis Pro (${resp.status})`;
-          try {
-            const errJson = await resp.json();
-            if (errJson && errJson.detail) msg = errJson.detail;
-          } catch (_err) {
-            // keep fallback message
+        try {
+          const resp = await fetch(`/api/audit/export?format=${fmt}`);
+          if (!resp.ok) {
+            let msg = `Audit export requires Nullis Pro (${resp.status})`;
+            try {
+              const errJson = await resp.json();
+              if (errJson && errJson.detail) msg = errJson.detail;
+            } catch (_err) {
+              // keep fallback message
+            }
+            showToast(msg, "err");
+            return;
           }
-          showToast(msg, "err");
-          return;
+          downloadText(filename, await resp.text(), mimeType);
+        } catch (err) {
+          showToast(err.message || "Audit export failed", "err");
         }
-        downloadText(filename, await resp.text(), mimeType);
       };
 
       $("btn-export-audit-csv").addEventListener("click", () =>
@@ -375,10 +401,6 @@ export function registerEnterpriseView() {
       $("btn-export-audit-json").addEventListener("click", () =>
         exportAudit("json", "nullis_audit_log.json", "application/json;charset=utf-8")
       );
-
-      on("view:changed", (viewId) => {
-        if (viewId === "enterprise") refreshAll();
-      });
     },
   });
 }

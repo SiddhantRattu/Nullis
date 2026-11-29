@@ -1,10 +1,12 @@
 param(
-    [string]$Version = "0.2.5",
+    [string]$Version = "0.2.1",
     [string]$PackageName = "SiddhantRattu.Nullis",
     [string]$Publisher = "CN=SiddhantRattu",
     [string]$PublisherDisplayName = "Siddhant Rattu",
     [string]$SignPfx = "",
     [string]$SignPassword = "",
+    [string]$LlamaRuntimeDir = "",
+    [switch]$FetchVulkanLlamaServer,
     [switch]$SkipPyInstaller
 )
 
@@ -15,7 +17,7 @@ Set-Location $RepoRoot
 $DistDir = Join-Path $RepoRoot "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-# Normalize 3-part SemVer (0.2.5 -> 0.2.5.0) required by MSIX AppxManifest
+# Normalize 3-part SemVer (0.2.1 -> 0.2.1.0) required by MSIX AppxManifest
 $cleanVer = $Version.TrimStart("v").Split("-")[0]
 $parts = $cleanVer.Split(".")
 while ($parts.Count -lt 4) { $parts += "0" }
@@ -40,6 +42,39 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 try {
     Copy-Item -Path (Join-Path $BundleDir "*") -Destination $StageDir -Recurse -Force
     Copy-Item -Path (Join-Path $RepoRoot "packaging\msix\Assets") -Destination (Join-Path $StageDir "Assets") -Recurse -Force
+
+    # Bundle Store-safe Vulkan llama-server.exe runtime if provided or requested via -FetchVulkanLlamaServer
+    $TargetLlamaDir = Join-Path $StageDir "runtime\llama-server"
+    $DefaultLlamaDir = Join-Path $RepoRoot "packaging\msix\runtime\llama-server"
+    $EffectiveLlamaDir = if ($LlamaRuntimeDir) { $LlamaRuntimeDir } elseif (Test-Path (Join-Path $DefaultLlamaDir "llama-server.exe")) { $DefaultLlamaDir } else { "" }
+    if ($EffectiveLlamaDir -and (Test-Path (Join-Path $EffectiveLlamaDir "llama-server.exe"))) {
+        Write-Host "Bundling llama-server runtime from $EffectiveLlamaDir..." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Force -Path $TargetLlamaDir | Out-Null
+        Copy-Item -Path (Join-Path $EffectiveLlamaDir "*") -Destination $TargetLlamaDir -Recurse -Force
+    }
+    elseif ($FetchVulkanLlamaServer) {
+        Write-Host "Fetching official Windows Vulkan llama-server release for Store bundle..." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Force -Path $TargetLlamaDir | Out-Null
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Nullis-Build" }
+        $asset = $rel.assets | Where-Object { $_.name -like "*bin-win-vulkan-x64.zip" } | Select-Object -First 1
+        if (-not $asset) { throw "Could not find bin-win-vulkan-x64.zip in latest llama.cpp release." }
+        $TmpZip = Join-Path $StageDir "llama-vulkan.zip"
+        $TmpExtract = Join-Path $StageDir "llama-vulkan-extract"
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $TmpZip -UseBasicParsing
+        Expand-Archive -Path $TmpZip -DestinationPath $TmpExtract -Force
+        Get-ChildItem -Path $TmpExtract -Recurse -File | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $TargetLlamaDir $_.Name) -Force
+        }
+        $metaJson = @{
+            backend = "vulkan"
+            release_tag = [string]$rel.tag_name
+            assets = @([string]$asset.name)
+            bundled = $true
+        } | ConvertTo-Json -Depth 3
+        [System.IO.File]::WriteAllText((Join-Path $TargetLlamaDir "runtime_meta.json"), $metaJson, [System.Text.UTF8Encoding]::new($false))
+        Remove-Item -Path $TmpZip -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $TmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     # Strip OPC-invalid bracketed paths (e.g. python-docx's unused default-docx-template\[Content_Types].xml)
     $docxTplDir = Join-Path $StageDir "_internal\docx\templates\default-docx-template"

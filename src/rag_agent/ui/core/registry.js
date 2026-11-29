@@ -13,6 +13,11 @@ export const appState = {
   lastSources: [],
   streaming: false,
   activeView: "chat",
+  uiMode: "general",
+  proActive: false,
+  proInstalled: false,
+  vaultLocked: false,
+  providerConnected: true,
 };
 
 const _views = [];
@@ -52,6 +57,13 @@ export function registerView(def) {
 
 export function getViews() {
   return [..._views];
+}
+
+export function isViewVisible(view) {
+  if (!view) return false;
+  if (view.devOnly && appState.uiMode !== "developer") return false;
+  if (view.requiresActivePro && !appState.proActive) return false;
+  return true;
 }
 
 export function navigate(viewId) {

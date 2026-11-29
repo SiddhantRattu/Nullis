@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+_SETTINGS_LOCK = threading.RLock()
 
 
 def default_config_path() -> Path:
@@ -43,8 +47,8 @@ def _coerce_str(value: Any) -> str:
 
 def _coerce_provider(value: Any) -> str:
     norm = str(value).strip().lower()
-    if norm not in {"ollama", "openai_compatible"}:
-        raise ValueError("provider must be 'ollama' or 'openai_compatible'")
+    if norm not in {"ollama", "openai_compatible", "huggingface"}:
+        raise ValueError("provider must be 'ollama', 'openai_compatible', or 'huggingface'")
     return norm
 
 
@@ -69,6 +73,15 @@ def _coerce_ocr_engine(value: Any) -> str:
     return norm
 
 
+def _coerce_ui_mode(value: Any) -> str:
+    norm = str(value).strip().lower()
+    if norm in {"general", "standard"}:
+        return "general"
+    if norm in {"developer", "dev"}:
+        return "developer"
+    raise ValueError("ui_mode must be 'general' or 'developer'")
+
+
 def _coerce_watched_folders(value: Any) -> dict[str, list[str]]:
     if isinstance(value, str):
         value = json.loads(value)
@@ -87,6 +100,9 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "ollama_host": _coerce_str,
     "openai_base_url": _coerce_str,
     "openai_api_key": _coerce_str,
+    "hf_token": _coerce_str,
+    "hf_models_dir": _coerce_str,
+    "hf_n_gpu_layers": int,
     "llm_model": _coerce_str,
     "embed_provider": _coerce_embed_provider,
     "embed_model": _coerce_str,
@@ -102,11 +118,13 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "ocr_model": _coerce_str,
     "enable_vision_parsing": _coerce_bool,
     "enable_contextual_summaries": _coerce_bool,
+    "enable_late_chunking": _coerce_bool,
     "enable_python_tool": _coerce_bool,
     "enable_web_search": _coerce_bool,
     "github_repo": _coerce_str,
     "active_template": _coerce_str,
     "license_key": _coerce_str,
+    "ui_mode": _coerce_ui_mode,
     "active_workspace": _coerce_str,
     "watched_folders": _coerce_watched_folders,
     "chunk_size_chars": int,
@@ -122,12 +140,13 @@ SETTINGS_KEYS: tuple[str, ...] = tuple(SETTINGS_COERCERS.keys())
 def load_user_settings(path: Path | None = None) -> dict[str, Any]:
     """Load persisted settings JSON; return {} if missing or invalid."""
     cfg_path = path or default_config_path()
-    if not cfg_path.exists():
-        return {}
-    try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    with _SETTINGS_LOCK:
+        if not cfg_path.exists():
+            return {}
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
     if not isinstance(raw, dict):
         return {}
     result: dict[str, Any] = {}
@@ -143,34 +162,53 @@ def load_user_settings(path: Path | None = None) -> dict[str, Any]:
 
 
 def save_user_settings(data: dict[str, Any], path: Path | None = None) -> Path:
-    """Persist validated settings dictionary to JSON."""
+    """Persist validated settings dictionary atomically to JSON."""
     cfg_path = path or default_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     sanitized: dict[str, Any] = {}
     for key, val in data.items():
         if key in SETTINGS_COERCERS:
             sanitized[key] = SETTINGS_COERCERS[key](val)
-    cfg_path.write_text(json.dumps(sanitized, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(sanitized, indent=2) + "\n"
+    with _SETTINGS_LOCK:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cfg_path.with_name(f".{cfg_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, cfg_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     return cfg_path
+
+
+def update_user_settings(
+    updates: dict[str, Any], path: Path | None = None
+) -> tuple[Path, dict[str, Any]]:
+    """Validate and atomically merge multiple setting updates in one write."""
+    coerced_updates: dict[str, Any] = {}
+    for key, raw_value in updates.items():
+        if key not in SETTINGS_COERCERS:
+            valid = ", ".join(SETTINGS_KEYS)
+            raise KeyError(f"Unknown setting {key!r}. Valid keys: {valid}")
+        coerced_updates[key] = SETTINGS_COERCERS[key](raw_value)
+    with _SETTINGS_LOCK:
+        current = load_user_settings(path)
+        current.update(coerced_updates)
+        saved_path = save_user_settings(current, path)
+    return saved_path, coerced_updates
 
 
 def set_user_setting(
     key: str, raw_value: Any, path: Path | None = None
 ) -> tuple[Path, Any]:
-    """Validate, coerce, and persist a single setting key."""
-    if key not in SETTINGS_COERCERS:
-        valid = ", ".join(SETTINGS_KEYS)
-        raise KeyError(f"Unknown setting {key!r}. Valid keys: {valid}")
-    coerced = SETTINGS_COERCERS[key](raw_value)
-    current = load_user_settings(path)
-    current[key] = coerced
-    saved_path = save_user_settings(current, path)
-    return saved_path, coerced
+    """Validate, coerce, and persist a single setting key atomically."""
+    saved_path, coerced = update_user_settings({key: raw_value}, path=path)
+    return saved_path, coerced[key]
 
 
 def reset_user_settings(path: Path | None = None) -> Path:
     """Remove persisted settings file if present."""
     cfg_path = path or default_config_path()
-    if cfg_path.exists():
-        cfg_path.unlink()
+    with _SETTINGS_LOCK:
+        if cfg_path.exists():
+            cfg_path.unlink()
     return cfg_path

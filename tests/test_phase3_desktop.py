@@ -120,6 +120,43 @@ class TestPhase3Desktop(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         clean_stdout = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout)
         self.assertIn("--browser", clean_stdout)
+        self.assertIn("--minimize-to-tray", clean_stdout)
+
+    def test_single_instance_guard_and_clean_exit_on_close(self) -> None:
+        import inspect
+        from unittest.mock import patch
+
+        from rag_agent import desktop
+
+        test_port = 19421
+        g1 = desktop._SingleInstanceGuard(test_port)
+        g2 = desktop._SingleInstanceGuard(test_port)
+        self.assertTrue(g1.acquire())
+        try:
+            self.assertFalse(g2.acquire())
+        finally:
+            g1.release()
+
+        # After releasing the first lock, another instance can acquire cleanly
+        self.assertTrue(g2.acquire())
+        g2.release()
+
+        # Second desktop launch focuses existing window and exits without starting server/tray/window
+        with (
+            patch("rag_agent.desktop._SingleInstanceGuard.acquire", return_value=False),
+            patch("rag_agent.desktop._focus_existing_window", return_value=True) as mock_focus,
+            patch("rag_agent.desktop._BackgroundServer") as mock_bg,
+            patch("pystray.Icon") as mock_tray,
+        ):
+            desktop.run_desktop_app(port=test_port)
+            mock_focus.assert_called_once_with("Nullis")
+            mock_bg.assert_not_called()
+            mock_tray.assert_not_called()
+
+        sig = inspect.signature(desktop.run_desktop_app)
+        self.assertIs(sig.parameters["minimize_to_tray"].default, False)
+        src = Path(desktop.__file__).read_text(encoding="utf-8")
+        self.assertIn("get_llama_server_manager().stop()", src)
 
 
 if __name__ == "__main__":

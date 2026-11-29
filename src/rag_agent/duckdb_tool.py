@@ -47,6 +47,10 @@ _FORBIDDEN_KEYWORDS = {
     "glob",
     "parquet_scan",
     "csv_scan",
+    "getenv",
+    "current_setting",
+    "duckdb_settings",
+    "duckdb_extensions",
 }
 
 

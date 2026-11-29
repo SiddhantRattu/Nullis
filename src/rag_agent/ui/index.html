@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-ui-mode="general">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -37,7 +37,8 @@
 
       <div class="status-pill" id="sidebar-health">
         <span class="dot dot-warn" id="health-dot"></span>
-        <span id="health-text">Connecting...</span>
+        <span id="health-text" class="truncate" style="flex:1;">Connecting...</span>
+        <button type="button" class="btn btn-xs btn-ghost hidden" id="btn-sidebar-reconnect" title="Reconnect or start AI provider">Reconnect</button>
       </div>
 
       <div class="ws-badge">
@@ -59,6 +60,7 @@
       <div class="sidebar-footer">
         <div class="muted small truncate" id="sidebar-model">Model: -</div>
         <div class="muted small truncate" id="sidebar-docs">0 docs · 0 chunks</div>
+        <button type="button" class="btn btn-ghost btn-xs mt-sm" id="sidebar-mode-pill" style="width:100%;" title="Switch General / Developer mode in Settings">General Mode</button>
       </div>
     </aside>
 

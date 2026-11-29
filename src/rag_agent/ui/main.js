@@ -1,11 +1,12 @@
 import { $, apiJson, esc, showToast } from "./core/api.js";
-import { appState, emit, getViews, navigate, on, registerView } from "./core/registry.js";
+import { appState, emit, getViews, isViewVisible, navigate, on, registerView } from "./core/registry.js";
 import { registerBenchmarksView } from "./views/benchmarks.js";
 import { registerChatView } from "./views/chat.js";
 import { registerEnterpriseView } from "./views/enterprise.js";
 import { registerExtractView } from "./views/extract.js";
 import { registerFinetuneView } from "./views/finetune.js";
 import { registerKnowledgeView } from "./views/knowledge.js";
+import { registerModelsView } from "./views/models.js";
 import { registerSettingsView } from "./views/settings.js";
 
 const _osColorQuery = window.matchMedia("(prefers-color-scheme: light)");
@@ -33,31 +34,199 @@ function setThemeMode(mode, { silent = false } = {}) {
   }
 }
 
+function applyUiModeAndVisibility(mode) {
+  const norm = mode === "developer" ? "developer" : "general";
+  appState.uiMode = norm;
+  document.documentElement.dataset.uiMode = norm;
+  const pill = $("sidebar-mode-pill");
+  if (pill) {
+    pill.textContent = norm === "developer" ? "Developer Mode" : "General Mode";
+  }
+
+  const byId = new Map(getViews().map((v) => [v.id, v]));
+  document.querySelectorAll("#sidebar-nav .nav-btn").forEach((btn) => {
+    const view = byId.get(btn.dataset.view);
+    if (!view) return;
+    const visible = isViewVisible(view);
+    btn.classList.toggle("hidden", !visible);
+    const lblEl = btn.querySelector(".nav-label");
+    if (lblEl) {
+      lblEl.textContent = !appState.proActive && view.unlicensedLabel ? view.unlicensedLabel : view.label;
+    }
+  });
+
+  const active = byId.get(appState.activeView);
+  if (active && !isViewVisible(active)) {
+    navigate("chat");
+  }
+}
+
+let _providerHeartbeatInFlight = false;
+
+function applyProviderStatusUi(ok, providerName, errMsg = "") {
+  const label = providerName || appState.provider || "ollama";
+  const connected = Boolean(ok);
+  appState.providerConnected = connected;
+  $("btn-sidebar-reconnect")?.classList.toggle("hidden", connected);
+  $("provider-offline-banner")?.classList.toggle("hidden", connected);
+  if (connected) {
+    $("health-dot").className = "dot dot-ok";
+    $("health-text").textContent = `${label} connected`;
+  } else {
+    $("health-dot").className = "dot dot-err";
+    $("health-text").textContent = `${label} offline`;
+    const msgEl = $("provider-offline-msg");
+    if (msgEl) {
+      msgEl.textContent = errMsg
+        ? `Unable to reach ${label} (${errMsg}). Click Reconnect to start and connect automatically.`
+        : `Unable to reach ${label}. Click Reconnect to start and connect automatically.`;
+    }
+    const hfBtn = $("btn-banner-hf-fallback");
+    if (hfBtn) {
+      hfBtn.textContent = label === "huggingface" ? "Open Models (HF)" : "Use Built-in HF Models";
+    }
+  }
+}
+
+async function checkProviderHeartbeat({ notify = true } = {}) {
+  if (_providerHeartbeatInFlight || appState.streaming) return;
+  _providerHeartbeatInFlight = true;
+  try {
+    const prev = appState.providerConnected;
+    const res = await apiJson("/api/providers/status");
+    const next = Boolean(res.ok);
+    const prov = res.provider || appState.provider || "ollama";
+    applyProviderStatusUi(next, prov, res.error || "");
+    if (prev !== undefined && prev !== next) {
+      if (next) {
+        if (notify) showToast(`${prov} connected`, "ok");
+        await syncGlobalState();
+      } else if (notify) {
+        showToast(`${prov} disconnected — click Reconnect to start it`, "err", 4000);
+      }
+    }
+  } catch {
+    if (appState.providerConnected !== false) {
+      appState.providerConnected = false;
+      $("health-dot").className = "dot dot-err";
+      $("health-text").textContent = "Offline";
+      $("btn-sidebar-reconnect")?.classList.remove("hidden");
+      $("provider-offline-banner")?.classList.remove("hidden");
+      const msgEl = $("provider-offline-msg");
+      if (msgEl) msgEl.textContent = "Server or AI provider offline.";
+    }
+  } finally {
+    _providerHeartbeatInFlight = false;
+  }
+}
+
+async function reconnectProvider() {
+  const btns = [$("btn-sidebar-reconnect"), $("btn-banner-reconnect")].filter(Boolean);
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.textContent = "Connecting...";
+  });
+  try {
+    const res = await apiJson("/api/providers/reconnect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_start: true }),
+    });
+    if (res.ok) {
+      const msg = res.started_ollama
+        ? `Started ${res.provider} (${res.model_count} models ready)`
+        : `Reconnected to ${res.provider} (${res.model_count} models ready)`;
+      showToast(msg, "ok");
+      await syncGlobalState();
+    } else {
+      applyProviderStatusUi(false, res.provider || appState.provider || "ollama", res.error || "");
+      showToast(res.error || `Could not reach ${res.provider}`, "err", 4500);
+    }
+  } catch (err) {
+    applyProviderStatusUi(false, appState.provider || "ollama", err.message || "Reconnect failed");
+    showToast(err.message || "Reconnect failed", "err");
+  } finally {
+    btns.forEach((b) => {
+      b.disabled = false;
+      b.textContent = "Reconnect";
+    });
+  }
+}
+
 async function syncGlobalState() {
   try {
     const health = await apiJson("/api/health");
     appState.workspace = health.active_workspace || "default";
     appState.activeModel = health.llm_model || "";
     appState.provider = health.provider || "ollama";
+    appState.vaultLocked = Boolean(health.vault_locked);
 
-    $("health-dot").className = "dot dot-ok";
-    $("health-text").textContent = `${health.provider} connected`;
+    $("vault-locked-banner")?.classList.toggle("hidden", !appState.vaultLocked);
     $("sidebar-ws").textContent = appState.workspace;
     $("sidebar-model").textContent = `Model: ${health.llm_model}`;
+
+    if (appState.vaultLocked) {
+      $("sidebar-docs").textContent = "Vault locked · docs encrypted";
+      let modelsErr = null;
+      const [modelsData, pluginData] = await Promise.all([
+        apiJson("/api/models").catch((e) => {
+          modelsErr = e.message || "Offline";
+          return { models: [] };
+        }),
+        apiJson("/api/plugins").catch(() => null),
+      ]);
+      applyProviderStatusUi(!modelsErr, health.provider, modelsErr || "");
+      appState.workspaces = [appState.workspace];
+      appState.models = modelsData.models || [];
+      if (pluginData) {
+        appState.proInstalled = Boolean(pluginData.pro_installed);
+        appState.proActive = Boolean(pluginData.pro_active);
+        appState.policy = pluginData.policy || appState.policy || {};
+      }
+      applyUiModeAndVisibility(health.ui_mode || pluginData?.ui_mode || appState.uiMode);
+      emit("app:state-synced", appState);
+      return;
+    }
+
     $("sidebar-docs").textContent = `${health.doc_count} docs · ${health.chunk_count} chunks`;
 
-    const [wsData, modelsData] = await Promise.all([
-      apiJson("/api/workspaces"),
-      apiJson("/api/models"),
+    let modelsErr = null;
+    let wsErr = null;
+    const [wsData, modelsData, pluginData] = await Promise.all([
+      apiJson("/api/workspaces").catch((err) => {
+        wsErr = err;
+        return null;
+      }),
+      apiJson("/api/models").catch((e) => {
+        modelsErr = e.message || "Offline";
+        return { models: [] };
+      }),
+      apiJson("/api/plugins").catch(() => null),
     ]);
-    const wsSet = new Set((wsData.workspaces || []).map((w) => w.name));
-    wsSet.add(appState.workspace);
-    appState.workspaces = [...wsSet].sort();
+    applyProviderStatusUi(!modelsErr, health.provider, modelsErr || "");
+    if (wsData && Array.isArray(wsData.workspaces)) {
+      const wsSet = new Set(wsData.workspaces.map((w) => w.name));
+      wsSet.add(appState.workspace);
+      appState.workspaces = [...wsSet].sort();
+    } else if (wsErr && !appState.workspaces.includes(appState.workspace)) {
+      appState.workspaces = [...new Set([...(appState.workspaces || []), appState.workspace])].sort();
+    }
     appState.models = modelsData.models || [];
+    if (pluginData) {
+      appState.proInstalled = Boolean(pluginData.pro_installed);
+      appState.proActive = Boolean(pluginData.pro_active);
+      appState.policy = pluginData.policy || appState.policy || {};
+    }
+    applyUiModeAndVisibility(health.ui_mode || pluginData?.ui_mode || appState.uiMode);
     emit("app:state-synced", appState);
   } catch (err) {
+    appState.providerConnected = false;
     $("health-dot").className = "dot dot-err";
-    $("health-text").textContent = `Error: ${err.message}`;
+    $("health-text").textContent = `Offline`;
+    $("btn-sidebar-reconnect")?.classList.remove("hidden");
+    $("provider-offline-banner")?.classList.remove("hidden");
+    const msgEl = $("provider-offline-msg");
+    if (msgEl) msgEl.textContent = err.message || "Server or AI provider offline.";
   }
 }
 
@@ -68,12 +237,30 @@ function setupCommandPalette() {
   let selectedIndex = 0;
   let currentMatches = [];
 
+  const switchUiModeCmd = async (targetMode) => {
+    try {
+      await apiJson("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ui_mode: targetMode }),
+      });
+      applyUiModeAndVisibility(targetMode);
+      emit("ui:mode-changed", targetMode);
+      emit("app:refresh");
+      showToast(`Switched to ${targetMode === "developer" ? "Developer" : "General"} Mode`, "ok");
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  };
+
   const getCommands = () => [
-    ...getViews().map((v) => ({
-      label: `Go to ${v.label}`,
-      hint: "View",
-      run: () => navigate(v.id),
-    })),
+    ...getViews()
+      .filter(isViewVisible)
+      .map((v) => ({
+        label: `Go to ${!appState.proActive && v.unlicensedLabel ? v.unlicensedLabel : v.label}`,
+        hint: "View",
+        run: () => navigate(v.id),
+      })),
     ...(appState.workspaces || []).map((ws) => ({
       label: `Switch Workspace: ${ws}`,
       hint: ws === appState.workspace ? "Active" : "Workspace",
@@ -83,6 +270,16 @@ function setupCommandPalette() {
         showToast(`Workspace: ${ws}`, "ok");
       },
     })),
+    {
+      label: "Switch to General Mode (Simple & Presets)",
+      hint: appState.uiMode === "general" ? "Active" : "Mode",
+      run: () => switchUiModeCmd("general"),
+    },
+    {
+      label: "Switch to Developer Mode (All Tools & Params)",
+      hint: appState.uiMode === "developer" ? "Active" : "Mode",
+      run: () => switchUiModeCmd("developer"),
+    },
     {
       label: "Theme: Dark Mode",
       hint: "Theme",
@@ -112,6 +309,16 @@ function setupCommandPalette() {
       run: () => emit("kb:sync-active"),
     },
     {
+      label: "Download / Manage Hugging Face Models",
+      hint: "Action",
+      run: () => navigate("models"),
+    },
+    {
+      label: "Reconnect / Start AI Provider",
+      hint: "Action",
+      run: () => reconnectProvider(),
+    },
+    {
       label: "Refresh Provider & Models",
       hint: "Action",
       run: () => syncGlobalState(),
@@ -125,6 +332,12 @@ function setupCommandPalette() {
       btn.classList.toggle("selected", active);
       if (active) btn.scrollIntoView({ block: "nearest" });
     });
+  };
+
+  const runCommand = (cmd) => {
+    Promise.resolve()
+      .then(() => cmd.run())
+      .catch((err) => showToast(err?.message || "Command failed", "err"));
   };
 
   const renderResults = (query = "") => {
@@ -149,7 +362,7 @@ function setupCommandPalette() {
       });
       btn.addEventListener("click", () => {
         modal.classList.add("hidden");
-        cmd.run();
+        runCommand(cmd);
       });
       list.appendChild(btn);
     });
@@ -191,7 +404,7 @@ function setupCommandPalette() {
     if (e.key === "Enter" && currentMatches[selectedIndex]) {
       e.preventDefault();
       modal.classList.add("hidden");
-      currentMatches[selectedIndex].run();
+      runCommand(currentMatches[selectedIndex]);
     }
   });
 
@@ -237,6 +450,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   registerChatView();
   registerKnowledgeView();
+  registerModelsView();
   registerExtractView();
   registerFinetuneView();
   registerEnterpriseView();
@@ -245,6 +459,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Discover optional Pro UI modules & IT policy before mounting sidebar views
   appState.proInstalled = false;
+  appState.proActive = false;
+  appState.uiMode = "general";
   appState.policy = {};
   appState.pluginSettingsModules = [];
   const pluginSdk = {
@@ -261,6 +477,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   try {
     const pluginMeta = await apiJson("/api/plugins");
     appState.proInstalled = Boolean(pluginMeta.pro_installed);
+    appState.proActive = Boolean(pluginMeta.pro_active);
+    appState.uiMode = pluginMeta.ui_mode === "developer" ? "developer" : "general";
     appState.policy = pluginMeta.policy || {};
     for (const mod of pluginMeta.ui_modules || []) {
       const url = mod?.module_url;
@@ -288,13 +506,52 @@ document.addEventListener("DOMContentLoaded", async () => {
   nav.innerHTML = "";
   main.innerHTML = "";
 
+  const vaultBanner = document.createElement("div");
+  vaultBanner.id = "vault-locked-banner";
+  vaultBanner.className = "hidden";
+  vaultBanner.style.cssText =
+    "background:var(--err-soft,rgba(239,68,68,.16));border-bottom:1px solid rgba(239,68,68,.38);padding:10px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
+  vaultBanner.innerHTML = `
+    <div class="small">
+      <strong>Encrypted Vault is Locked:</strong> Your workspaces, documents, and chats are safely encrypted on disk.
+    </div>
+    <button type="button" class="btn btn-primary btn-sm" id="btn-banner-unlock-vault">Unlock Vault</button>
+  `;
+  main.appendChild(vaultBanner);
+  vaultBanner.querySelector("#btn-banner-unlock-vault")?.addEventListener("click", () => {
+    navigate("pro-hub");
+  });
+
+  const providerBanner = document.createElement("div");
+  providerBanner.id = "provider-offline-banner";
+  providerBanner.className = "hidden";
+  providerBanner.style.cssText =
+    "background:var(--warn-soft,rgba(245,158,11,.15));border-bottom:1px solid rgba(245,158,11,.38);padding:9px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
+  providerBanner.innerHTML = `
+    <div class="small">
+      <strong>AI Provider Offline:</strong> <span id="provider-offline-msg">Unable to reach Ollama. Click Reconnect to start and connect automatically.</span>
+    </div>
+    <div class="row-gap">
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-banner-hf-fallback">Use Built-in HF Models</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-banner-reconnect">Reconnect</button>
+    </div>
+  `;
+  main.appendChild(providerBanner);
+  providerBanner.querySelector("#btn-banner-hf-fallback")?.addEventListener("click", () => {
+    navigate("models");
+  });
+  providerBanner.querySelector("#btn-banner-reconnect")?.addEventListener("click", reconnectProvider);
+  $("btn-sidebar-reconnect")?.addEventListener("click", reconnectProvider);
+
   getViews().forEach((v) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "nav-btn";
     btn.dataset.view = v.id;
     const iconHtml = v.iconHtml || `<span class="nav-icon">${esc(v.icon)}</span>`;
-    btn.innerHTML = `${iconHtml}<span class="nav-label">${esc(v.label)}</span>`;
+    const label = !appState.proActive && v.unlicensedLabel ? v.unlicensedLabel : v.label;
+    btn.innerHTML = `${iconHtml}<span class="nav-label">${esc(label)}</span>`;
+    if (!isViewVisible(v)) btn.classList.add("hidden");
     btn.addEventListener("click", () => navigate(v.id));
     nav.appendChild(btn);
 
@@ -305,14 +562,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     v.render(section);
   });
 
+  applyUiModeAndVisibility(appState.uiMode);
+
+  $("sidebar-mode-pill")?.addEventListener("click", () => navigate("settings"));
+
   $("btn-collapse-sidebar").addEventListener("click", () => {
     document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
   });
 
+  on("ui:mode-changed", (mode) => applyUiModeAndVisibility(mode));
   on("app:refresh", () => syncGlobalState());
+  on("provider:reconnect", () => reconnectProvider());
+  on("provider:check", () => checkProviderHeartbeat({ notify: false }));
   setupCommandPalette();
 
   navigate("chat");
   await syncGlobalState();
+  setInterval(() => {
+    if (!document.hidden) void checkProviderHeartbeat({ notify: true });
+  }, 8000);
+  window.addEventListener("focus", () => {
+    void checkProviderHeartbeat({ notify: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void checkProviderHeartbeat({ notify: true });
+  });
   showToast("Nullis ready · Ctrl+K to quick jump", "info", 2000);
 });

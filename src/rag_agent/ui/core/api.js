@@ -10,6 +10,22 @@ export function esc(str) {
     .replaceAll('"', "&quot;");
 }
 
+export function extractErrorDetail(data, fallback = "Request failed") {
+  const detail = data?.detail;
+  if (typeof detail === "string" && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((d) => (typeof d === "string" ? d : d?.msg || JSON.stringify(d)))
+      .filter(Boolean);
+    if (msgs.length) return msgs.join("; ");
+  } else if (detail && typeof detail === "object") {
+    return JSON.stringify(detail);
+  }
+  return fallback;
+}
+
 export async function apiJson(url, opts = {}) {
   const res = await fetch(url, opts);
   const text = await res.text();
@@ -20,9 +36,23 @@ export async function apiJson(url, opts = {}) {
     data = { detail: text };
   }
   if (!res.ok) {
-    throw new Error(data.detail || `${res.status} ${res.statusText}`);
+    throw new Error(extractErrorDetail(data, `${res.status} ${res.statusText}`));
   }
   return data;
+}
+
+export async function copyText(text, successMsg = "Copied to clipboard") {
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(String(text ?? ""));
+    if (successMsg) showToast(successMsg, "ok");
+    return true;
+  } catch {
+    showToast("Clipboard unavailable — copy manually", "err");
+    return false;
+  }
 }
 
 export function showToast(message, kind = "info", timeoutMs = 3600) {
@@ -46,7 +76,7 @@ function _renderInline(text) {
   out = out.replace(
     /\[([^,\]]+\.(?:pdf|md|txt|docx|pptx|xlsx|csv)),\s*p\.(\d+)\]/gi,
     (_, fname, page) =>
-      `<button type="button" class="cite-btn" data-file="${esc(fname)}" data-page="${esc(page)}">[${esc(fname)}, p.${esc(page)}]</button>`
+      `<button type="button" class="cite-btn" data-file="${fname}" data-page="${page}">[${fname}, p.${page}]</button>`
   );
   return out;
 }
@@ -71,16 +101,18 @@ export function renderMarkdown(raw) {
     const codeMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
     if (codeMatch) {
       const blk = codeBlocks[Number(codeMatch[1])];
-      const lang = (blk.lang || "").toLowerCase();
-      if (lang === "chart" || lang === "nullis-chart") {
-        htmlParts.push(renderChartBlock(blk.code));
-      } else {
-        htmlParts.push(
-          `<div class="code-wrap"><div class="code-head"><span>${esc(blk.lang || "code")}</span><button type="button" class="btn-copy-code">Copy</button></div><pre><code>${esc(blk.code)}</code></pre></div>`
-        );
+      if (blk) {
+        const lang = (blk.lang || "").toLowerCase();
+        if (lang === "chart" || lang === "nullis-chart") {
+          htmlParts.push(renderChartBlock(blk.code));
+        } else {
+          htmlParts.push(
+            `<div class="code-wrap"><div class="code-head"><span>${esc(blk.lang || "code")}</span><button type="button" class="btn-copy-code">Copy</button></div><pre><code>${esc(blk.code)}</code></pre></div>`
+          );
+        }
+        i++;
+        continue;
       }
-      i++;
-      continue;
     }
 
     if (!trimmed) {

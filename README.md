@@ -4,42 +4,68 @@
 
 # Nullis — Local-First Agentic Hybrid RAG Desktop & CLI Suite
 
+[![Version](https://img.shields.io/badge/Version-0.2.1-black.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-black.svg)](LICENSE)
 [![CI](https://github.com/SiddhantRattu/Nullis/actions/workflows/ci.yml/badge.svg)](https://github.com/SiddhantRattu/Nullis/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SiddhantRattu/Nullis?color=black&label=Release)](https://github.com/SiddhantRattu/Nullis/releases)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-black.svg)](pyproject.toml)
-[![Local-First](https://img.shields.io/badge/Runtime-100%25_Local_%2F_Ollama_%2B_ONNX-black.svg)](docs/ARCHITECTURE.md)
+[![Local-First](https://img.shields.io/badge/Runtime-Hugging_Face_GGUF_%2B_Ollama_%2B_ONNX-black.svg)](docs/ARCHITECTURE.md)
 
-**Nullis** is an offline-first, citation-grounded agentic RAG desktop application and CLI workspace engineered by **Siddhant Rattu**. It combines single-file `sqlite-vec` + `BM25Okapi` hybrid retrieval, pure-ONNX cross-encoder reranking and optional CPU pure-ONNX embeddings (zero PyTorch overhead and zero GPU VRAM swapping), read-only embedded DuckDB SQL analytics (`query_table`) over CSV/XLSX spreadsheets, multi-format parsing with next-gen local OCR (`ibm/granite-docling:258m`, `glm-ocr`, and CPU `rapidocr`), a 7-tool research agent, batch structured extraction, Unsloth fine-tuning dataset export, and tamper-evident audit logging.
+**Nullis (`v0.2.1`)** is a privacy-first, citation-grounded agentic Hybrid RAG desktop application and CLI workbench engineered by **Siddhant Rattu**. It runs 100% locally on your machine with dual local inference options — a **built-in Hugging Face GGUF Model Hub + managed `llama-server` engine** (zero Ollama install required) alongside **Ollama** and OpenAI-compatible endpoints — paired with single-file `sqlite-vec` + `BM25Okapi` hybrid search, CPU pure-ONNX cross-encoder reranking and embeddings, embedded read-only DuckDB SQL analytics (`query_table`), deterministic **CiteFix** verification, and a True Open-Core commercial extension (**[Nullis Pro](#nullis-pro-commercial-plugin)**).
 
-> **100% local by default.** Documents, single-file vector indices, ONNX inference, DuckDB analytics, and chat history stay on your machine, with optional OpenAI-compatible remote endpoints when explicitly configured.
+> **100% local by default.** Documents, single-file vector stores, GGUF/ONNX weights, DuckDB queries, user memory, audit trails, and encrypted vaults remain on your hardware, with optional remote OpenAI-compatible endpoints only when explicitly configured.
 
 ---
 
-## Key Capabilities
+## Core Capabilities (Community Edition · Apache-2.0)
 
-- **Agentic 8-Tool Research Loop (`search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table`, `run_python_calc`, `web_search`, `save_user_memory`)**: Expands page/chunk windows, matches exact identifiers, queries CSV/XLSX files with read-only DuckDB SQL, runs sandboxed Python math, saves recurring user preferences to `memory.db`, and attaches clickable `[filename, p.X]` citations.
-- **3-Mode Chat Switch (`Workspace RAG` / `General` / `Data Analyst`) + Persistent Memory & Inline Charts**:
-  - **Workspace RAG Mode:** Strict citation-grounded document & spreadsheet Q&A (`[file, p.X]`).
-  - **General Assistant Mode:** Works even on empty workspaces (`0` indexed files) for brainstorming, drafting emails/reports, translating, coding/debugging, and Python math, injecting editable preferences from `index/memory.db` (**Memory** drawer / `/api/memory`).
-  - **Data Analyst Mode + Inline SVG Charts:** Combines read-only DuckDB SQL, Python stats, and zero-dependency monochrome SVG charts (`bar`, `horizontal_bar`, `line`, `area`, `pie`, `donut`) rendered directly in chat with one-click **Copy CSV** and **Download SVG**.
-- **Single-File `sqlite-vec` Hybrid Retrieval + Delta Indexing**: Stores normalized `<f4` vectors inside `index/<workspace>/store.db` via `sqlite-vec` (`vec0` cosine metric, O(k) delete, auto-migration from `embeddings.npy`, NumPy fallback), paired with `BM25Okapi` via Reciprocal Rank Fusion (`RRF`), `BAAI/bge-reranker-v2-m3` INT8 ONNX reranking, and per-file Watchdog + per-page SHA-256 delta indexing (`document_pages`) that skips unchanged PDF pages on re-sync.
-- **Zero-VRAM-Swap CPU Pure-ONNX Embeddings**: Keep your chat LLM pinned in GPU VRAM (crucial on 8 GB cards) by running INT8/quantized ONNX embeddings on CPU (`embed_provider="onnx"`):
-  - `nomic-ai/nomic-embed-text-v1.5` (768-dim, INT8)
-  - `onnx-community/embeddinggemma-300m-ONNX` (768-dim, quantized)
-  - `onnx-community/Qwen3-Embedding-0.6B-ONNX` (1024-dim, INT8)
-  - `Xenova/bge-base-en-v1.5` (768-dim, INT8)
-- **Read-Only DuckDB SQL Over Spreadsheets (`query_table`)**: Auto-registers workspace `.csv`, `.xlsx`, and `.xlsm` files into in-memory DuckDB with `enable_external_access = false`, locked configuration, single-statement read-only SQL validation (`SELECT`/`WITH`/`DESCRIBE`/`SHOW`/`SUMMARIZE`/`EXPLAIN`), 5-second interrupt timeout, and strict row caps (`default=100`, `max=500`). Plus deterministic `Dataset Summary` schema headers and row-aligned chunking during ingestion.
-- **Multi-Format Ingestion & Next-Gen Local OCR**: Parses `.pdf` (PyMuPDF / `pymupdf4llm`), `.docx`, `.pptx`, `.xlsx`, `.csv`, `.md`, and `.txt`. Choose between CPU `rapidocr` (zero VRAM), Ollama `ibm/granite-docling:258m` (DocTags/OTSL conversion to clean Markdown tables), or `glm-ocr` (fields & Markdown tables for scanned invoices and forms), alongside multimodal vision captioning (`--vision`) and contextual chunk prefixes (`--contextual`).
-- **Modern Monochrome Desktop UI (Phases 1–7 & 9)**:
-  - Native desktop window (`pywebview`) with system tray (`pystray`) or browser mode (`--browser`), backed by FastAPI at `http://127.0.0.1:8420`.
-  - Minimalist **Auto / Light / Dark** monochrome design with 7 views: **Chat**, **Knowledge Base**, **Batch Extract**, **Self-Improve (HF)**, **Settings & Hardware**, **Benchmarks**, and **Templates & Admin**.
-  - Drag-and-drop upload directly into Chat, segmented **Workspace RAG / General / Data Analyst** mode switch, editable **User Memory** drawer, inline monochrome SVG chart rendering, clickable inline `[file, p.X]` Source Inspector with rerank confidence bars, saved chat sessions, Markdown/DOCX/PDF export, and keyboard shortcuts (`Ctrl+K` Command Palette, `Ctrl+B` sidebar toggle, `Ctrl+Shift+L` theme cycle).
-  - Automated `GET /api/hardware` check inspects `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`/`q4_0` (process env + Windows Registry) to safely unlock `16K–32K` context on 8 GB GPUs without CUDA crash `0xc0000409`.
-- **Self-Improving Loop & True Open-Core Enterprise Features**:
-  - Rate answers (`1–5` stars), record grounded corrections, run `eval` benchmarks, and export ShareGPT / Alpaca / OpenAI / SFT / DPO / GRPO datasets (`finetune-export`) for Unsloth QLoRA fine-tuning.
-  - Tamper-evident SHA-256 hash-chained audit logs (`audit list`, `audit verify`, `audit export`), asymmetric **Ed25519** offline licensing (`NULLIS2.<payload>.<sig>`), and public Community domain templates (`general`, `engineering`) extensible via the private `Nullis-Pro` plugin (`legal`, `financial`, `medical`, audit exports).
-  - Windows Start Menu / Desktop shortcuts (`scripts/create_shortcuts.ps1`), Explorer `"Add to Nullis"` context menu (`win-setup`), and GitHub Releases update checker (`check-updates`).
+### Built-In Hugging Face Model Hub & Dual Local Engines
+- **Built-In Hugging Face GGUF Model Hub (`Models (HF)`):** Search Hugging Face Hub live, inspect repositories and quantization files (`Q4_K_M`, `Q5_K_M`, `Q8_0`, etc.) with automatic **VRAM / RAM Hardware Fit** badges, download with pause/cancel/resume + disk-space checks, configure `HF_TOKEN` for gated repos, and manage the prebuilt `llama-server` engine (`CUDA`, `Vulkan`, `Metal`, or `CPU`) directly from the app — **no Ollama installation required**.
+- **Microsoft Store Compliance (MSIX):** Packaged Windows Store builds bundle the signed Vulkan `llama-server` runtime cleanly and disable in-app executable runtime installers to comply with Microsoft Store Policy 10.2.3 while keeping `.gguf` data-weight downloads enabled.
+- **Ollama + One-Click Reconnect & OpenAI-Compatible Endpoints:** Auto-probes `tools`, `thinking`, `vision`, and `context_length`, provides one-click **Reconnect** (auto-starting Ollama when needed), switches cleanly between Hugging Face GGUF models and Ollama models, and supports LM Studio, external `llama-server`, or vLLM endpoints.
+
+### Agentic Retrieval, Verification & Ingestion
+- **Agentic 8-Tool Research Loop (`RagAgent`):** `search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table` (read-only DuckDB SQL), `run_python_calc` (sandboxed Python math), `web_search` (opt-in), and `save_user_memory` (`memory.db`), plus automatic fallback to Direct Hybrid+Rerank RAG when a model lacks native tool calling.
+- **Single-File `sqlite-vec` + `BM25Okapi` Hybrid Retrieval:** Stores L2-normalized `<f4` embeddings inside `index/<workspace>/store.db` via `sqlite-vec` (`vec0` cosine metric, O(k) document deletion, automatic `embeddings.npy` migration, and NumPy fallback), fused with `BM25Okapi` via Reciprocal Rank Fusion (`RRF`).
+- **Deterministic CiteFix & PDF Visual Inspector:** Verifies `[filename, p.X]` claims deterministically against cited source pages, displays **Verified** / **Unverified** citation badges in Chat, and lets you click any citation to open the Source Inspector with rerank confidence bars and **live PDF page image previews**.
+- **Temporal Document Superseding & Late Chunking:** Tracks document revisions (`version`, `archived = 1`, superseding history endpoints) so outdated document versions are excluded from active search/extraction while remaining inspectable in version history; optionally runs **Late Chunking** for contextualized token pooling before splitting chunks.
+- **Per-File & Per-Page SHA-256 Delta Indexing + Watchdog:** Skips unchanged files in Watchdog (`skipped_events`) and re-embeds only edited PDF pages (`document_pages`).
+- **Zero-VRAM CPU Pure-ONNX Reranker & Embeddings:** Offloads `BAAI/bge-reranker-v2-m3` (INT8 ONNX) and CPU ONNX embeddings to system RAM so your chat LLM stays pinned in GPU VRAM on 8 GB cards (`nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-300m-ONNX`, `onnx-community/Qwen3-Embedding-0.6B-ONNX`, `Xenova/bge-base-en-v1.5`).
+- **Read-Only Embedded DuckDB SQL (`query_table`) + Next-Gen OCR:** Auto-registers `.csv`, `.xlsx`, and `.xlsm` sheets in locked read-only DuckDB (`enable_external_access = false`, 5s interrupt timeout, 100/500 row cap) with deterministic `Dataset Summary` schema chunks; parses `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.md`, and `.txt` using CPU `rapidocr`, Ollama `ibm/granite-docling:258m` (DocTags/OTSL tables), or `glm-ocr`.
+
+### Modern Monochrome Desktop Experience
+- **General Mode (Default) vs. Developer Mode:** New users start in a clean **General Mode** with hardware-safe presets (`Balanced`, `Fast & Lightweight`, `Deep Research`) and simple toggles; switch anytime to **Developer Mode** for full manual control (`num_ctx`, chunk size, ONNX presets, Retrieval Debugger, 4-Pillar Benchmarks, Unsloth Fine-Tuning, and Admin tools).
+- **3-Mode Chat (`Workspace RAG` / `General` / `Data Analyst`) + User Memory + Inline SVG Charts:** Ask grounded questions with clickable `[file, p.X]` citations, use **General** mode on empty workspaces for coding/drafting/math with persistent `memory.db` preferences, or switch to **Data Analyst** for DuckDB SQL + monochrome SVG charts (`bar`, `horizontal_bar`, `line`, `area`, `pie`, `donut`) with **Copy CSV** and **Download SVG**.
+- **Single-Instance Native Windows Desktop App:** `pywebview` window + `pystray` tray on `http://127.0.0.1:8420`, Win32 single-instance mutex (relaunching focuses the running window instead of spawning duplicates), clean full shutdown on window close (`--minimize-to-tray` opt-in), `Ctrl+K` Command Palette, `Ctrl+B` sidebar toggle, `Ctrl+Shift+L` Auto/Light/Dark theme cycle, Explorer `"Add to Nullis"` context menu (`win-setup`), and Start Menu shortcuts (`scripts/create_shortcuts.ps1`).
+- **Self-Improvement, 4-Pillar Benchmarks & Compliance Foundations:** Rate/correct answers to export ShareGPT / Alpaca / OpenAI / SFT / DPO / GRPO Unsloth bundles (`finetune-export`), run single-file evaluations or the **4-Pillar Public Benchmark Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`), export batch attributes to CSV (`extract`), verify SHA-256 hash-chained audit logs (`audit`), and check signed GitHub Releases (`check-updates`).
+
+---
+
+## Nullis Pro (Commercial Plugin)
+
+The optional private **`Nullis-Pro`** extension integrates cleanly into Nullis and enforces strict open-core separation:
+
+- **Multi-Document Review Matrix (`Review Matrix` View):** Run structured extraction playbooks (`legal_msa`, `finance_invoice`, custom playbooks) across multiple documents concurrently with a visual column/rule editor, unique column keys, live SSE grid streaming, verbatim quote + page inspector, and styled `.xlsx` (Excel), `.docx` (Word), and `.csv` reports.
+- **AES-256-GCM Encrypted Workspace Vault:** Encrypt all local SQLite `.db` stores into `.db.nlsv` using **Windows DPAPI (Automatic)** or **Custom Passphrase (Scrypt)**, with `WAL`-checkpointed atomic sealing, configurable idle auto-lock, HTTP `423` write protection when sealed, and a guaranteed **Community Unlock** path so users can always decrypt their own data.
+- **Automatic Local PII Redaction & Export Stamping:** Scrub emails, phone numbers, SSNs, credit cards, and sensitive tokens (`redact_pii_text`) automatically before LLM prompts (`before_llm_request`) and before exports (`before_export`), plus confidential document banners and a live Redaction Preview tool.
+- **Enterprise IT Governance Policies (`policy.json` / Registry):** Lock models (`allowed_models`), disable web search or Python tools, enforce local-only providers (`allow_external_endpoints = false`), require vault encryption or PII redaction, and gray out locked UI controls.
+- **Vertical Domain Packs & Compliance Audit Exports:** Unlocks `legal`, `financial`, and `medical` system prompts + extraction schemas alongside compliance CSV and signed hash-chain JSON audit exporters.
+- **Hardened Ed25519 Offline Licensing (`NULLIS2`):** Cryptographic asymmetric license verification (`NULLIS2.<payload>.<sig>`), plus **Pause Pro / Restore Pro** inside **Pro Suite** for side-by-side Community vs. Pro evaluation.
+
+### Community vs. Pro Comparison
+
+| Capability | Nullis Community (`Apache-2.0`) | Nullis Pro (`Commercial Plugin`) |
+| --- | :---: | :---: |
+| Built-in HF GGUF Hub (`Models (HF)`) & `llama-server` | Included | Included |
+| Ollama & OpenAI-Compat Providers + 8-Tool Agent | Included | Included |
+| Single-File `sqlite-vec` + BM25 + CPU ONNX Reranker & Embeddings | Included | Included |
+| DuckDB SQL (`query_table`), CiteFix, PDF Visual Preview & Charts | Included | Included |
+| 3-Mode Chat, User Memory, Batch Extract, 4-Pillar Evals & Unsloth Export | Included | Included |
+| Domain Templates | `general`, `engineering` | + `legal`, `financial`, `medical` |
+| Tamper-Evident Audit Log (`audit list` / `verify`) | Included | + Signed CSV & JSON Compliance Exports |
+| Multi-Document Review Matrix (`.xlsx` / `.docx` / `.csv`) | — | Included |
+| AES-256-GCM Encrypted Workspace Vault (DPAPI / Scrypt + Auto-Lock) | — | Included (with free Community Unlock) |
+| Automatic PII Redaction (Pre-LLM & Pre-Export) & IT Governance | — | Included |
 
 ---
 
@@ -47,20 +73,19 @@
 
 ```mermaid
 flowchart LR
-    Docs["PDF / DOCX / PPTX / XLSX / CSV / MD / TXT"] --> Ingest["PyMuPDF4LLM + Schema-Aware Tables + RapidOCR / Granite-Docling / GLM-OCR"]
-    Ingest --> Index["Single-File Workspace Index: store.db (sqlite-vec vec0 + Chunks + BM25)"]
+    Docs["PDF / DOCX / PPTX / XLSX / CSV / MD / TXT"] --> Ingest["PyMuPDF4LLM + Schema Tables + RapidOCR / Granite-Docling / GLM-OCR + Versioning"]
+    Ingest --> Index["Single-File store.db (sqlite-vec vec0 + BM25Okapi + document_pages)"]
     Docs -.->|"Auto-registered CSV/XLSX"| DuckDB["Embedded Read-Only DuckDB Engine (query_table)"]
-    Query["User Query (Desktop UI / CLI / FastAPI :8420)"] --> Retrieve["Hybrid Search (sqlite-vec + BM25 + RRF)"]
+    Query["User Prompt (General / Dev Desktop UI · FastAPI 98 Routes)"] --> Retrieve["Hybrid Search (sqlite-vec + BM25 + RRF + Late Chunking)"]
     Embed["CPU Pure-ONNX or Ollama Embeddings"] --> Index
     Embed --> Retrieve
-    Retrieve --> Rerank["Pure ONNX Cross-Encoder Reranker (bge-reranker-v2-m3 INT8)"]
-    Rerank --> Agent["7-Tool Agent Loop (Ollama / OpenAI-Compatible)"]
-    Agent -->|"search_documents / read_surrounding_context / exact_text_search / list_documents"| Index
-    Agent -->|"query_table (SELECT / WITH / DESCRIBE)"| DuckDB
-    Agent --> Output["Cited Answer [filename, p.X] + Audit Hash Chain + Feedback Log"]
+    Retrieve --> Rerank["Pure ONNX Cross-Encoder (bge-reranker-v2-m3 INT8)"]
+    Rerank --> Agent["8-Tool Agent Loop (Built-in HF llama-server / Ollama / OpenAI-Compat)"]
+    Agent -->|"RagTools + query_table + save_user_memory"| Output["CiteFix Verified Answer [file, p.X] + Charts + Audit Chain"]
+    Output -.-> Pro["Nullis-Pro: Review Matrix · AES-256-GCM Vault · PII Redaction · IT Policy"]
 ```
 
-Deep architectural details are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf).
+Further technical details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf).
 
 ---
 
@@ -80,43 +105,45 @@ Evaluated against [`eval/sample_questions.json`](eval/sample_questions.json) on 
 ## Prerequisites & Quickstart
 
 ### 1. System & Software Prerequisites
-- **Operating System:** Windows 11 (primary desktop target) or Linux (CI verified on `ubuntu-latest`; install `libgl1` and `libglib2.0-0` on headless Linux if using RapidOCR OpenCV dependencies).
-- **Hardware:** 8 GB+ system RAM (16 GB recommended). An 8 GB VRAM NVIDIA GPU runs `qwen3.5:4b` smoothly at `num_ctx=8192`; off-loading embeddings and reranking to CPU avoids GPU VRAM swapping.
-- **Python:** System **Python 3.12+** (tested on Python 3.12 in CI and Python 3.14 on Windows).
-- **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (recommended — installs all runtime libraries automatically from `uv.lock`: `duckdb`, `sqlite-vec`, `onnxruntime`, `tokenizers`, `rapidocr-onnxruntime`, `pymupdf4llm`, `openpyxl`, `python-docx`, `python-pptx`, `fastapi`, `pywebview`, `pystray`, `cryptography`).
-- **Local Model Runtime:** [Ollama](https://ollama.com) running locally on `http://127.0.0.1:11434` (unless using an OpenAI-compatible remote/local server).
+- **Operating System:** Windows 11 (primary desktop target) or Linux (`ubuntu-latest` CI verified; install `libgl1` and `libglib2.0-0` on headless Linux if using RapidOCR OpenCV dependencies).
+- **Hardware:** 8 GB+ system RAM (16 GB recommended). An 8 GB VRAM NVIDIA GPU runs 4B–7B GGUF/Ollama models smoothly at `num_ctx=8192`; CPU ONNX embeddings + CPU ONNX reranking keep your LLM pinned in VRAM.
+- **Python:** System **Python 3.12+** (tested on Python 3.12 and 3.14).
+- **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (installs `duckdb`, `sqlite-vec`, `onnxruntime`, `tokenizers`, `rapidocr-onnxruntime`, `pymupdf4llm`, `openpyxl`, `python-docx`, `python-pptx`, `fastapi`, `pywebview`, `pystray`, `cryptography`).
 
-### 2. Required & Optional Ollama Models
+### 2. Choose Your Local AI Runtime (Zero-Install HF Option or Ollama)
+
+#### Path A — Built-In Hugging Face GGUF Models (No Ollama Required)
+1. Launch Nullis Desktop and open **Models (HF)**.
+2. Click **Install Engine** (auto-selects CUDA, Vulkan, Metal, or CPU `llama-server`).
+3. Download a recommended `.gguf` (or search Hugging Face Hub for any GGUF repo & quant) and click **Use Model**.
+4. Use CPU ONNX embeddings (`nomic-ai/nomic-embed-text-v1.5`, automatically selected when activating HF while Ollama is offline) for a 100% self-contained stack.
+
+#### Path B — Local Ollama Runtime
+Install [Ollama](https://ollama.com) (`http://127.0.0.1:11434`) and pull the models you need:
 
 | Purpose | Command | Required? | Notes |
 | --- | --- | :---: | --- |
-| **Chat / Reasoning LLM** | `ollama pull qwen3.5:4b` | Yes | Tool calling + thinking support; fits in 8 GB VRAM at `num_ctx=8192` |
-| **Ollama Embeddings** | `ollama pull nomic-embed-text:latest` | Optional if using CPU ONNX | Default embedder (`embed_provider=ollama`); skip if using `embed_provider=onnx` |
+| **Chat / Reasoning LLM** | `ollama pull qwen3.5:4b` | Yes (for Ollama) | Tool calling + thinking support; fits 8 GB VRAM at `num_ctx=8192` |
+| **Ollama Embeddings** | `ollama pull nomic-embed-text:latest` | Optional if using CPU ONNX | Default Ollama embedder; skip if using `embed_provider=onnx` |
 | **Complex Layout OCR** | `ollama pull ibm/granite-docling:258m` | Optional | Converts PDFs with complex tables via DocTags/OTSL to Markdown |
-| **Invoice / Form OCR** | `ollama pull glm-ocr` | Optional | High-accuracy structured key-value & table extraction for scanned pages |
+| **Invoice / Form OCR** | `ollama pull glm-ocr` | Optional | Structured key-value & table extraction for scanned pages |
 | **Vision Captioning** | `ollama pull qwen2.5vl` | Optional | Required only when ingesting with `--vision` |
 
-> **Tip — Zero-VRAM-Swap CPU Embeddings:** To keep your LLM pinned in GPU VRAM without Ollama swapping embedding weights, switch embeddings to CPU ONNX (first run downloads the quantized ONNX weights from Hugging Face Hub and caches them locally):
-> ```powershell
-> .\.venv\Scripts\python.exe -m rag_agent config set embed_provider onnx
-> .\.venv\Scripts\python.exe -m rag_agent config set embed_model nomic-ai/nomic-embed-text-v1.5
-> ```
-
-### 3. Clone & Set Up (Windows 11 / PowerShell)
+### 3. Clone & Launch (Windows 11 / PowerShell)
 
 ```powershell
 git clone https://github.com/SiddhantRattu/Nullis.git
 cd Nullis
 ```
 
-#### Option A — Automated Windows Setup
+#### Automated Windows Setup & Launch
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\create_shortcuts.ps1
 powershell -ExecutionPolicy Bypass -File .\launch_app.ps1
 ```
 
-#### Option B — Manual `uv` Virtual Environment Setup
+#### Manual `uv` Setup
 ```powershell
 uv sync --python-preference only-system
 .\.venv\Scripts\python.exe -m rag_agent status
@@ -125,19 +152,17 @@ uv sync --python-preference only-system
 .\.venv\Scripts\python.exe -m rag_agent desktop
 ```
 
-Confirm `Vector Backend` reports `sqlite-vec` in `status`. If switching embedding providers or models on an existing workspace, rebuild its index once with `ingest --workspace default --force`.
-
-> **Windows Smart App Control note:** Run Python via `.\.venv\Scripts\python.exe -m rag_agent ...` with the leading `.\` rather than calling unsigned `.venv\Scripts\*.exe` shims directly, which Windows Smart App Control may block (`os error 4551`). See [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) for code-signing instructions.
+> **Windows Smart App Control note:** Run Python via `.\.venv\Scripts\python.exe -m rag_agent ...` with the leading `.\` rather than calling unsigned `.venv\Scripts\*.exe` shims directly, which Windows Smart App Control may block (`os error 4551`). See [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) and [docs/MICROSOFT_STORE_AND_SIGNING.md](docs/MICROSOFT_STORE_AND_SIGNING.md).
 
 ---
 
 ## CLI Command Reference
 
-Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `nullis <command>` when installed into an active environment):
+Run any command via `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `nullis <command>`):
 
 | Command | Purpose |
 | --- | --- |
-| `desktop` | Launch native desktop window + system tray (`--browser` for browser tab at `http://127.0.0.1:8420`, `--no-watch` to disable watcher) |
+| `desktop` | Launch single-instance desktop window + tray (`--browser`, `--no-watch`, `--minimize-to-tray` to hide instead of exit on close) |
 | `serve` | Run the FastAPI backend & Web UI without native pywebview (`http://127.0.0.1:8420`) |
 | `status` / `models` | Show active workspace, `Vector Backend` (`sqlite-vec` / `numpy`), embedder/reranker/OCR config, and provider models |
 | `ingest` | Index documents (`--workspace`, `--force`, `--prune`, `--ocr/--no-ocr`, `--vision/--no-vision`, `--contextual/--no-contextual`) |
@@ -147,17 +172,10 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 | `eval` | Run retrieval & grounded generation benchmarks (`eval/sample_questions.json`) |
 | `finetune-export` | Export rated answers (`min_rating`) to ShareGPT / Alpaca / OpenAI / SFT / DPO / GRPO datasets |
 | `workspace {list,create,use,delete,watch,unwatch}` | Manage isolated document workspaces and watched directories |
-| `config {path,show,set,reset}` | Inspect or modify persistent JSON settings (`embed_provider`, `embed_model`, `ocr_engine`, `ocr_model`, `reranker`, `num_ctx`, `theme`, etc.) |
+| `config {path,show,set,reset}` | Inspect or modify persistent settings (`provider`, `hf_n_gpu_layers`, `embed_provider`, `embed_model`, `ocr_engine`, `ui_mode`, `theme`, etc.) |
 | `audit {list,verify,export}` | Inspect, verify SHA-256 hash chain integrity, or export audit logs |
 | `license {status,activate,keygen,issue}` | Manage Ed25519 `NULLIS2` licenses (`keygen`/`issue` for vendor offline issuance) |
 | `quick-add` / `win-setup` / `check-updates` | Ingest a file/folder, register Explorer `"Add to Nullis"`, or check release updates |
-
----
-
-## Roadmap Status
-
-- **Phases 1–7 & Phase 9 (Completed):** Agentic 8-tool loop with read-only DuckDB SQL (`query_table`) and persistent user memory (`save_user_memory` / `memory.db`), 3-mode Chat switch (`Workspace RAG` / `General` / `Data Analyst`) with inline monochrome SVG charts, single-file `sqlite-vec` vector index, per-file/per-page SHA-256 delta indexing, `GET /api/hardware` KV cache auto-tuning check, CPU pure-ONNX embeddings + pure-ONNX reranker, next-gen OCR presets (`rapidocr`, `ibm/granite-docling:258m`, `glm-ocr`), deterministic CSV/XLSX schema headers & row-aligned chunking, native desktop app & tray, monochrome Auto/Light/Dark UI, batch extraction, Unsloth dataset export, workspace isolation & watcher, hash-chained audit logs, Ed25519 licensing, True Open-Core split (`Nullis-Pro`), and Windows packaging scripts.
-- **Phase 8 (Deferred / Future):** External MCP tool connectors and optional cloud connectors.
 
 ---
 
@@ -165,12 +183,12 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 
 | Document | Description |
 | --- | --- |
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Complete end-user & power-user manual (Prerequisites, Desktop UI, DuckDB SQL, CPU ONNX Embeddings, OCR Presets, CLI, Licensing) |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Complete end-user & power-user manual covering Core + Pro features, Models (HF), Vault, Review Matrix & CLI |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System internals, `sqlite-vec` hybrid index layout, pure-ONNX pipeline, DuckDB tool sandbox, and agent architecture |
-| [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf) | Multi-page technical, benchmark & commercialization report PDF |
-| [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) | Release builds, SHA-256 checksums, Windows signing, and Ed25519 key workflows |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guidelines, development setup, and offline test instructions |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and phase changelog |
+| [docs/Nullis_Full_Report.pdf](docs/Nullis_Full_Report.pdf) | Multi-page technical, benchmark & commercialization report PDF (`v0.2.1`) |
+| [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) | Release builds, SHA-256 checksums, Windows code signing, and Ed25519 key workflows |
+| [docs/MICROSOFT_STORE_AND_SIGNING.md](docs/MICROSOFT_STORE_AND_SIGNING.md) | MSIX packaging, Store Policy 10.2.3 compliance, and bundled Vulkan `llama-server` instructions |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.1` and `v0.1.0`) |
 | [LICENSE](LICENSE) & [NOTICE](NOTICE) | Apache License 2.0 & third-party attribution |
 
 ---
@@ -178,12 +196,16 @@ Run any command using `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `n
 ## Development & Testing
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
+# Run Core suite
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
+
+# Run Pro plugin suite (when Nullis-Pro is checked out alongside Nullis)
+Set-Location ..\Nullis-Pro
+..\Nullis\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-Offline test coverage includes **34** unit & FastAPI integration tests across Phases 1–9 (no GPU or running Ollama required). CI runs automatically on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml), and tagged releases (`v*.*.*`) trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
+Automated offline test coverage includes **80 tests** (**69** in `Nullis` Core across 10 test modules + **11** in `Nullis-Pro`, requiring no GPU or live Ollama). CI runs on **Windows (`windows-latest`)** and **Ubuntu (`ubuntu-latest`)** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## License
 
-Licensed under the **Apache License, Version 2.0**. Copyright © 2026 **Siddhant Rattu**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+`Nullis` Core is licensed under the **Apache License, Version 2.0**. Copyright © 2026 **Siddhant Rattu**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Commercial Pro extensions reside in the separate proprietary `Nullis-Pro` repository.

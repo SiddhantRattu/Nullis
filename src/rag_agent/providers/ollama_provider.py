@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 import ollama
 
 from rag_agent.providers.base import (
@@ -36,11 +37,14 @@ def _parse_tool_calls(raw_calls: Any) -> list[ToolCall]:
         raw_args = _field(fn, "arguments", {}) or {}
         if isinstance(raw_args, str):
             try:
-                args = json.loads(raw_args)
+                loaded = json.loads(raw_args)
+                args = loaded if isinstance(loaded, dict) else {}
             except json.JSONDecodeError:
                 args = {}
-        else:
+        elif isinstance(raw_args, dict):
             args = dict(raw_args)
+        else:
+            args = {}
         tc_id = str(_field(tc, "id", "") or f"ollama_call_{idx}")
         if name:
             parsed.append(ToolCall(name=name, arguments=args, id=tc_id))
@@ -85,7 +89,10 @@ class OllamaProvider(LLMProvider):
 
     def __init__(self, host: str = "http://127.0.0.1:11434") -> None:
         self.host = host
-        self.client = ollama.Client(host=host)
+        self.client = ollama.Client(
+            host=host,
+            timeout=httpx.Timeout(connect=3.0, read=300.0, write=30.0, pool=5.0),
+        )
         self._cap_cache: dict[str, ModelCapabilities] = {}
 
     def get_capabilities(self, model: str) -> ModelCapabilities:

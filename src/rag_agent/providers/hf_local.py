@@ -216,7 +216,7 @@ class LlamaServerManager:
                 "cwd": str(binary.parent),
             }
             if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
                     subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                 )
             else:

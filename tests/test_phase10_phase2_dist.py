@@ -74,7 +74,7 @@ class Phase10DistributionCiteFixAndBenchmarksTests(unittest.TestCase):
         self.assertTrue((winget_dir / "SiddhantRattu.Nullis.installer.yaml").exists())
         self.assertTrue((winget_dir / "SiddhantRattu.Nullis.locale.en-US.yaml").exists())
         self.assertTrue((ROOT / "scripts" / "build_msix.ps1").exists())
-        self.assertTrue((ROOT / "docs" / "MICROSOFT_STORE_AND_SIGNING.md").exists())
+        self.assertTrue((ROOT / "docs" / "SIGNING_AND_RELEASE.md").exists())
 
         release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("dotnet-version: \"8.0.x\"", release_yml)

@@ -98,27 +98,23 @@ def _hidden_windows_subprocess_kwargs() -> dict[str, Any]:
 def launch_ollama_background(*, prefer_gui: bool = False) -> bool:
     """Best-effort background launch of local Ollama without popping a console window."""
     if os.name == "nt":
-        from pathlib import Path
-
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        local_cli = os.path.join(local_app, "Programs", "Ollama", "ollama.exe") if local_app else ""
         cli_candidates: list[tuple[list[str], bool]] = []
         seen_cli: set[str] = set()
-        for raw_exe in (shutil.which("ollama"), str(local_app / "Programs" / "Ollama" / "ollama.exe")):
-            if not raw_exe:
+        for raw_exe in (shutil.which("ollama"), local_cli):
+            if not raw_exe or not os.path.isfile(raw_exe):
                 continue
-            p = Path(raw_exe)
-            if not p.is_file():
-                continue
-            norm = str(p.resolve()).lower()
+            norm = os.path.realpath(raw_exe).lower()
             if norm in seen_cli:
                 continue
             seen_cli.add(norm)
-            cli_candidates.append(([str(p), "serve"], False))
+            cli_candidates.append(([raw_exe, "serve"], False))
 
         gui_candidates: list[tuple[list[str], bool]] = []
-        app_exe = local_app / "Programs" / "Ollama" / "ollama app.exe"
-        if app_exe.is_file():
-            gui_candidates.append(([str(app_exe)], True))
+        app_exe = os.path.join(local_app, "Programs", "Ollama", "ollama app.exe") if local_app else ""
+        if app_exe and os.path.isfile(app_exe):
+            gui_candidates.append(([app_exe], True))
 
         ordered = (gui_candidates + cli_candidates) if prefer_gui else (cli_candidates + gui_candidates)
         cli_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(

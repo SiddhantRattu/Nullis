@@ -715,7 +715,7 @@ class HFDownloadManager:
     ) -> dict[str, Any]:
         clean_repo = validate_repo_id(repo_id)
         clean_filename = validate_gguf_filename(filename) if filename and str(filename).strip() else ""
-        base_dir = Path(models_dir)
+        base_dir = models_dir if isinstance(models_dir, Path) else Path(models_dir)
         base_dir.mkdir(parents=True, exist_ok=True)
 
         job_id = f"hf_{uuid.uuid4().hex[:10]}"
@@ -889,7 +889,7 @@ class HFDownloadManager:
         norm_backend = str(backend or "auto").strip().lower()
         if norm_backend not in _VALID_BACKENDS:
             raise ValueError("backend must be 'auto', 'cuda', 'vulkan', 'metal', or 'cpu'.")
-        dest_dir = Path(runtime_dir)
+        dest_dir = runtime_dir if isinstance(runtime_dir, Path) else Path(runtime_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         job_id = f"rt_{uuid.uuid4().hex[:10]}"

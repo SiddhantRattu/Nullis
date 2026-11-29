@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -142,16 +143,17 @@ class TestPhase3Desktop(unittest.TestCase):
         g2.release()
 
         # Second desktop launch focuses existing window and exits without starting server/tray/window
+        fake_pystray = MagicMock()
         with (
             patch("rag_agent.desktop._SingleInstanceGuard.acquire", return_value=False),
             patch("rag_agent.desktop._focus_existing_window", return_value=True) as mock_focus,
             patch("rag_agent.desktop._BackgroundServer") as mock_bg,
-            patch("pystray.Icon") as mock_tray,
+            patch.dict(sys.modules, {"pystray": fake_pystray}),
         ):
             desktop.run_desktop_app(port=test_port)
             mock_focus.assert_called_once_with("Nullis")
             mock_bg.assert_not_called()
-            mock_tray.assert_not_called()
+            fake_pystray.Icon.assert_not_called()
 
         sig = inspect.signature(desktop.run_desktop_app)
         self.assertIs(sig.parameters["minimize_to_tray"].default, False)

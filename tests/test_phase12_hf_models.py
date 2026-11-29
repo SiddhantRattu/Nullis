@@ -467,7 +467,7 @@ class Phase12HuggingFaceModelsTests(unittest.TestCase):
             rt_dir = root / "rt_cuda"
             dl_mgr = HFDownloadManager()
 
-            exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+            exe_name = "llama-server.exe"
             main_zip_bytes = root / "main.zip"
             cudart_zip_bytes = root / "cudart.zip"
             with zipfile.ZipFile(main_zip_bytes, "w") as zf:

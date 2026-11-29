@@ -1,0 +1,6 @@
+# Created with WinGet manifest schema v1.6.0
+PackageIdentifier: SiddhantRattu.Nullis
+PackageVersion: 0.2.5
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

@@ -32,10 +32,12 @@ async function runEval() {
     });
     const ret = data.retrieval;
     const qa = data.qa;
+    const eb = qa.error_breakdown || {};
     $("eval-summary").innerHTML = `
       <div class="hw-stat"><div class="label">Dense Recall@5</div><div class="val">${(ret.dense_recall_at_5 * 100).toFixed(0)}%</div></div>
       <div class="hw-stat"><div class="label">ONNX Reranked Recall@5</div><div class="val">${(ret.reranked_recall_at_5 * 100).toFixed(0)}% (MRR ${ret.reranked_mrr_at_5.toFixed(2)})</div></div>
       <div class="hw-stat"><div class="label">RAG QA Pass Rate</div><div class="val">${(qa.pass_rate * 100).toFixed(0)}% (Cited ${(qa.citation_rate * 100).toFixed(0)}%)</div></div>
+      <div class="hw-stat"><div class="label">3-Tier Error Breakdown</div><div class="val">Ret ${eb.retrieval_error || 0} · Reas ${eb.reasoning_error || 0} · Halluc ${eb.hallucination || 0}</div></div>
       <div class="hw-stat"><div class="label">Baseline Keyword Acc</div><div class="val">${qa.baseline_answerable_keyword_acc != null ? `${(qa.baseline_answerable_keyword_acc * 100).toFixed(0)}%` : "Not run"}</div></div>
     `;
     const tbody = $("eval-details-body");
@@ -90,6 +92,7 @@ export function registerBenchmarksView() {
             <label class="check-label"><input type="checkbox" id="eval-baseline-check"> Compare Baseline</label>
             <label class="check-label"><input type="checkbox" id="eval-think-check"> Thinking</label>
             <button class="btn btn-primary" id="btn-run-eval">Run Benchmark</button>
+            <button class="btn btn-ghost" id="btn-run-pillars">Run 4-Pillar Public Suite</button>
           </div>
         </header>
 
@@ -118,6 +121,32 @@ export function registerBenchmarksView() {
       `;
 
       $("btn-run-eval").addEventListener("click", runEval);
+      $("btn-run-pillars").addEventListener("click", async () => {
+        $("btn-run-pillars").disabled = true;
+        $("eval-status").textContent = "Running 4-pillar suite (FRAMES, Legal, FinanceBench, KramaBench)...";
+        try {
+          const rep = await apiJson("/api/eval/pillars/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ compare_baseline: $("eval-baseline-check").checked }),
+          });
+          const ov = rep.overall || {};
+          const eb = ov.error_breakdown || {};
+          $("eval-summary").innerHTML = `
+            <div class="hw-stat"><div class="label">Pillars Run</div><div class="val">${ov.pillar_count || 0}</div></div>
+            <div class="hw-stat"><div class="label">Avg Recall@5</div><div class="val">${((ov.avg_reranked_recall_at_5 || 0) * 100).toFixed(0)}%</div></div>
+            <div class="hw-stat"><div class="label">Avg QA Pass</div><div class="val">${((ov.avg_pass_rate || 0) * 100).toFixed(0)}%</div></div>
+            <div class="hw-stat"><div class="label">3-Tier Errors</div><div class="val">Ret ${eb.retrieval_error || 0} · Reas ${eb.reasoning_error || 0} · Halluc ${eb.hallucination || 0}</div></div>
+          `;
+          $("eval-status").textContent = `4-pillar suite complete (${rep.model}).`;
+          showToast("4-pillar benchmark complete", "ok");
+        } catch (err) {
+          $("eval-status").textContent = `4-pillar error: ${err.message}`;
+          showToast(err.message, "err");
+        } finally {
+          $("btn-run-pillars").disabled = false;
+        }
+      });
     },
   });
 }

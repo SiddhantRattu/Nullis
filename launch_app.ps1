@@ -5,4 +5,9 @@ param(
 
 Set-Location $PSScriptRoot
 $env:PYTHONPATH = Join-Path $PSScriptRoot "src"
-& ".\.venv\Scripts\python.exe" -m rag_agent desktop @ExtraArgs
+
+$PythonW = Join-Path $PSScriptRoot ".venv\Scripts\pythonw.exe"
+$PythonExe = if (Test-Path $PythonW) { $PythonW } else { Join-Path $PSScriptRoot ".venv\Scripts\python.exe" }
+$ArgList = @("-m", "rag_agent", "desktop") + $ExtraArgs
+
+Start-Process -FilePath $PythonExe -ArgumentList $ArgList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden

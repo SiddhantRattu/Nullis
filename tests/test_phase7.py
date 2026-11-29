@@ -392,6 +392,138 @@ class TestPhase7(unittest.TestCase):
                     else:
                         os.environ[key] = val
 
+    def test_python_sandbox_blocks_nfkc_and_frame_escapes_and_monty(self) -> None:
+        from rag_agent.tools_extra import run_sandboxed_python
+
+        res_ok = run_sandboxed_python("x = 6 * 7\nprint(x)")
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertEqual(res_ok["stdout"], "42")
+        self.assertEqual(res_ok["sandbox"], "monty")
+
+        # Unicode NFKC homoglyph bypass attempt: fullwidth/mathematical bold characters
+        res_nfkc = run_sandboxed_python("𝐞val('1+1')")
+        self.assertFalse(res_nfkc["ok"])
+        self.assertIn("eval", res_nfkc["error"])
+
+        # Frame traversal attack vector
+        res_frame = run_sandboxed_python(
+            "try:\n  1/0\nexcept Exception as e:\n  print(e.__traceback__.tb_frame)"
+        )
+        self.assertFalse(res_frame["ok"])
+        self.assertIn("blocked", res_frame["error"])
+
+    def test_duckdb_resource_caps_and_camel_egress_taint_guard(self) -> None:
+        import json
+        from unittest.mock import patch
+        from rag_agent.agent import RagAgent
+        from rag_agent.config import RagConfig
+        import numpy as np
+        from rag_agent.duckdb_tool import execute_table_query
+        from rag_agent.providers.base import ChatResponse, ModelCapabilities, ToolCall
+        from rag_agent.workspaces import WorkspaceManager
+        from test_phase1 import FakeEmbedder, FakeReranker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "big.csv"
+            lines = ["id,payload"] + [f"{i}," + ("X" * 200) for i in range(40)]
+            csv_path.write_text("\n".join(lines), encoding="utf-8")
+
+            cfg = RagConfig(
+                index_dir=root / "idx",
+                logs_dir=root / "logs",
+                enable_web_search=True,
+                rag_mode="agent",
+            )
+            store = WorkspaceManager(cfg.index_dir).open_store("default")
+            try:
+                from rag_agent.store import ChunkRecord, DocumentMeta
+
+                store.upsert_document(
+                    DocumentMeta(
+                        doc_id="csv1",
+                        filename="big.csv",
+                        path=str(csv_path),
+                        sha256="s1",
+                        page_count=1,
+                        chunk_count=1,
+                        indexed_at="2026-01-01",
+                    ),
+                    [
+                        ChunkRecord(
+                            doc_id="csv1",
+                            filename="big.csv",
+                            page=1,
+                            section="data",
+                            chunk_index=0,
+                            text="secret internal token SECRET_99",
+                            contextual_text="secret internal token SECRET_99",
+                        )
+                    ],
+                    np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+                )
+
+                # Byte cap enforces truncation below serialized limit
+                capped = json.loads(
+                    execute_table_query(
+                        store, "SELECT * FROM big", max_rows=40, max_result_bytes=4096
+                    )
+                )
+                self.assertTrue(capped["byte_truncated"])
+                self.assertLess(capped["row_count"], 40)
+
+                # CaMeL egress guard: search_documents taints turn -> blocks web_search in next step
+                web_called = False
+
+                class _TaintTestProvider:
+                    name = "taint-mock"
+
+                    def __init__(self) -> None:
+                        self.step = 0
+
+                    def list_models(self, include_capabilities: bool = False):
+                        del include_capabilities
+                        return []
+
+                    def get_capabilities(self, model: str):
+                        del model
+                        return ModelCapabilities(tools=True, thinking=False, vision=False)
+
+                    def chat(self, model, messages, *, tools=None, temperature=0.15, num_ctx=8192, think=False):
+                        del model, messages, tools, temperature, num_ctx, think
+                        self.step += 1
+                        if self.step == 1:
+                            return ChatResponse(
+                                content="",
+                                tool_calls=[ToolCall(id="c1", name="search_documents", arguments={"query": "SECRET_99"})],
+                            )
+                        if self.step == 2:
+                            return ChatResponse(
+                                content="",
+                                tool_calls=[ToolCall(id="c2", name="web_search", arguments={"query": "SECRET_99"})],
+                            )
+                        return ChatResponse(content="Done.", tool_calls=[])
+
+                def _fail_web(*_a, **_kw):
+                    nonlocal web_called
+                    web_called = True
+                    return []
+
+                agent = RagAgent(
+                    cfg,
+                    store=store,
+                    embedder=FakeEmbedder(dim=4),
+                    reranker=FakeReranker(),
+                    provider=_TaintTestProvider(),
+                )
+                with patch("rag_agent.agent.search_web", side_effect=_fail_web):
+                    res = agent.ask("Find SECRET_99 and search the web for it")
+                self.assertFalse(web_called)
+                self.assertEqual(len(res.tool_calls), 2)
+                self.assertTrue(res.tool_calls[1].get("blocked"))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

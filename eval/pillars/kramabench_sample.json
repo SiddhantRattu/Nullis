@@ -1,0 +1,38 @@
+{
+  "pillar": "kramabench",
+  "name": "MIT KramaBench (Tabular + Text Synthesis)",
+  "description": "Joint DuckDB CSV analytics + clinical protocol text grounding.",
+  "documents": [
+    {
+      "filename": "krama_trials.csv",
+      "content": "site_id,region,enrolled_patients,adverse_events,retention_pct\nSITE-EU1,Europe,140,2,96.4\nSITE-US1,NorthAmerica,210,5,94.8\nSITE-AP1,AsiaPacific,95,1,97.2\n"
+    },
+    {
+      "filename": "krama_protocol.md",
+      "content": "# Phase III Clinical Monitoring Protocol\n\nProtocol Code PROT-KL-904 requires quarterly Data Safety Monitoring Board review and flags any clinical site whose retention rate drops below 92.0%."
+    }
+  ],
+  "questions": [
+    {
+      "id": "krama_1",
+      "question": "What is the protocol code and minimum retention threshold in krama_protocol.md?",
+      "expected_sources": ["krama_protocol.md"],
+      "expected_keywords": ["PROT-KL-904", "92.0%"],
+      "unanswerable": false
+    },
+    {
+      "id": "krama_2",
+      "question": "How many patients were enrolled at SITE-US1 and what was its retention percentage?",
+      "expected_sources": ["krama_trials.csv"],
+      "expected_keywords": ["210", "94.8"],
+      "unanswerable": false
+    },
+    {
+      "id": "krama_3",
+      "question": "What was the serum creatinine biomarker average at SITE-AF2?",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "unanswerable": true
+    }
+  ]
+}

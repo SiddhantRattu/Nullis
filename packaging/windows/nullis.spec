@@ -14,6 +14,7 @@ a = Analysis(
     datas=[
         (str(ROOT / "src" / "rag_agent" / "ui"), "rag_agent/ui"),
         (str(ROOT / "eval" / "sample_questions.json"), "eval"),
+        (str(ROOT / "eval" / "pillars"), "eval/pillars"),
     ],
     hiddenimports=[
         "uvicorn.logging",
@@ -25,6 +26,7 @@ a = Analysis(
         "rapidocr_onnxruntime",
         "duckdb",
         "sqlite_vec",
+        "pydantic_monty",
     ],
     hookspath=[],
     hooksconfig={},

@@ -1,0 +1,21 @@
+# Created with WinGet manifest schema v1.6.0
+PackageIdentifier: SiddhantRattu.Nullis
+PackageVersion: 0.2.5
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Commands:
+  - nullis
+FileExtensions:
+  - pdf
+  - docx
+  - csv
+  - xlsx
+  - md
+  - txt
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/SiddhantRattu/Nullis/releases/download/v0.2.5/Nullis-Setup-0.2.5.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.6.0

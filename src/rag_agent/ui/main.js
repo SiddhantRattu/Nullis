@@ -1,5 +1,5 @@
 import { $, apiJson, esc, showToast } from "./core/api.js";
-import { appState, emit, getViews, navigate, on } from "./core/registry.js";
+import { appState, emit, getViews, navigate, on, registerView } from "./core/registry.js";
 import { registerBenchmarksView } from "./views/benchmarks.js";
 import { registerChatView } from "./views/chat.js";
 import { registerEnterpriseView } from "./views/enterprise.js";
@@ -242,6 +242,46 @@ document.addEventListener("DOMContentLoaded", async () => {
   registerEnterpriseView();
   registerSettingsView();
   registerBenchmarksView();
+
+  // Discover optional Pro UI modules & IT policy before mounting sidebar views
+  appState.proInstalled = false;
+  appState.policy = {};
+  appState.pluginSettingsModules = [];
+  const pluginSdk = {
+    $,
+    apiJson,
+    esc,
+    showToast,
+    appState,
+    registerView,
+    navigate,
+    on,
+    emit,
+  };
+  try {
+    const pluginMeta = await apiJson("/api/plugins");
+    appState.proInstalled = Boolean(pluginMeta.pro_installed);
+    appState.policy = pluginMeta.policy || {};
+    for (const mod of pluginMeta.ui_modules || []) {
+      const url = mod?.module_url;
+      if (typeof url !== "string" || !(url.startsWith("/api/pro/") || url.startsWith("/static/"))) {
+        continue;
+      }
+      if (mod.slot === "settings") {
+        appState.pluginSettingsModules.push(mod);
+      } else if (mod.slot === "sidebar") {
+        try {
+          const loaded = await import(url);
+          const fn = loaded?.[mod.export_name || "register"];
+          if (typeof fn === "function") fn(pluginSdk);
+        } catch (err) {
+          console.error(`[plugins] failed loading sidebar module ${mod.id}:`, err);
+        }
+      }
+    }
+  } catch {
+    // Offline / Community fallback without plugin metadata
+  }
 
   const nav = $("sidebar-nav");
   const main = $("main-area");

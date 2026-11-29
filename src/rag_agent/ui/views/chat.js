@@ -666,7 +666,17 @@ async function sendChat(question) {
     if (finalMeta) {
       appState.threadId = finalMeta.thread_id || appState.threadId;
       const toolCount = (finalMeta.tool_calls || []).length;
-      metaEl.textContent = `Mode=${finalMeta.mode} · Tools=${toolCount} · Rerank=${Number(finalMeta.top_rerank_score || 0).toFixed(3)} · ${finalMeta.latency_s}s`;
+      const cv = finalMeta.citation_verification;
+      let citeBadgeHtml = "";
+      if (cv && cv.total_citations > 0) {
+        const ok = cv.unsupported_count === 0;
+        const badgeCls = ok ? "badge-ok" : "badge-warn";
+        const badgeTxt = ok
+          ? `✓ Verified ${cv.supported_count}/${cv.total_citations} citations`
+          : `⚠ ${cv.unsupported_count} unverified citation(s)`;
+        citeBadgeHtml = ` · <span class="badge ${badgeCls}" title="CiteFix deterministic claim verification">${esc(badgeTxt)}</span>`;
+      }
+      metaEl.innerHTML = `Mode=${esc(finalMeta.mode)} · Tools=${toolCount} · Rerank=${Number(finalMeta.top_rerank_score || 0).toFixed(3)} · ${esc(finalMeta.latency_s)}s${citeBadgeHtml}`;
       copyAnsBtn.addEventListener("click", async () => {
         await navigator.clipboard.writeText(finalMeta.answer || answerText);
         showToast("Copied answer to clipboard", "ok");

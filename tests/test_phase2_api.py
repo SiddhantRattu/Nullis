@@ -439,6 +439,45 @@ class TestPhase2Api(unittest.TestCase):
         finally:
             watcher.stop()
 
+    def test_elastic_vram_guard_and_kv_provision_endpoint(self) -> None:
+        from unittest.mock import patch
+        from rag_agent.server.hardware import resolve_safe_num_ctx
+
+        tight_gpu = {
+            "gpus": [{"name": "RTX 5060", "vram_total_gb": 7.96, "vram_free_gb": 0.9}],
+            "guidance": {"extended_context_unlocked": True, "safe_max_num_ctx": 32768},
+        }
+        ctx1, warn1 = resolve_safe_num_ctx(16384, hardware_info=tight_gpu)
+        self.assertEqual(ctx1, 8192)
+        self.assertIn("Stepped num_ctx down", warn1)
+
+        critical_gpu = {
+            "gpus": [{"name": "RTX 5060", "vram_total_gb": 7.96, "vram_free_gb": 0.45}],
+            "guidance": {"extended_context_unlocked": True, "safe_max_num_ctx": 32768},
+        }
+        ctx2, warn2 = resolve_safe_num_ctx(8192, hardware_info=critical_gpu)
+        self.assertEqual(ctx2, 4096)
+        self.assertIn("4096", warn2)
+
+        with TestClient(self.app) as client:
+            r_bad = client.post("/api/hardware/enable-kv-cache", json={"kv_cache_type": "invalid"})
+            self.assertEqual(r_bad.status_code, 400)
+
+            with patch(
+                "rag_agent.server.app.provision_ollama_kv_cache",
+                return_value={
+                    "ok": True,
+                    "kv_cache_type": "q8_0",
+                    "flash_attention": "1",
+                    "persisted_registry": True,
+                    "restart_required": True,
+                    "hardware": {"ollama_kv_cache": {"auto_tuned": True}},
+                },
+            ):
+                r_ok = client.post("/api/hardware/enable-kv-cache", json={"kv_cache_type": "q8_0"})
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertTrue(r_ok.json()["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

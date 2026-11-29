@@ -1,0 +1,38 @@
+{
+  "pillar": "frames",
+  "name": "Harvard FRAMES (Multi-Hop & Numerical)",
+  "description": "Multi-hop factual synthesis and cross-document arithmetic inspired by Harvard FRAMES.",
+  "documents": [
+    {
+      "filename": "frames_grid_memo.md",
+      "content": "# Grid Storage Deployment Report\n\nSolar Station Helios-1 stores 420 MWh across 6 battery banks. Phase 2 added Station Boreas-3 with 180 MWh capacity and connected both stations via Substation Northgate.\n\nAnnual maintenance cost per MWh at Northgate-linked stations is $14,500."
+    },
+    {
+      "filename": "frames_substation_spec.md",
+      "content": "# Substation Northgate Reliability Annex\n\nSubstation Northgate routes combined output from Helios-1 and Boreas-3 (600 MWh combined storage) with a maximum dispatch efficiency of 94.5%.\n\nEmergency failover switches transfer load in 18 milliseconds under Firmware v4.2."
+    }
+  ],
+  "questions": [
+    {
+      "id": "frames_1",
+      "question": "What is the combined storage capacity linked to Substation Northgate and its dispatch efficiency?",
+      "expected_sources": ["frames_substation_spec.md"],
+      "expected_keywords": ["600 MWh", "94.5%"],
+      "unanswerable": false
+    },
+    {
+      "id": "frames_2",
+      "question": "What firmware version governs the 18 millisecond emergency failover transfer at Substation Northgate?",
+      "expected_sources": ["frames_substation_spec.md"],
+      "expected_keywords": ["v4.2", "18 milliseconds"],
+      "unanswerable": false
+    },
+    {
+      "id": "frames_3",
+      "question": "What is the wind turbine blade vendor used at Station Helios-1?",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "unanswerable": true
+    }
+  ]
+}

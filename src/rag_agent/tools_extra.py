@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import atexit
 import html
 import re
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import unicodedata
 from typing import Any
 
 import httpx
@@ -43,11 +46,32 @@ FORBIDDEN_CALLS = {
     "delattr",
 }
 
+FORBIDDEN_ATTRS = {
+    "tb_frame",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_back",
+    "f_code",
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "func_globals",
+    "func_code",
+    "co_consts",
+    "mro",
+    "subclasses",
+}
 
-def validate_python_ast(code: str) -> None:
-    """Validate Python code statically before running in an isolated subprocess."""
+
+def validate_python_ast(code: str) -> str:
+    """Normalize NFKC homoglyphs and statically validate Python code before sandbox execution."""
+    norm_code = unicodedata.normalize("NFKC", code or "")
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(norm_code)
     except SyntaxError as exc:
         raise ValueError(f"Syntax error in Python code: {exc}") from exc
 
@@ -65,16 +89,128 @@ def validate_python_ast(code: str) -> None:
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
                 raise ValueError(f"Call to '{node.func.id}()' is not allowed in sandbox.")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__"):
-                raise ValueError(f"Access to dunder attribute '{node.attr}' is blocked.")
+            attr_norm = unicodedata.normalize("NFKC", node.attr)
+            if attr_norm.startswith("__") or attr_norm in FORBIDDEN_ATTRS:
+                raise ValueError(f"Access to attribute '{node.attr}' is blocked.")
+        elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
+            raise ValueError(f"Statement '{type(node).__name__}' is not allowed in sandbox.")
+    return norm_code
+
+
+_MONTY_UNSUPPORTED_IMPORTS = {
+    "statistics",
+    "json",
+    "csv",
+    "re",
+    "datetime",
+    "decimal",
+    "fractions",
+    "itertools",
+    "collections",
+    "numpy",
+}
+_MONTY_LOCK = threading.Lock()
+_MONTY_POOL: Any | None = None
+_MONTY_POOL_TIMEOUT: float | None = None
+
+
+def _shutdown_monty_pool() -> None:
+    global _MONTY_POOL, _MONTY_POOL_TIMEOUT
+    if _MONTY_POOL is not None:
+        try:
+            _MONTY_POOL.__exit__(None, None, None)
+        except Exception:
+            pass
+        _MONTY_POOL = None
+        _MONTY_POOL_TIMEOUT = None
+
+
+atexit.register(_shutdown_monty_pool)
+
+
+def _needs_subprocess_modules(norm_code: str) -> bool:
+    """Return True if snippet references numpy/stdlib modules needing isolated python -I."""
+    tree = ast.parse(norm_code)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in _MONTY_UNSUPPORTED_IMPORTS:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _MONTY_UNSUPPORTED_IMPORTS:
+                return True
+        elif isinstance(node, ast.Name) and node.id in {"np", "numpy", "statistics", "math"}:
+            # math is available in Monty too, but pre-imported np/statistics aliases need python -I
+            if node.id != "math":
+                return True
+    return False
+
+
+def _run_with_monty(norm_code: str, timeout_s: float) -> dict[str, Any] | None:
+    """Execute pure-Python calculation in Pydantic Monty Rust sandbox; return None on fallback."""
+    global _MONTY_POOL, _MONTY_POOL_TIMEOUT
+    try:
+        import pydantic_monty as pm
+    except ImportError:
+        return None
+
+    req_timeout = float(timeout_s)
+    with _MONTY_LOCK:
+        try:
+            if _MONTY_POOL is None or _MONTY_POOL_TIMEOUT != req_timeout:
+                _shutdown_monty_pool()
+                pool = pm.Monty(request_timeout=req_timeout)
+                pool.__enter__()
+                _MONTY_POOL = pool
+                _MONTY_POOL_TIMEOUT = req_timeout
+            col = pm.CollectString(max_bytes=4096)
+            with _MONTY_POOL.checkout() as sess:
+                result = sess.feed_run(norm_code, print_callback=col, skip_type_check=True)
+            stdout = col.output.strip()
+            if not stdout and result is not None:
+                stdout = repr(result)
+            return {
+                "ok": True,
+                "stdout": stdout[:4000],
+                "stderr": "",
+                "error": "",
+                "sandbox": "monty",
+            }
+        except pm.MontySyntaxError:
+            return None
+        except pm.MontyError as exc:
+            err_str = str(exc)
+            # Fall back to isolated python -I only if Monty lacks a safe stdlib feature
+            if "ModuleNotFoundError" in err_str or "NotImplemented" in err_str:
+                return None
+            if "timeout" in err_str.lower():
+                _shutdown_monty_pool()
+                err_str = f"Execution timed out after {req_timeout}s ({err_str})"
+            return {
+                "ok": False,
+                "stdout": "",
+                "stderr": err_str[:2000],
+                "error": err_str[:2000],
+                "sandbox": "monty",
+            }
+        except Exception:
+            _shutdown_monty_pool()
+            return None
 
 
 def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
-    """Execute validated calculation/analysis Python in an isolated child process."""
+    """Execute validated calculation/analysis Python via Pydantic Monty or isolated python -I."""
     try:
-        validate_python_ast(code)
+        norm_code = validate_python_ast(code)
     except ValueError as exc:
-        return {"ok": False, "stdout": "", "stderr": "", "error": str(exc)}
+        return {"ok": False, "stdout": "", "stderr": "", "error": str(exc), "sandbox": "ast"}
+
+    if not _needs_subprocess_modules(norm_code):
+        monty_res = _run_with_monty(norm_code, timeout_s=timeout_s)
+        if monty_res is not None:
+            return monty_res
+
+    code = norm_code
 
     wrapper = textwrap.dedent(
         """
@@ -133,6 +269,7 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
                 "stdout": stdout.strip(),
                 "stderr": stderr.strip(),
                 "error": stderr.strip() if proc.returncode != 0 else "",
+                "sandbox": "subprocess",
             }
         except subprocess.TimeoutExpired:
             return {

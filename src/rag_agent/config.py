@@ -4,11 +4,44 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rag_agent.settings import SETTINGS_COERCERS, default_config_path, load_user_settings
+
+
+def is_packaged_windows_app() -> bool:
+    """Return True when running from an MSIX / WindowsApps or frozen packaged executable."""
+    if os.getenv("NULLIS_PACKAGED", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if os.name != "nt":
+        return False
+    exe_low = str(sys.executable or "").lower()
+    return "windowsapps" in exe_low or bool(getattr(sys, "frozen", False))
+
+
+def default_data_root() -> Path:
+    """Return writable data root (`%LOCALAPPDATA%\\Nullis` when packaged, `.` otherwise)."""
+    if is_packaged_windows_app():
+        base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Nullis"
+    return Path(".")
+
+
+def _default_index_dir() -> Path:
+    env_val = os.getenv("RAG_INDEX_DIR")
+    if env_val:
+        return Path(env_val)
+    return default_data_root() / "index"
+
+
+def _default_logs_dir() -> Path:
+    env_val = os.getenv("RAG_LOGS_DIR")
+    if env_val:
+        return Path(env_val)
+    return default_data_root() / "logs"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -162,12 +195,8 @@ class RagConfig:
     max_agent_steps: int = field(
         default_factory=lambda: int(os.getenv("RAG_MAX_AGENT_STEPS", "4"))
     )
-    index_dir: Path = field(
-        default_factory=lambda: Path(os.getenv("RAG_INDEX_DIR", "index"))
-    )
-    logs_dir: Path = field(
-        default_factory=lambda: Path(os.getenv("RAG_LOGS_DIR", "logs"))
-    )
+    index_dir: Path = field(default_factory=_default_index_dir)
+    logs_dir: Path = field(default_factory=_default_logs_dir)
     config_file: Path = field(default_factory=default_config_path)
 
     @classmethod

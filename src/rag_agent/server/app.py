@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from rag_agent import __version__, win_integration
 from rag_agent.agent import serialize_sources
+from rag_agent.citefix import verify_citations
 from rag_agent.embeddings import ONNX_EMBED_PRESETS
 from rag_agent.enterprise import (
     export_audit_log_report,
@@ -24,14 +25,25 @@ from rag_agent.enterprise import (
     list_templates,
     verify_license_key,
 )
-from rag_agent.eval import run_evaluation
+from rag_agent.eval import (
+    list_pillar_benchmarks,
+    run_evaluation,
+    run_four_pillar_benchmark,
+)
 from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
 from rag_agent.ingestion import SUPPORTED_EXTENSIONS, sync_paths
-from rag_agent.plugins import ProFeatureRequiredError, is_pro_plugin_installed
+from rag_agent.plugins import (
+    ProFeatureRequiredError,
+    get_active_policy_overrides,
+    get_plugin_ui_modules,
+    is_pro_plugin_installed,
+    register_plugin_routes,
+    run_before_export,
+)
 from rag_agent.providers import create_provider
-from rag_agent.server.hardware import inspect_hardware
+from rag_agent.server.hardware import inspect_hardware, provision_ollama_kv_cache
 from rag_agent.server.runtime import ServerRuntime
 from rag_agent.server.watcher import FolderWatcherManager
 from rag_agent.settings import (
@@ -148,6 +160,10 @@ class EvalRequest(BaseModel):
     think: bool | None = None
 
 
+class KVCacheProvisionRequest(BaseModel):
+    kv_cache_type: str = "q8_0"
+
+
 class PullModelRequest(BaseModel):
     model: str
 
@@ -163,6 +179,16 @@ class TemplateActivateRequest(BaseModel):
 
 class LicenseActivateRequest(BaseModel):
     license_key: str = ""
+
+
+class CiteVerifyRequest(BaseModel):
+    answer: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PillarEvalRequest(BaseModel):
+    pillars: list[str] | None = None
+    compare_baseline: bool = False
 
 
 def _model_present(target: str, available: list[str]) -> bool:
@@ -198,6 +224,7 @@ def _sse_frame(event: str, data: dict[str, Any]) -> str:
 def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
     cfg = runtime.load_config()
     persisted = load_user_settings(cfg.config_file)
+    policy = get_active_policy_overrides(cfg)
     effective: dict[str, Any] = {}
     for key in SETTINGS_KEYS:
         val = getattr(cfg, key)
@@ -209,6 +236,9 @@ def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
         "config_file": str(cfg.config_file),
         "effective": effective,
         "persisted_keys": sorted(persisted.keys()),
+        "policy_locked_keys": sorted(policy["locked_settings"].keys()),
+        "policy_allowed_models": list(policy["allowed_models"]),
+        "policy_source": policy["source"],
     }
 
 
@@ -301,6 +331,7 @@ def create_app(
             doc_count = len(store.list_documents())
             chunk_count = store.total_chunks()
             vector_backend = store.vector_backend
+            lexical_backend = store.lexical_backend
         finally:
             store.close()
         return {
@@ -318,12 +349,31 @@ def create_app(
             "doc_count": doc_count,
             "chunk_count": chunk_count,
             "vector_backend": vector_backend,
+            "lexical_backend": lexical_backend,
             "watcher_active": watcher.status()["active"],
         }
 
     @app.get("/api/hardware")
     def hardware() -> dict[str, Any]:
         return inspect_hardware()
+
+    @app.post("/api/hardware/enable-kv-cache")
+    def enable_kv_cache_endpoint(req: KVCacheProvisionRequest) -> dict[str, Any]:
+        try:
+            res = provision_ollama_kv_cache(req.kv_cache_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _record_audit("kv_cache_provision", details={"kv_cache_type": res["kv_cache_type"]})
+        return res
+
+    @app.get("/api/plugins")
+    def plugin_capabilities() -> dict[str, Any]:
+        cfg = rt.load_config()
+        return {
+            "pro_installed": is_pro_plugin_installed(),
+            "ui_modules": get_plugin_ui_modules(),
+            "policy": get_active_policy_overrides(cfg),
+        }
 
     @app.get("/api/onboarding")
     def onboarding_status() -> dict[str, Any]:
@@ -502,7 +552,22 @@ def create_app(
 
     @app.patch("/api/settings")
     def patch_settings(updates: dict[str, Any]) -> dict[str, Any]:
-        cfg_path = rt.load_config().config_file
+        cfg = rt.load_config()
+        cfg_path = cfg.config_file
+        policy = get_active_policy_overrides(cfg)
+        locked = policy["locked_settings"]
+        allowed_models = policy["allowed_models"]
+        for key, val in updates.items():
+            if key in locked and val != locked[key]:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Setting '{key}' is locked by IT policy.",
+                )
+            if key == "llm_model" and allowed_models and str(val) not in allowed_models:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Model '{val}' is not permitted by IT policy allowed_models.",
+                )
         for key, val in updates.items():
             try:
                 set_user_setting(key, val, path=cfg_path)
@@ -945,6 +1010,11 @@ def create_app(
                 req.question, history=req.history, assistant_mode=a_mode
             )
             sources = serialize_sources(res.retrieved_chunks)
+            cite_check = (
+                verify_citations(res.answer, sources, reranker=rt.get_reranker(cfg))
+                if sources
+                else None
+            )
             saved_msg = chat_store.add_message(
                 thread_id,
                 "assistant",
@@ -982,6 +1052,7 @@ def create_app(
                 "top_rerank_score": round(res.top_rerank_score, 4),
                 "latency_s": round(res.latency_s, 3),
                 "sources": sources,
+                "citation_verification": cite_check,
             }
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1034,6 +1105,13 @@ def create_app(
                     if ev_type == "done":
                         res = ev["result"]
                         sources = serialize_sources(res.retrieved_chunks)
+                        cite_check = (
+                            verify_citations(
+                                res.answer, sources, reranker=rt.get_reranker(cfg)
+                            )
+                            if sources
+                            else None
+                        )
                         saved_msg = chat_store.add_message(
                             thread_id,
                             "assistant",
@@ -1059,6 +1137,7 @@ def create_app(
                             "tool_calls": res.tool_calls,
                             "top_rerank_score": round(res.top_rerank_score, 4),
                             "latency_s": round(res.latency_s, 3),
+                            "citation_verification": cite_check,
                         }
                         yield _sse_frame("done", payload)
                         _record_audit(
@@ -1181,26 +1260,62 @@ def create_app(
             chat_store.close()
 
         slug = f"research_{thread_id}"
+        try:
+            hooked = run_before_export(
+                {
+                    "thread": thread,
+                    "format": fmt,
+                    "bookmarked_only": bookmarked_only,
+                    "compliance_banner": None,
+                    "compliance_footer": None,
+                },
+                {
+                    "workspace": thread.get("workspace", cfg.active_workspace),
+                    "license_key": cfg.license_key,
+                    "model": cfg.llm_model,
+                },
+            )
+        except ProFeatureRequiredError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        export_thread_data = hooked.get("thread", thread)
+        banner = hooked.get("compliance_banner")
+        footer = hooked.get("compliance_footer")
         _record_audit(
             "export",
             workspace=thread.get("workspace", cfg.active_workspace),
             details={"thread_id": thread_id, "format": fmt, "bookmarked_only": bookmarked_only},
         )
         if fmt == "md":
-            content = export_thread_markdown(thread, bookmarked_only=bookmarked_only)
+            content = export_thread_markdown(
+                export_thread_data,
+                bookmarked_only=bookmarked_only,
+                compliance_banner=banner,
+                compliance_footer=footer,
+            )
             return Response(
                 content=content.encode("utf-8"),
                 media_type="text/markdown; charset=utf-8",
                 headers={"Content-Disposition": f'attachment; filename="{slug}.md"'},
             )
         if fmt == "docx":
-            data = export_thread_docx(thread, bookmarked_only=bookmarked_only)
+            data = export_thread_docx(
+                export_thread_data,
+                bookmarked_only=bookmarked_only,
+                compliance_banner=banner,
+                compliance_footer=footer,
+            )
             return Response(
                 content=data,
                 media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 headers={"Content-Disposition": f'attachment; filename="{slug}.docx"'},
             )
-        data = export_thread_pdf(thread, bookmarked_only=bookmarked_only)
+        data = export_thread_pdf(
+            export_thread_data,
+            bookmarked_only=bookmarked_only,
+            compliance_banner=banner,
+            compliance_footer=footer,
+        )
         return Response(
             content=data,
             media_type="application/pdf",
@@ -1348,6 +1463,11 @@ def create_app(
 
     # ---- Evaluation ----
 
+    @app.post("/api/citations/verify")
+    def verify_citations_endpoint(req: CiteVerifyRequest) -> dict[str, Any]:
+        cfg = rt.load_config()
+        return verify_citations(req.answer, req.sources, reranker=rt.get_reranker(cfg))
+
     @app.get("/api/eval/sets")
     def list_eval_sets() -> dict[str, Any]:
         eval_dir = Path("eval")
@@ -1395,6 +1515,21 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         finally:
             store.close()
+
+    @app.get("/api/eval/pillars")
+    def eval_list_pillars() -> dict[str, Any]:
+        return {"pillars": list_pillar_benchmarks()}
+
+    @app.post("/api/eval/pillars/run")
+    def eval_run_pillars(req: PillarEvalRequest) -> dict[str, Any]:
+        try:
+            return run_four_pillar_benchmark(
+                rt,
+                pillars=req.pillars,
+                compare_baseline=req.compare_baseline,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---- Phase 9: Updates, Windows Shell Integration, Templates, Audit & License ----
 
@@ -1541,4 +1676,5 @@ def create_app(
         status_info["has_key"] = bool(raw_key)
         return status_info
 
+    app.state.plugin_routes = register_plugin_routes(app, rt)
     return app

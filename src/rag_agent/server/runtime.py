@@ -13,6 +13,7 @@ from rag_agent.embeddings import create_embedder
 from rag_agent.enterprise import AuditLog
 from rag_agent.ingestion import SyncResult, sync_paths
 from rag_agent.memory import MemoryStore
+from rag_agent.plugins import apply_policy_overrides
 from rag_agent.providers import create_provider
 from rag_agent.providers.base import LLMProvider
 from rag_agent.reranker import HfReranker
@@ -49,6 +50,7 @@ class ServerRuntime:
 
     def load_config(self, **overrides: Any) -> RagConfig:
         cfg = RagConfig.load(config_path=self.config_path, **overrides)
+        apply_policy_overrides(cfg)
         cfg.ensure_dirs()
         return cfg
 

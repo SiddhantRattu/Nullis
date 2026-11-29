@@ -42,8 +42,15 @@ class HybridStore:
 
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
         self._vec_enabled = self._try_load_sqlite_vec()
         self.vector_backend = "sqlite-vec" if self._vec_enabled else "numpy"
+        self._fts5_enabled = False
+        self.lexical_backend = "bm25"
         self._init_schema()
 
         self._embeddings: np.ndarray | None = None
@@ -92,6 +99,18 @@ class HybridStore:
             );
             """
         )
+        try:
+            self.conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
+                USING fts5(contextual_text, tokenize="unicode61 tokenchars '-_.'")
+                """
+            )
+            self._fts5_enabled = True
+            self.lexical_backend = "fts5"
+        except Exception:
+            self._fts5_enabled = False
+            self.lexical_backend = "bm25"
         self.conn.commit()
 
     def close(self) -> None:
@@ -129,7 +148,8 @@ class HybridStore:
                 "SELECT length(embedding) AS nbytes FROM vec_chunks LIMIT 1"
             ).fetchone()
             if row and row["nbytes"]:
-                dim = int(row["nbytes"]) // 4
+                nbytes = int(row["nbytes"])
+                dim = nbytes if self._vec_storage_mode() == "int8" else (nbytes // 4)
         if dim is None:
             emb = self._load_embeddings()
             if emb.ndim == 2 and emb.shape[0] > 0:
@@ -165,6 +185,8 @@ class HybridStore:
         with self.conn:
             if self._vec_enabled:
                 self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+            if self._fts5_enabled:
+                self.conn.execute("DELETE FROM chunks_fts")
             self.conn.execute("DELETE FROM chunks")
             self.conn.execute("DELETE FROM document_pages")
             self.conn.execute("DELETE FROM documents")
@@ -196,12 +218,24 @@ class HybridStore:
         ).fetchone()
         return row is not None
 
+    def _vec_storage_mode(self) -> str:
+        """Inspect vec_chunks DDL and return 'int8' or legacy 'float32'."""
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_chunks'"
+        ).fetchone()
+        ddl = str(row["sql"]).lower() if row and row["sql"] else ""
+        if "int8[" in ddl:
+            return "int8"
+        if "float[" in ddl:
+            return "float32"
+        return "int8"
+
     def _ensure_vec_table(self, dim: int) -> None:
         if not self._vec_enabled or dim <= 0 or self._has_vec_table():
             return
         self.conn.execute(
             f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
-            f"row_idx INTEGER PRIMARY KEY, embedding float[{int(dim)}] distance_metric=cosine)"
+            f"row_idx INTEGER PRIMARY KEY, embedding int8[{int(dim)}] distance_metric=cosine)"
         )
 
     @staticmethod
@@ -214,8 +248,38 @@ class HybridStore:
             arr = arr / norm
         return np.asarray(arr, dtype="<f4").tobytes()
 
+    @staticmethod
+    def _serialize_vec_int8(vec: np.ndarray) -> bytes:
+        arr = np.asarray(vec, dtype=np.float32)
+        if arr.ndim != 1:
+            arr = arr.reshape(-1)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0.0:
+            arr = arr / norm
+        return np.clip(np.round(arr * 127.0), -127, 127).astype(np.int8).tobytes()
+
+    @staticmethod
+    def _decode_vec_blob(blob: bytes, mode: str) -> np.ndarray:
+        if mode == "int8":
+            return (np.frombuffer(blob, dtype=np.int8).astype(np.float32) / 127.0).copy()
+        return np.frombuffer(blob, dtype="<f4").copy()
+
+    def _ensure_fts_synced(self) -> None:
+        if not self._fts5_enabled:
+            return
+        c_row = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+        if not c_row or int(c_row[0]) == 0:
+            return
+        f_row = self.conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()
+        if f_row and int(f_row[0]) == 0:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO chunks_fts(rowid, contextual_text) "
+                    "SELECT row_idx, contextual_text FROM chunks"
+                )
+
     def _ensure_vec_migrated(self) -> None:
-        """Backfill legacy embeddings.npy into sqlite-vec vec_chunks inside store.db."""
+        """Backfill legacy embeddings.npy into int8 sqlite-vec vec_chunks inside store.db."""
         if not self._vec_enabled or self._has_vec_table() or not self.emb_path.exists():
             return
         embs = self._load_embeddings()
@@ -229,9 +293,9 @@ class HybridStore:
         dim = int(embs.shape[1])
         with self.conn:
             self._ensure_vec_table(dim)
-            payload = [(idx, self._serialize_vec(embs[idx])) for idx in row_indices]
+            payload = [(idx, self._serialize_vec_int8(embs[idx])) for idx in row_indices]
             self.conn.executemany(
-                "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
+                "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, vec_int8(?))",
                 payload,
             )
             if self.get_meta("embed_dim") is None:
@@ -279,6 +343,7 @@ class HybridStore:
         vec_by_row: dict[int, np.ndarray] = {}
         row_indices = [int(r["row_idx"]) for r in rows]
         if self._vec_enabled and self._has_vec_table():
+            mode = self._vec_storage_mode()
             placeholders = ",".join("?" for _ in row_indices)
             vrows = self.conn.execute(
                 f"SELECT row_idx, embedding FROM vec_chunks WHERE row_idx IN ({placeholders})",
@@ -287,9 +352,7 @@ class HybridStore:
             for vr in vrows:
                 blob = vr["embedding"]
                 if blob:
-                    vec_by_row[int(vr["row_idx"])] = np.frombuffer(
-                        blob, dtype="<f4"
-                    ).copy()
+                    vec_by_row[int(vr["row_idx"])] = self._decode_vec_blob(blob, mode)
         else:
             embs = self._load_embeddings()
             if embs.ndim == 2 and embs.shape[0] > 0:
@@ -344,11 +407,12 @@ class HybridStore:
         if self._embeddings is not None:
             return self._embeddings
         if self._vec_enabled and self._has_vec_table():
+            mode = self._vec_storage_mode()
             rows = self.conn.execute(
                 "SELECT embedding FROM vec_chunks ORDER BY row_idx ASC"
             ).fetchall()
             if rows:
-                vecs = [np.frombuffer(r["embedding"], dtype="<f4").copy() for r in rows]
+                vecs = [self._decode_vec_blob(r["embedding"], mode) for r in rows]
                 self._embeddings = np.vstack(vecs).astype(np.float32, copy=False)
                 return self._embeddings
         if self.emb_path.exists():
@@ -419,6 +483,8 @@ class HybridStore:
             kept_emb = np.zeros((0, 0), dtype=np.float32)
 
         self.conn.execute("DELETE FROM chunks")
+        if self._fts5_enabled:
+            self.conn.execute("DELETE FROM chunks_fts")
         for new_idx, r in enumerate(kept_rows):
             self.conn.execute(
                 """
@@ -437,6 +503,11 @@ class HybridStore:
                     r["contextual_text"],
                 ),
             )
+            if self._fts5_enabled:
+                self.conn.execute(
+                    "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
+                    (new_idx, r["contextual_text"]),
+                )
         return kept_emb
 
     def delete_documents(self, doc_ids: list[str]) -> int:
@@ -460,16 +531,20 @@ class HybridStore:
         del_placeholders = ",".join("?" for _ in found_ids)
         if self._vec_enabled:
             with self.conn:
-                if self._has_vec_table():
-                    old_rows = self.conn.execute(
-                        f"SELECT row_idx FROM chunks WHERE doc_id IN ({del_placeholders})",
-                        tuple(found_ids),
-                    ).fetchall()
-                    if old_rows:
-                        self.conn.executemany(
-                            "DELETE FROM vec_chunks WHERE row_idx = ?",
-                            [(int(r["row_idx"]),) for r in old_rows],
-                        )
+                old_rows = self.conn.execute(
+                    f"SELECT row_idx FROM chunks WHERE doc_id IN ({del_placeholders})",
+                    tuple(found_ids),
+                ).fetchall()
+                if old_rows and self._has_vec_table():
+                    self.conn.executemany(
+                        "DELETE FROM vec_chunks WHERE row_idx = ?",
+                        [(int(r["row_idx"]),) for r in old_rows],
+                    )
+                if old_rows and self._fts5_enabled:
+                    self.conn.executemany(
+                        "DELETE FROM chunks_fts WHERE rowid = ?",
+                        [(int(r["row_idx"]),) for r in old_rows],
+                    )
                 self.conn.execute(
                     f"DELETE FROM chunks WHERE doc_id IN ({del_placeholders})",
                     tuple(found_ids),
@@ -537,6 +612,11 @@ class HybridStore:
                             "DELETE FROM vec_chunks WHERE row_idx = ?",
                             [(int(r["row_idx"]),) for r in old_rows],
                         )
+                    if self._fts5_enabled:
+                        self.conn.executemany(
+                            "DELETE FROM chunks_fts WHERE rowid = ?",
+                            [(int(r["row_idx"]),) for r in old_rows],
+                        )
                     self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (meta.doc_id,))
 
                 row = self.conn.execute(
@@ -562,17 +642,33 @@ class HybridStore:
                             chunk.contextual_text,
                         ),
                     )
+                if self._fts5_enabled and chunks:
+                    self.conn.executemany(
+                        "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
+                        [(base_idx + offset, c.contextual_text) for offset, c in enumerate(chunks)],
+                    )
 
                 if dim > 0 and chunks:
                     self._ensure_vec_table(dim)
-                    vec_rows = [
-                        (base_idx + offset, self._serialize_vec(embeddings[offset]))
-                        for offset in range(len(chunks))
-                    ]
-                    self.conn.executemany(
-                        "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
-                        vec_rows,
-                    )
+                    vec_mode = self._vec_storage_mode()
+                    if vec_mode == "int8":
+                        vec_rows = [
+                            (base_idx + offset, self._serialize_vec_int8(embeddings[offset]))
+                            for offset in range(len(chunks))
+                        ]
+                        self.conn.executemany(
+                            "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, vec_int8(?))",
+                            vec_rows,
+                        )
+                    else:
+                        vec_rows = [
+                            (base_idx + offset, self._serialize_vec(embeddings[offset]))
+                            for offset in range(len(chunks))
+                        ]
+                        self.conn.executemany(
+                            "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
+                            vec_rows,
+                        )
 
                 self.conn.execute(
                     """
@@ -647,6 +743,11 @@ class HybridStore:
                         chunk.contextual_text,
                     ),
                 )
+            if self._fts5_enabled and chunks:
+                self.conn.executemany(
+                    "INSERT INTO chunks_fts (rowid, contextual_text) VALUES (?, ?)",
+                    [(base_idx + offset, c.contextual_text) for offset, c in enumerate(chunks)],
+                )
 
             self.conn.execute(
                 """
@@ -709,17 +810,31 @@ class HybridStore:
             if total == 0:
                 return []
             k = min(int(top_k), total)
-            q_bytes = self._serialize_vec(query_vec)
-            rows = self.conn.execute(
-                """
-                SELECT row_idx, distance
-                FROM vec_chunks
-                WHERE embedding MATCH ?
-                  AND k = ?
-                ORDER BY distance ASC
-                """,
-                (q_bytes, k),
-            ).fetchall()
+            vec_mode = self._vec_storage_mode()
+            if vec_mode == "int8":
+                q_bytes = self._serialize_vec_int8(query_vec)
+                rows = self.conn.execute(
+                    """
+                    SELECT row_idx, distance
+                    FROM vec_chunks
+                    WHERE embedding MATCH vec_int8(?)
+                      AND k = ?
+                    ORDER BY distance ASC
+                    """,
+                    (q_bytes, k),
+                ).fetchall()
+            else:
+                q_bytes = self._serialize_vec(query_vec)
+                rows = self.conn.execute(
+                    """
+                    SELECT row_idx, distance
+                    FROM vec_chunks
+                    WHERE embedding MATCH ?
+                      AND k = ?
+                    ORDER BY distance ASC
+                    """,
+                    (q_bytes, k),
+                ).fetchall()
             results: list[dict[str, Any]] = []
             for rank, row in enumerate(rows, start=1):
                 chunk = self._get_chunk_by_row(int(row["row_idx"]))
@@ -753,7 +868,36 @@ class HybridStore:
         return results
 
     def bm25_search(self, query: str, top_k: int) -> list[dict[str, Any]]:
-        """Keyword BM25 search over tokenized contextual chunks."""
+        """Keyword BM25 search via disk-backed SQLite FTS5 (fallback to BM25Okapi)."""
+        if top_k <= 0:
+            return []
+
+        if self._fts5_enabled:
+            self._ensure_fts_synced()
+            terms = list(dict.fromkeys(_TOKEN_RE.findall(query.lower()) + tokenize(query)))
+            if not terms:
+                return []
+            match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+            rows = self.conn.execute(
+                """
+                SELECT rowid AS row_idx, bm25(chunks_fts) AS rank_score
+                FROM chunks_fts
+                WHERE chunks_fts MATCH ?
+                ORDER BY rank_score ASC
+                LIMIT ?
+                """,
+                (match_expr, int(top_k)),
+            ).fetchall()
+            results: list[dict[str, Any]] = []
+            for rank, row in enumerate(rows, start=1):
+                chunk = self._get_chunk_by_row(int(row["row_idx"]))
+                if chunk is None:
+                    continue
+                chunk["bm25_score"] = max(1e-6, -float(row["rank_score"]))
+                chunk["bm25_rank"] = rank
+                results.append(chunk)
+            return results
+
         self._ensure_bm25()
         if self._bm25 is None or top_k <= 0:
             return []

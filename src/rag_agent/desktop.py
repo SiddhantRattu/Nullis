@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import tempfile
 import threading
@@ -147,6 +148,22 @@ class _BackgroundServer:
         self._thread.join(timeout=5.0)
 
 
+def ensure_windowless_stdio() -> None:
+    """Bind missing stdout/stderr streams when launched via pythonw.exe on Windows."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_dir = Path("logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = open(log_dir / "desktop.log", "a", encoding="utf-8", errors="replace")
+    except Exception:
+        stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def _server_already_healthy(host: str, port: int) -> bool:
     try:
         with httpx.Client(timeout=1.0) as client:
@@ -164,6 +181,7 @@ def run_desktop_app(
     browser_only: bool = False,
 ) -> None:
     """Launch the FastAPI backend, system tray icon, and native desktop window."""
+    ensure_windowless_stdio()
     _apply_windows_app_id()
     app_icon = resolve_app_icon_path()
 

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.table import Table
 
-from rag_agent.agent import RagAgent
+from rag_agent.agent import RagAgent, serialize_sources
+from rag_agent.citefix import verify_citations
+from rag_agent.config import RagConfig, is_packaged_windows_app
+from rag_agent.ingestion import sync_paths
+from rag_agent.store import HybridStore
 
 _REFUSAL_MARKERS = (
     "not found",
@@ -70,6 +75,25 @@ def _retrieval_hit(
     return found_all, mrr
 
 
+def classify_rag_error(
+    retrieval_hit: bool,
+    kw_in_context: float,
+    rag_pass: bool,
+    unanswerable: bool,
+    citation_check: dict[str, Any] | None = None,
+) -> str:
+    """Classify outcome into 3 failure tiers: retrieval_error, reasoning_error, hallucination."""
+    if rag_pass:
+        return "pass"
+    if unanswerable:
+        return "hallucination"
+    if not retrieval_hit or kw_in_context < 0.5:
+        return "retrieval_error"
+    if citation_check and int(citation_check.get("unsupported_count", 0)) > 0:
+        return "hallucination"
+    return "reasoning_error"
+
+
 def run_evaluation(
     agent: RagAgent,
     eval_file: Path | None = None,
@@ -99,6 +123,8 @@ def run_evaluation(
         expected_keywords = item.get("expected_keywords", [])
         unanswerable = bool(item.get("unanswerable", False))
 
+        retrieval_hit_ok = True
+        kw_in_ctx_val = 1.0
         if not unanswerable:
             q_vec = agent.embedder.embed_query(question)
             dense_top = agent.store.dense_search(q_vec, cfg.final_top_k)
@@ -127,6 +153,8 @@ def run_evaluation(
             # Keyword presence in reranked top-k context
             joined_rerank = "\n".join(c["text"] for c in reranked_top)
             kw_in_context = _keyword_coverage(joined_rerank, expected_keywords)
+            retrieval_hit_ok = bool(r_hit)
+            kw_in_ctx_val = float(kw_in_context)
 
             retrieval_rows.append(
                 {
@@ -156,6 +184,15 @@ def run_evaluation(
                 baseline_kw = _keyword_coverage(baseline_ans, expected_keywords)
 
         rag_res = agent.ask(question, log_trace=True)
+        cite_check = (
+            verify_citations(
+                rag_res.answer,
+                serialize_sources(rag_res.retrieved_chunks),
+                reranker=agent.reranker,
+            )
+            if rag_res.retrieved_chunks
+            else {"total_citations": 0, "supported_count": 0, "unsupported_count": 0, "support_rate": 1.0, "claims": []}
+        )
         if unanswerable:
             rag_pass = _is_refusal(rag_res.answer)
             rag_kw = 1.0 if rag_pass else 0.0
@@ -165,12 +202,18 @@ def run_evaluation(
             rag_cited = _has_citation(rag_res.answer, expected_sources)
             rag_pass = rag_kw >= 0.75 and rag_cited
 
+        err_type = classify_rag_error(
+            retrieval_hit_ok, kw_in_ctx_val, rag_pass, unanswerable, cite_check
+        )
+
         qa_rows.append(
             {
                 "id": qid,
                 "question": question,
                 "unanswerable": unanswerable,
                 "rag_pass": rag_pass,
+                "error_type": err_type,
+                "citation_support_rate": cite_check["support_rate"],
                 "rag_kw_score": rag_kw,
                 "rag_cited": rag_cited,
                 "rag_steps": len(rag_res.tool_calls),
@@ -315,11 +358,26 @@ def run_evaluation(
                 if (compare_baseline and ans_rows)
                 else None
             ),
+            "citation_support_rate": (
+                round(sum(r["citation_support_rate"] for r in ans_rows) / len(ans_rows), 4)
+                if ans_rows
+                else 1.0
+            ),
+            "error_breakdown": {
+                "pass": sum(1 for r in qa_rows if r["error_type"] == "pass"),
+                "retrieval_error": sum(1 for r in qa_rows if r["error_type"] == "retrieval_error"),
+                "reasoning_error": sum(1 for r in qa_rows if r["error_type"] == "reasoning_error"),
+                "hallucination": sum(1 for r in qa_rows if r["error_type"] == "hallucination"),
+            },
         },
         "details": qa_rows,
     }
 
-    out_path = Path("eval/results_latest.json")
+    out_path = (
+        (cfg.logs_dir / "results_latest.json")
+        if is_packaged_windows_app()
+        else Path("eval/results_latest.json")
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     console.print(
@@ -327,3 +385,131 @@ def run_evaluation(
         f"| Saved full report to [cyan]{out_path}[/cyan]"
     )
     return summary
+
+
+def list_pillar_benchmarks(pillars_dir: Path | None = None) -> list[dict[str, Any]]:
+    """List available 4-pillar public benchmark datasets under eval/pillars."""
+    root = Path(pillars_dir) if pillars_dir is not None else Path("eval/pillars")
+    if not root.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in sorted(root.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        items.append(
+            {
+                "pillar": data.get("pillar", path.stem),
+                "name": data.get("name", path.stem),
+                "description": data.get("description", ""),
+                "doc_count": len(data.get("documents") or []),
+                "question_count": len(data.get("questions") or []),
+                "path": str(path),
+            }
+        )
+    return items
+
+
+def run_four_pillar_benchmark(
+    runtime: Any,
+    *,
+    pillars: list[str] | None = None,
+    compare_baseline: bool = False,
+    pillars_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run all selected public benchmark pillars in isolated temporary workspaces."""
+    available = list_pillar_benchmarks(pillars_dir=pillars_dir)
+    if pillars:
+        wanted = {p.strip().lower() for p in pillars if p.strip()}
+        available = [item for item in available if str(item["pillar"]).lower() in wanted]
+    if not available:
+        raise ValueError("No matching pillar benchmark datasets found.")
+
+    base_cfg = runtime.load_config()
+    embedder = runtime.create_embedder(base_cfg)
+    reranker = runtime.get_reranker(base_cfg)
+    provider = runtime.create_provider(base_cfg)
+
+    results: list[dict[str, Any]] = []
+    agg_errors = {"pass": 0, "retrieval_error": 0, "reasoning_error": 0, "hallucination": 0}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        for meta in available:
+            data = json.loads(Path(meta["path"]).read_text(encoding="utf-8"))
+            pid = str(meta["pillar"])
+            docs_dir = tmp_root / pid / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            doc_paths: list[Path] = []
+            for d in data.get("documents") or []:
+                fpath = docs_dir / str(d["filename"])
+                fpath.write_text(str(d["content"]), encoding="utf-8")
+                doc_paths.append(fpath)
+
+            p_cfg = RagConfig(
+                provider=base_cfg.provider,
+                ollama_host=base_cfg.ollama_host,
+                openai_base_url=base_cfg.openai_base_url,
+                openai_api_key=base_cfg.openai_api_key,
+                llm_model=base_cfg.llm_model,
+                embed_provider=base_cfg.embed_provider,
+                embed_model=base_cfg.embed_model,
+                embed_device=base_cfg.embed_device,
+                reranker_model=base_cfg.reranker_model,
+                reranker_device=base_cfg.reranker_device,
+                num_ctx=base_cfg.num_ctx,
+                temperature=base_cfg.temperature,
+                think=base_cfg.think,
+                rag_mode=base_cfg.rag_mode,
+                index_dir=tmp_root / pid / "index",
+                logs_dir=tmp_root / pid / "logs",
+            )
+            p_cfg.ensure_dirs()
+            store = HybridStore(p_cfg.index_dir / "workspaces" / "default" / "store.db")
+            try:
+                sync_paths(doc_paths, store, embedder, p_cfg)
+                agent = RagAgent(p_cfg, store, embedder, reranker, provider)
+                summary = run_evaluation(
+                    agent,
+                    compare_baseline=compare_baseline,
+                    questions_data=data.get("questions") or [],
+                    quiet=True,
+                )
+            finally:
+                store.close()
+
+            eb = summary["qa"]["error_breakdown"]
+            for k in agg_errors:
+                agg_errors[k] += int(eb.get(k, 0))
+            results.append(
+                {
+                    "pillar": pid,
+                    "name": meta["name"],
+                    "retrieval": summary["retrieval"],
+                    "qa": summary["qa"],
+                }
+            )
+
+    avg_pass = sum(r["qa"]["pass_rate"] for r in results) / len(results)
+    avg_recall = sum(r["retrieval"]["reranked_recall_at_5"] for r in results) / len(results)
+    md_lines = [
+        "| Pillar | Rerank Recall@5 | QA Pass Rate | Cited | CiteFix Support | Ret Err | Reas Err | Halluc |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in results:
+        eb = r["qa"]["error_breakdown"]
+        md_lines.append(
+            f"| {r['name']} | {r['retrieval']['reranked_recall_at_5']:.0%} | "
+            f"{r['qa']['pass_rate']:.0%} | {r['qa']['citation_rate']:.0%} | "
+            f"{r['qa']['citation_support_rate']:.0%} | {eb['retrieval_error']} | "
+            f"{eb['reasoning_error']} | {eb['hallucination']} |"
+        )
+    return {
+        "model": base_cfg.llm_model,
+        "pillars": results,
+        "overall": {
+            "pillar_count": len(results),
+            "avg_reranked_recall_at_5": round(avg_recall, 4),
+            "avg_pass_rate": round(avg_pass, 4),
+            "error_breakdown": agg_errors,
+        },
+        "markdown_table": "\n".join(md_lines),
+    }

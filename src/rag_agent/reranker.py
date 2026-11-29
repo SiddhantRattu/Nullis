@@ -19,6 +19,22 @@ ONNX_PRESETS: dict[str, tuple[str, str]] = {
         "onnx-community/bge-reranker-v2-m3-ONNX",
         "onnx/model_int8.onnx",
     ),
+    "cross-encoder/ettin-reranker-17m-v1": (
+        "bpmatt/ettin-reranker-17m-onnx",
+        "onnx/model.onnx",
+    ),
+    "bpmatt/ettin-reranker-17m-onnx": (
+        "bpmatt/ettin-reranker-17m-onnx",
+        "onnx/model.onnx",
+    ),
+    "jinaai/jina-reranker-v1-turbo-en": (
+        "jinaai/jina-reranker-v1-turbo-en",
+        "onnx/model_int8.onnx",
+    ),
+    "mixedbread-ai/mxbai-rerank-xsmall-v1": (
+        "mixedbread-ai/mxbai-rerank-xsmall-v1",
+        "onnx/model_quantized.onnx",
+    ),
     "cross-encoder/ms-marco-MiniLM-L-6-v2": (
         "cross-encoder/ms-marco-MiniLM-L-6-v2",
         "onnx/model_quint8_avx2.onnx",
@@ -33,10 +49,20 @@ _PREFERRED_ONNX_FILES = (
     "onnx/model_int8.onnx",
     "onnx/model_quantized.onnx",
     "onnx/model_quint8_avx2.onnx",
+    "onnx/model_mx3_q8.onnx",
     "onnx/model.onnx",
     "model_int8.onnx",
     "model.onnx",
 )
+
+
+def _resolve_reranker_max_length(model_id: str) -> int:
+    low = model_id.strip().lower()
+    if "ettin" in low or "modernbert" in low:
+        return 2048
+    if "jina-reranker" in low:
+        return 1024
+    return 512
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -108,8 +134,17 @@ class HfReranker:
             pass
 
         tokenizer = Tokenizer.from_file(str(Path(tok_path)))
-        tokenizer.enable_truncation(max_length=512)
-        tokenizer.enable_padding(pad_id=0, pad_token="<pad>")
+        max_len = _resolve_reranker_max_length(self.config.reranker_model)
+        tokenizer.enable_truncation(max_length=max_len)
+        pad_id = 0
+        pad_tok = "<pad>"
+        for cand in ("<pad>", "[PAD]"):
+            tid = tokenizer.token_to_id(cand)
+            if tid is not None:
+                pad_id = int(tid)
+                pad_tok = cand
+                break
+        tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_tok)
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -156,8 +191,13 @@ class HfReranker:
 
             outputs = session.run(None, feed)
             logits = np.asarray(outputs[0], dtype=np.float64)
+            if logits.ndim > 2 or logits.shape[0] != len(batch):
+                raise RuntimeError(
+                    f"ONNX reranker '{self.config.reranker_model}' returned tensor shape "
+                    f"{tuple(logits.shape)} instead of sequence-classification logits (batch, 1)."
+                )
             if logits.ndim == 2:
-                logits = logits[:, 0]
+                logits = logits[:, 1] - logits[:, 0] if logits.shape[1] == 2 else logits[:, 0]
             else:
                 logits = logits.reshape(-1)
             raw_logits.extend(logits.tolist())

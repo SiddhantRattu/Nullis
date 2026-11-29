@@ -620,6 +620,122 @@ class Phase9ApiTests(unittest.TestCase):
         self.assertEqual(json_exp.status_code, 200)
         self.assertTrue(json_exp.json()["integrity"]["valid"])
 
+    def test_plugin_extension_hooks_routes_ui_policy_and_interceptors(self):
+        # 1. Community mode: clean no-op defaults on /api/plugins
+        comm_plugins = self.client.get("/api/plugins")
+        self.assertEqual(comm_plugins.status_code, 200)
+        self.assertFalse(comm_plugins.json()["pro_installed"])
+        self.assertEqual(comm_plugins.json()["ui_modules"], [])
+        self.assertEqual(comm_plugins.json()["policy"]["locked_settings"], {})
+
+        # 2. Stub Pro plugin implementing all 5 extension hooks
+        class _ExtendedFakePlugin:
+            def register_routes(self, app, _runtime):
+                @app.get("/api/pro/ping")
+                def _ping():
+                    return {"pong": True}
+
+                return ["/api/pro/ping"]
+
+            def register_ui_modules(self):
+                return [
+                    {
+                        "id": "custom-hub",
+                        "label": "Custom Hub",
+                        "slot": "sidebar",
+                        "module_url": "/api/pro/ui/hub.js",
+                    },
+                    {
+                        "id": "custom-settings",
+                        "label": "Custom Settings",
+                        "slot": "settings",
+                        "module_url": "/static/views/enterprise.js",
+                    },
+                    {
+                        "id": "evil-external",
+                        "label": "Blocked External",
+                        "slot": "sidebar",
+                        "module_url": "https://evil.example/payload.js",
+                    },
+                ]
+
+            def get_policy_overrides(self, _config=None):
+                return {
+                    "locked_settings": {"enable_web_search": False},
+                    "allowed_models": ["fake:4b"],
+                    "source": "memory-policy",
+                }
+
+            def before_llm_request(self, messages, _context):
+                updated = [dict(m) for m in messages]
+                if updated and updated[-1].get("role") == "user":
+                    updated[-1]["content"] = f"{updated[-1]['content']} [HOOKED_LLM]"
+                return updated, {"hooked": True}
+
+            def before_export(self, payload, _context):
+                out = dict(payload)
+                out["compliance_banner"] = "BANNER-TEST"
+                out["compliance_footer"] = "FOOTER-TEST"
+                return out
+
+        class _CapturingProvider(FakeProvider):
+            def __init__(self, config=None):
+                super().__init__(config)
+                self.seen_messages: list[list[dict]] = []
+
+            def chat(self, model, messages, *, tools=None, temperature=0.1, num_ctx=8192, think=True):
+                self.seen_messages.append([dict(m) for m in messages])
+                return super().chat(
+                    model, messages, tools=tools, temperature=temperature, num_ctx=num_ctx, think=think
+                )
+
+        set_pro_plugin_override(_ExtendedFakePlugin())
+        with patch.dict(os.environ, {"NULLIS_DISABLE_PRO_PLUGIN": "0"}, clear=False):
+            os.environ.pop("NULLIS_DISABLE_PRO_PLUGIN", None)
+            rt = ServerRuntime(
+                config_path=self.root / "config_hooks.json",
+                embedder_factory=FakeEmbedder,
+                reranker_factory=FakeReranker,
+                provider_factory=_CapturingProvider,
+            )
+            ext_app = create_app(runtime=rt, enable_watcher=False)
+            with TestClient(ext_app) as c:
+                p_info = c.get("/api/plugins").json()
+                self.assertTrue(p_info["pro_installed"])
+                # Untrusted external URL must be filtered out
+                self.assertEqual([m["id"] for m in p_info["ui_modules"]], ["custom-hub", "custom-settings"])
+                self.assertEqual(p_info["policy"]["allowed_models"], ["fake:4b"])
+
+                self.assertEqual(c.get("/api/pro/ping").json(), {"pong": True})
+
+                eff = c.get("/api/settings").json()
+                self.assertIn("enable_web_search", eff["policy_locked_keys"])
+                self.assertEqual(eff["policy_allowed_models"], ["fake:4b"])
+
+                self.assertEqual(c.patch("/api/settings", json={"enable_web_search": True}).status_code, 403)
+                self.assertEqual(c.patch("/api/settings", json={"llm_model": "other:70b"}).status_code, 403)
+                self.assertEqual(c.patch("/api/settings", json={"temperature": 0.2}).status_code, 200)
+
+                # Agent invokes before_llm_request before sending messages to provider
+                cfg = rt.load_config()
+                store = rt.open_store(cfg, "default")
+                try:
+                    prov = _CapturingProvider()
+                    agent = RagAgent(cfg, store, FakeEmbedder(), FakeReranker(), prov)
+                    agent.ask("Hello hooks", log_trace=False, assistant_mode="general")
+                    self.assertIn("[HOOKED_LLM]", prov.seen_messages[0][-1]["content"])
+                finally:
+                    store.close()
+
+                # Thread export invokes before_export banner/footer stamping
+                chat_res = c.post("/api/chat", json={"question": "Test export hook?", "assistant_mode": "general"})
+                self.assertEqual(chat_res.status_code, 200)
+                tid = chat_res.json()["thread_id"]
+                exp = c.get(f"/api/threads/{tid}/export?format=md")
+                self.assertEqual(exp.status_code, 200)
+                self.assertIn("BANNER-TEST", exp.text)
+                self.assertIn("FOOTER-TEST", exp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

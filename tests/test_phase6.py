@@ -682,6 +682,106 @@ class TestPhase6Features(unittest.TestCase):
             finally:
                 migrated_store.close()
 
+    def test_fts5_and_sqlite_vec_int8_storage_and_exact_codes(self) -> None:
+        from rag_agent.store import ChunkRecord, DocumentMeta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_mgr = WorkspaceManager(root / "idx")
+            store = ws_mgr.open_store("fts_int8")
+            try:
+                self.assertEqual(store.vector_backend, "sqlite-vec")
+                self.assertEqual(store.lexical_backend, "fts5")
+                store.upsert_document(
+                    DocumentMeta(
+                        doc_id="docA",
+                        filename="runbook.md",
+                        path=str(root / "runbook.md"),
+                        sha256="sA",
+                        page_count=1,
+                        chunk_count=2,
+                        indexed_at="2026-01-01T00:00:00Z",
+                    ),
+                    [
+                        ChunkRecord(
+                            doc_id="docA",
+                            filename="runbook.md",
+                            page=1,
+                            section="errors",
+                            chunk_index=0,
+                            text="Handle ERR-ING-429 with exponential backoff.",
+                            contextual_text="[Document: runbook.md | Page: 1]\nHandle ERR-ING-429 with exponential backoff.",
+                        ),
+                        ChunkRecord(
+                            doc_id="docA",
+                            filename="runbook.md",
+                            page=2,
+                            section="limits",
+                            chunk_index=1,
+                            text="General rate limit policies apply across tenants.",
+                            contextual_text="[Document: runbook.md | Page: 2]\nGeneral rate limit policies apply across tenants.",
+                        ),
+                    ],
+                    np.asarray(
+                        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32
+                    ),
+                )
+                self.assertEqual(store._vec_storage_mode(), "int8")
+                nbytes = store.conn.execute(
+                    "SELECT length(embedding) FROM vec_chunks LIMIT 1"
+                ).fetchone()[0]
+                self.assertEqual(nbytes, 4)  # 4 dims * 1 byte/dim (int8)
+
+                fts_hits = store.bm25_search("ERR-ING-429", top_k=2)
+                self.assertEqual(len(fts_hits), 1)
+                self.assertEqual(fts_hits[0]["chunk_index"], 0)
+
+                dense_hits = store.dense_search(
+                    np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32), top_k=2
+                )
+                self.assertEqual(dense_hits[0]["chunk_index"], 1)
+
+                # Deleting document removes FTS5 rows cleanly too
+                self.assertEqual(store.delete_documents(["docA"]), 1)
+                self.assertEqual(store.bm25_search("ERR-ING-429", top_k=2), [])
+            finally:
+                store.close()
+
+    def test_ettin_reranker_presets_and_dynamic_padding(self) -> None:
+        from unittest.mock import MagicMock
+        import numpy as np
+        from rag_agent.reranker import HfReranker, _resolve_reranker_max_length, resolved_repo_id
+
+        repo17, file17 = resolve_onnx_model("cross-encoder/ettin-reranker-17m-v1")
+        self.assertEqual(repo17, "bpmatt/ettin-reranker-17m-onnx")
+        self.assertEqual(file17, "onnx/model.onnx")
+
+        repo_jina, file_jina = resolve_onnx_model("jinaai/jina-reranker-v1-turbo-en")
+        self.assertEqual(repo_jina, "jinaai/jina-reranker-v1-turbo-en")
+        self.assertEqual(file_jina, "onnx/model_int8.onnx")
+
+        repo_mx, file_mx = resolve_onnx_model("mixedbread-ai/mxbai-rerank-xsmall-v1")
+        self.assertEqual(repo_mx, "mixedbread-ai/mxbai-rerank-xsmall-v1")
+        self.assertEqual(file_mx, "onnx/model_quantized.onnx")
+
+        self.assertEqual(resolved_repo_id("cross-encoder/ettin-reranker-17m-v1"), "bpmatt/ettin-reranker-17m-onnx")
+        self.assertEqual(_resolve_reranker_max_length("cross-encoder/ettin-reranker-17m-v1"), 2048)
+        self.assertEqual(_resolve_reranker_max_length("jinaai/jina-reranker-v1-turbo-en"), 1024)
+        self.assertEqual(_resolve_reranker_max_length("cross-encoder/ms-marco-MiniLM-L-6-v2"), 512)
+
+        # Non-classifier ONNX exports (3D last_hidden_state) must raise rather than mis-rank
+        reranker = HfReranker(RagConfig(reranker_model="broken/backbone-only"))
+        fake_tok = MagicMock()
+        fake_enc = MagicMock(ids=[1, 2, 3], attention_mask=[1, 1, 1], type_ids=[0, 0, 0])
+        fake_tok.encode_batch.return_value = [fake_enc, fake_enc]
+        fake_sess = MagicMock()
+        fake_sess.run.return_value = [np.zeros((2, 8, 384), dtype=np.float32)]
+        reranker._session = fake_sess
+        reranker._tokenizer = fake_tok
+        reranker._input_names = {"input_ids", "attention_mask"}
+        with self.assertRaises(RuntimeError):
+            reranker._score_pairs([("q", "a"), ("q", "b")])
+
 
 if __name__ == "__main__":
     unittest.main()

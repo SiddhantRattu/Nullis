@@ -1,0 +1,22 @@
+# Created with WinGet manifest schema v1.6.0
+PackageIdentifier: SiddhantRattu.Nullis
+PackageVersion: 0.2.5
+PackageLocale: en-US
+Publisher: Siddhant Rattu
+PublisherUrl: https://github.com/SiddhantRattu/Nullis
+PublisherSupportUrl: https://github.com/SiddhantRattu/Nullis/issues
+PackageName: Nullis
+PackageUrl: https://github.com/SiddhantRattu/Nullis
+License: Apache-2.0
+LicenseUrl: https://github.com/SiddhantRattu/Nullis/blob/main/LICENSE
+ShortDescription: Private local-first hybrid RAG, OCR, DuckDB SQL analytics, and desktop AI workbench.
+Tags:
+  - ai
+  - rag
+  - ollama
+  - local-llm
+  - duckdb
+  - sqlite-vec
+  - onnx
+ManifestType: locale
+ManifestVersion: 1.6.0

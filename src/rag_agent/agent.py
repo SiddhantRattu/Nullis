@@ -13,6 +13,7 @@ from rag_agent.config import RagConfig
 from rag_agent.embeddings import OllamaEmbedder
 from rag_agent.duckdb_tool import execute_table_query, list_workspace_tables
 from rag_agent.enterprise import get_template
+from rag_agent.plugins import run_before_llm_request
 from rag_agent.providers.base import LLMProvider, ToolCall, ToolUnsupportedError
 from rag_agent.reranker import HfReranker
 from rag_agent.store import HybridStore
@@ -252,6 +253,19 @@ SAVE_MEMORY_TOOL: dict[str, Any] = {
 }
 
 
+_TAINT_SOURCES = {
+    "search_documents",
+    "read_surrounding_context",
+    "exact_text_search",
+    "query_table",
+}
+_EGRESS_TOOLS = {"web_search"}
+_TAINT_BLOCK_MSG = (
+    "Blocked by CaMeL egress taint guard: outbound 'web_search' cannot run in the "
+    "same turn after private workspace documents or table data entered context."
+)
+
+
 @dataclass
 class AgentResult:
     answer: str
@@ -366,6 +380,24 @@ class RagAgent:
     def _normalize_assistant_mode(assistant_mode: str | None) -> str:
         raw = (assistant_mode or "rag").strip().lower()
         return raw if raw in {"rag", "general", "analyst"} else "rag"
+
+    def _prepare_llm_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        purpose: str = "chat",
+    ) -> list[dict[str, Any]]:
+        prepared, _ = run_before_llm_request(
+            messages,
+            {
+                "provider": self.config.provider,
+                "model": self.config.llm_model,
+                "workspace": self.config.active_workspace,
+                "license_key": self.config.license_key,
+                "purpose": purpose,
+            },
+        )
+        return prepared
 
     def _system_prompt(
         self, *, direct: bool = False, assistant_mode: str = "rag"
@@ -602,7 +634,7 @@ class RagAgent:
 
         resp = self.provider.chat(
             self.config.llm_model,
-            messages,
+            self._prepare_llm_messages(messages, purpose="direct_rag"),
             tools=None,
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
@@ -659,7 +691,7 @@ class RagAgent:
         )
         resp = self.provider.chat(
             self.config.llm_model,
-            messages,
+            self._prepare_llm_messages(messages, purpose="direct_rag"),
             tools=None,
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
@@ -704,12 +736,13 @@ class RagAgent:
         thinking_parts: list[str] = []
         max_rerank_score = 0.0
         final_answer = ""
+        tainted_by_docs = False
 
         active_tools = self._active_tools(assistant_mode=a_mode)
         for step in range(self.config.max_agent_steps):
             resp = self.provider.chat(
                 self.config.llm_model,
-                messages,
+                self._prepare_llm_messages(messages, purpose=f"agent_step_{step + 1}"),
                 tools=active_tools or None,
                 temperature=self.config.temperature,
                 num_ctx=self.config.num_ctx,
@@ -733,18 +766,26 @@ class RagAgent:
                 break
 
             for tc in resp.tool_calls:
-                tool_output, score = self._execute_tool(
-                    tc.name, tc.arguments, collected_chunks, seen_keys
-                )
+                blocked = False
+                if tc.name in _EGRESS_TOOLS and tainted_by_docs:
+                    tool_output, score = _TAINT_BLOCK_MSG, 0.0
+                    blocked = True
+                else:
+                    tool_output, score = self._execute_tool(
+                        tc.name, tc.arguments, collected_chunks, seen_keys
+                    )
+                    if tc.name in _TAINT_SOURCES:
+                        tainted_by_docs = True
                 max_rerank_score = max(max_rerank_score, score)
-                tool_logs.append(
-                    {
-                        "step": step + 1,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                        "top_rerank_score": round(score, 4),
-                    }
-                )
+                log_entry: dict[str, Any] = {
+                    "step": step + 1,
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                    "top_rerank_score": round(score, 4),
+                }
+                if blocked:
+                    log_entry["blocked"] = True
+                tool_logs.append(log_entry)
                 messages.append(
                     {
                         "role": "tool",
@@ -767,7 +808,7 @@ class RagAgent:
             messages.append({"role": "user", "content": synth_prompt})
             resp = self.provider.chat(
                 self.config.llm_model,
-                messages,
+                self._prepare_llm_messages(messages, purpose="agent_synthesis"),
                 tools=None,
                 temperature=self.config.temperature,
                 num_ctx=self.config.num_ctx,
@@ -869,7 +910,7 @@ class RagAgent:
         thinking_notified = False
         for chunk in self.provider.stream_chat(
             self.config.llm_model,
-            messages,
+            self._prepare_llm_messages(messages, purpose="stream_direct"),
             tools=None,
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
@@ -920,7 +961,7 @@ class RagAgent:
         thinking_notified = False
         for chunk in self.provider.stream_chat(
             self.config.llm_model,
-            messages,
+            self._prepare_llm_messages(messages, purpose="stream_direct"),
             tools=None,
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
@@ -1003,6 +1044,7 @@ class RagAgent:
         thinking_parts: list[str] = []
         max_rerank_score = 0.0
         final_answer = ""
+        tainted_by_docs = False
 
         try:
             active_tools = self._active_tools(assistant_mode=a_mode)
@@ -1019,7 +1061,7 @@ class RagAgent:
 
                 for chunk in self.provider.stream_chat(
                     self.config.llm_model,
-                    messages,
+                    self._prepare_llm_messages(messages, purpose=f"stream_agent_step_{step + 1}"),
                     tools=active_tools or None,
                     temperature=self.config.temperature,
                     num_ctx=self.config.num_ctx,
@@ -1067,7 +1109,11 @@ class RagAgent:
                         "name": tc.name,
                         "arguments": tc.arguments,
                     }
-                    if tc.name == "search_documents":
+                    blocked = False
+                    if tc.name in _EGRESS_TOOLS and tainted_by_docs:
+                        tool_output, score = _TAINT_BLOCK_MSG, 0.0
+                        blocked = True
+                    elif tc.name == "search_documents":
                         q = str(tc.arguments.get("query", "")).strip()
                         top_k_arg = min(
                             max(int(tc.arguments.get("top_k", self.config.final_top_k)), 1),
@@ -1119,15 +1165,18 @@ class RagAgent:
                         tool_output, score = self._execute_tool(
                             tc.name, tc.arguments, collected_chunks, seen_keys
                         )
+                    if not blocked and tc.name in _TAINT_SOURCES:
+                        tainted_by_docs = True
                     max_rerank_score = max(max_rerank_score, score)
-                    tool_logs.append(
-                        {
-                            "step": step + 1,
-                            "name": tc.name,
-                            "arguments": tc.arguments,
-                            "top_rerank_score": round(score, 4),
-                        }
-                    )
+                    log_entry = {
+                        "step": step + 1,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "top_rerank_score": round(score, 4),
+                    }
+                    if blocked:
+                        log_entry["blocked"] = True
+                    tool_logs.append(log_entry)
                     yield {
                         "type": "tool_result",
                         "step": step + 1,
@@ -1163,7 +1212,7 @@ class RagAgent:
                 step_tokens = []
                 for chunk in self.provider.stream_chat(
                     self.config.llm_model,
-                    messages,
+                    self._prepare_llm_messages(messages, purpose="stream_agent_synthesis"),
                     tools=None,
                     temperature=self.config.temperature,
                     num_ctx=self.config.num_ctx,
@@ -1213,16 +1262,19 @@ class RagAgent:
         t0 = time.perf_counter()
         resp = self.provider.chat(
             self.config.llm_model,
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Answer concisely and accurately. If you do not know the answer "
-                        "for certain, say you do not know."
-                    ),
-                },
-                {"role": "user", "content": question},
-            ],
+            self._prepare_llm_messages(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Answer concisely and accurately. If you do not know the answer "
+                            "for certain, say you do not know."
+                        ),
+                    },
+                    {"role": "user", "content": question},
+                ],
+                purpose="baseline",
+            ),
             tools=None,
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,

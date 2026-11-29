@@ -208,3 +208,65 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
             "tips": tips,
         },
     }
+
+
+def resolve_safe_num_ctx(
+    requested_ctx: int,
+    hardware_info: dict[str, Any] | None = None,
+) -> tuple[int, str | None]:
+    """Step down requested_ctx smoothly when live free GPU VRAM is tight (FlexQuant rule)."""
+    hw = hardware_info if hardware_info is not None else inspect_hardware()
+    gpus = hw.get("gpus") or []
+    ctx = max(1024, int(requested_ctx))
+    if not gpus:
+        return ctx, None
+
+    free_gb = min(float(g.get("vram_free_gb", 99.0)) for g in gpus)
+    kv_unlocked = bool((hw.get("guidance") or {}).get("extended_context_unlocked"))
+
+    if free_gb < 0.6 and ctx > 4096:
+        return 4096, (
+            f"Stepped num_ctx down from {ctx} to 4096 because free GPU VRAM is {free_gb:.2f} GB."
+        )
+    if free_gb < 1.2 and ctx > 8192:
+        return 8192, (
+            f"Stepped num_ctx down from {ctx} to 8192 because free GPU VRAM is {free_gb:.2f} GB."
+        )
+    if not kv_unlocked and ctx > 8192:
+        safe_max = int((hw.get("guidance") or {}).get("safe_max_num_ctx") or 8192)
+        if ctx > safe_max:
+            return safe_max, (
+                f"Capped num_ctx at {safe_max} to avoid CUDA OOM 0xc0000409 (enable Q8 KV cache first)."
+            )
+    return ctx, None
+
+
+def provision_ollama_kv_cache(kv_cache_type: str = "q8_0") -> dict[str, Any]:
+    """Persist OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0/q4_0 for Ollama."""
+    norm_kv = kv_cache_type.strip().lower()
+    if norm_kv not in {"q8_0", "q4_0"}:
+        raise ValueError("kv_cache_type must be 'q8_0' or 'q4_0'.")
+
+    os.environ["OLLAMA_FLASH_ATTENTION"] = "1"
+    os.environ["OLLAMA_KV_CACHE_TYPE"] = norm_kv
+    persisted_registry = False
+
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+                winreg.SetValueEx(key, "OLLAMA_FLASH_ATTENTION", 0, winreg.REG_SZ, "1")
+                winreg.SetValueEx(key, "OLLAMA_KV_CACHE_TYPE", 0, winreg.REG_SZ, norm_kv)
+            persisted_registry = True
+        except Exception:
+            persisted_registry = False
+
+    return {
+        "ok": True,
+        "kv_cache_type": norm_kv,
+        "flash_attention": "1",
+        "persisted_registry": persisted_registry,
+        "restart_required": True,
+        "hardware": inspect_hardware(),
+    }

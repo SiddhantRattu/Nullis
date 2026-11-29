@@ -46,19 +46,26 @@ def export_thread_markdown(
     thread: dict[str, Any],
     *,
     bookmarked_only: bool = False,
+    compliance_banner: str | None = None,
+    compliance_footer: str | None = None,
 ) -> str:
     """Render a conversation thread and its cited sources as Markdown."""
     msgs, sources = _collect_turns_and_sources(thread, bookmarked_only=bookmarked_only)
-    lines: list[str] = [
-        f"# {thread.get('title', 'Research Summary')}",
-        "",
-        f"- **Workspace:** `{thread.get('workspace', 'default')}`",
-        f"- **Model:** `{thread.get('model', '-')}`",
-        f"- **Updated:** {thread.get('updated_at', '')}",
-        "",
-        "---",
-        "",
-    ]
+    lines: list[str] = []
+    if compliance_banner:
+        lines.extend([f"> {compliance_banner}", ""])
+    lines.extend(
+        [
+            f"# {thread.get('title', 'Research Summary')}",
+            "",
+            f"- **Workspace:** `{thread.get('workspace', 'default')}`",
+            f"- **Model:** `{thread.get('model', '-')}`",
+            f"- **Updated:** {thread.get('updated_at', '')}",
+            "",
+            "---",
+            "",
+        ]
+    )
 
     if not msgs:
         lines.append("_No matching messages to export._")
@@ -87,6 +94,8 @@ def export_thread_markdown(
             lines.append(
                 f"{idx}. **{s.get('filename')}**, p.{s.get('page')} — *{s.get('section')}*{score}"
             )
+    if compliance_footer:
+        lines.extend(["", "---", "", f"_{compliance_footer}_"])
     return "\n".join(lines).strip() + "\n"
 
 
@@ -94,10 +103,14 @@ def export_thread_docx(
     thread: dict[str, Any],
     *,
     bookmarked_only: bool = False,
+    compliance_banner: str | None = None,
+    compliance_footer: str | None = None,
 ) -> bytes:
     """Render a conversation thread and cited sources into Word (.docx) bytes."""
     msgs, sources = _collect_turns_and_sources(thread, bookmarked_only=bookmarked_only)
     doc = Document()
+    if compliance_banner:
+        doc.add_paragraph(str(compliance_banner))
     doc.add_heading(str(thread.get("title", "Research Summary")), level=1)
     doc.add_paragraph(
         f"Workspace: {thread.get('workspace', 'default')} | "
@@ -133,6 +146,9 @@ def export_thread_docx(
                 else "-"
             )
 
+    if compliance_footer:
+        doc.add_paragraph(str(compliance_footer))
+
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -142,9 +158,16 @@ def export_thread_pdf(
     thread: dict[str, Any],
     *,
     bookmarked_only: bool = False,
+    compliance_banner: str | None = None,
+    compliance_footer: str | None = None,
 ) -> bytes:
     """Render a conversation thread and cited sources into multi-page PDF bytes."""
-    md_text = export_thread_markdown(thread, bookmarked_only=bookmarked_only)
+    md_text = export_thread_markdown(
+        thread,
+        bookmarked_only=bookmarked_only,
+        compliance_banner=compliance_banner,
+        compliance_footer=compliance_footer,
+    )
     doc = pymupdf.open()
     width, height = 612.0, 792.0
     margin = 48.0

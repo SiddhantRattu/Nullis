@@ -1,6 +1,6 @@
 import { $, apiJson, esc, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
-import { emit, registerView } from "../core/registry.js";
+import { appState, emit, registerView } from "../core/registry.js";
 
 async function loadSettingsAndHardware() {
   try {
@@ -23,9 +23,14 @@ async function loadSettingsAndHardware() {
     $("hardware-tips").innerHTML = (hw.guidance.tips || [])
       .map((t) => `<li>• ${esc(t)}</li>`)
       .join("");
+    const kvBtn = $("btn-enable-kv-cache");
+    if (kvBtn) {
+      kvBtn.classList.toggle("hidden", Boolean(kv.auto_tuned));
+    }
 
     $("settings-path").textContent = `Config file: ${cfgData.config_file}`;
     const eff = cfgData.effective;
+    const locked = new Set(cfgData.policy_locked_keys || []);
     const form = $("settings-form");
     Object.keys(eff).forEach((key) => {
       const el = form.elements.namedItem(key);
@@ -33,6 +38,8 @@ async function loadSettingsAndHardware() {
       if (el.type === "checkbox") el.checked = Boolean(eff[key]);
       else if (key === "openai_api_key" && eff[key] === "***set***") el.value = "";
       else el.value = eff[key] ?? "";
+      el.disabled = locked.has(key);
+      el.title = locked.has(key) ? "Locked by IT policy" : "";
     });
   } catch (err) {
     $("settings-status").textContent = `Load error: ${err.message}`;
@@ -43,7 +50,7 @@ async function saveSettings() {
   const form = $("settings-form");
   const payload = {};
   for (const el of form.elements) {
-    if (!el.name) continue;
+    if (!el.name || el.disabled) continue;
     if (el.type === "checkbox") payload[el.name] = el.checked;
     else if (el.name === "openai_api_key" && !el.value) continue;
     else if (el.type === "number") payload[el.name] = Number(el.value);
@@ -85,7 +92,10 @@ export function registerSettingsView() {
         </header>
 
         <div class="card" id="hardware-card">
-          <h3>Local Hardware &amp; ONNX Tuning Guidance</h3>
+          <div class="row-between mb-sm">
+            <h3>Local Hardware &amp; ONNX Tuning Guidance</h3>
+            <button type="button" class="btn btn-primary btn-sm hidden" id="btn-enable-kv-cache">Enable Q8 KV Cache (16K–32K)</button>
+          </div>
           <div id="hardware-summary" class="hw-grid">Loading hardware info...</div>
           <ul id="hardware-tips" class="tips-list"></ul>
         </div>
@@ -97,8 +107,10 @@ export function registerSettingsView() {
               <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="nomic-ai/nomic-embed-text-v1.5">nomic-v1.5 (ONNX CPU · 131 MB)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/embeddinggemma-300m-ONNX">embeddinggemma-300m (CPU · 295 MB)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/Qwen3-Embedding-0.6B-ONNX">Qwen3-Embed-0.6B (CPU · 585 MB)</button>
-              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="BAAI/bge-reranker-v2-m3">bge-reranker-v2-m3 (INT8)</button>
-              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ms-marco-MiniLM-L-6-v2">ms-marco-MiniLM (Fast)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ettin-reranker-17m-v1">Ettin-17M (CPU · ~16ms)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="jinaai/jina-reranker-v1-turbo-en">Jina-Turbo INT8 (CPU · ~38ms)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="mixedbread-ai/mxbai-rerank-xsmall-v1">mxbai-xsmall (Apache-2.0)</button>
+              <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="BAAI/bge-reranker-v2-m3">bge-reranker-v2-m3 (Multilingual)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="rapidocr" data-model="rapidocr-onnxruntime">RapidOCR (CPU)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="ollama" data-model="ibm/granite-docling:258m">granite-docling:258m (Tables)</button>
               <button type="button" class="btn btn-ghost btn-sm preset-ocr" data-engine="ollama" data-model="glm-ocr">glm-ocr (Invoices/Forms)</button>
@@ -205,6 +217,7 @@ export function registerSettingsView() {
           </form>
           <div class="muted small mt-sm" id="settings-status"></div>
         </div>
+        <div id="plugin-settings-slot" class="mt-md"></div>
       `;
 
       panel.querySelectorAll(".preset-embed").forEach((btn) => {
@@ -237,6 +250,20 @@ export function registerSettingsView() {
         });
       });
 
+      $("btn-enable-kv-cache")?.addEventListener("click", async () => {
+        try {
+          await apiJson("/api/hardware/enable-kv-cache", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ kv_cache_type: "q8_0" }),
+          });
+          await loadSettingsAndHardware();
+          showToast("Enabled Q8 KV Cache + Flash Attention (restart Ollama to apply)", "ok");
+        } catch (err) {
+          showToast(`KV provisioning failed: ${err.message}`, "err");
+        }
+      });
+
       $("btn-save-settings").addEventListener("click", saveSettings);
       $("btn-reset-settings").addEventListener("click", async () => {
         await apiJson("/api/settings/reset", { method: "POST" });
@@ -261,6 +288,29 @@ export function registerSettingsView() {
           : `Connection failed: ${res.error}`;
         showToast(res.ok ? "Provider connected" : "Connection failed", res.ok ? "ok" : "err");
       });
+
+      const slotEl = panel.querySelector("#plugin-settings-slot");
+      if (slotEl && Array.isArray(appState.pluginSettingsModules) && appState.pluginSettingsModules.length) {
+        (async () => {
+          for (const mod of appState.pluginSettingsModules) {
+            const url = mod?.module_url;
+            if (typeof url !== "string" || !(url.startsWith("/api/pro/") || url.startsWith("/static/"))) {
+              continue;
+            }
+            try {
+              const loaded = await import(url);
+              const fn = loaded?.[mod.export_name || "render"];
+              if (typeof fn === "function") {
+                const box = document.createElement("div");
+                slotEl.appendChild(box);
+                await fn(box, { $, apiJson, esc, showToast, appState, emit });
+              }
+            } catch (err) {
+              console.error(`[plugins] failed rendering settings module ${mod?.id}:`, err);
+            }
+          }
+        })();
+      }
     },
   });
 }

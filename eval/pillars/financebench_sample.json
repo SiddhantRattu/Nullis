@@ -1,0 +1,34 @@
+{
+  "pillar": "financebench",
+  "name": "FinanceBench (SEC 10-K Numerical QA)",
+  "description": "SEC filing numerical extraction and capital structure verification.",
+  "documents": [
+    {
+      "filename": "fy2025_10k_excerpt.md",
+      "content": "# Consolidated Financial Highlights — FY2025\n\nTotal net revenue for FY2025 reached $4,820 million, up 14.2% year-over-year from $4,220 million in FY2024.\n\nGAAP gross margin expanded 180 basis points to 62.4%. Free cash flow totaled $910 million, while long-term debt stood at $1,150 million as of December 31, 2025."
+    }
+  ],
+  "questions": [
+    {
+      "id": "fin_1",
+      "question": "What were FY2025 total net revenue and GAAP gross margin?",
+      "expected_sources": ["fy2025_10k_excerpt.md"],
+      "expected_keywords": ["$4,820 million", "62.4%"],
+      "unanswerable": false
+    },
+    {
+      "id": "fin_2",
+      "question": "What was long-term debt as of December 31, 2025?",
+      "expected_sources": ["fy2025_10k_excerpt.md"],
+      "expected_keywords": ["$1,150 million"],
+      "unanswerable": false
+    },
+    {
+      "id": "fin_3",
+      "question": "What dividend per share guidance was issued for FY2027?",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "unanswerable": true
+    }
+  ]
+}

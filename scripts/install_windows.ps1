@@ -60,8 +60,14 @@ if ($CreateShortcut) {
     $ShortcutPath = Join-Path $Desktop "Nullis.lnk"
     $WshShell = New-Object -ComObject WScript.Shell
     $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-    $Shortcut.TargetPath = "powershell.exe"
-    $Shortcut.Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RepoRoot\launch_app.ps1`""
+    $PythonW = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
+    if (Test-Path $PythonW) {
+        $Shortcut.TargetPath = $PythonW
+        $Shortcut.Arguments = "-m rag_agent desktop"
+    } else {
+        $Shortcut.TargetPath = "powershell.exe"
+        $Shortcut.Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RepoRoot\launch_app.ps1`""
+    }
     $Shortcut.WorkingDirectory = $RepoRoot
     $Shortcut.Description = "Launch Nullis Desktop App"
     $IconPath = Join-Path $RepoRoot "packaging\windows\nullis.ico"

@@ -338,6 +338,7 @@ def execute_table_query(
     sql: str,
     max_rows: int = 100,
     timeout_seconds: float = 5.0,
+    max_result_bytes: int = 2_000_000,
 ) -> str:
     """Execute a read-only SQL query against registered workspace CSV/XLSX files."""
     try:
@@ -377,7 +378,10 @@ def execute_table_query(
 
     try:
         schemas = _register_tables(conn, tables)
-        # Lock down external file/extension/config access before executing LLM-supplied SQL
+        # Apply hard memory/CPU/disk caps and lock down external access before untrusted SQL
+        conn.execute("SET memory_limit = '512MB'")
+        conn.execute("SET threads = 2")
+        conn.execute("SET max_temp_directory_size = '0MB'")
         conn.execute("SET enable_external_access = false")
         conn.execute("SET lock_configuration = true")
 
@@ -421,25 +425,35 @@ def execute_table_query(
         truncated = len(fetched) > capped_rows
         rows_slice = fetched[:capped_rows]
         records = [dict(zip(columns, row)) for row in rows_slice]
+        table_meta = {
+            t["table_name"]: {
+                "filename": t["filename"],
+                "sheet": t["sheet"],
+                "columns": schemas.get(t["table_name"], []),
+            }
+            for t in tables
+        }
 
-        return json.dumps(
-            {
-                "columns": columns,
-                "row_count": len(records),
-                "truncated": truncated,
-                "max_rows": capped_rows,
-                "rows": records,
-                "available_tables": {
-                    t["table_name"]: {
-                        "filename": t["filename"],
-                        "sheet": t["sheet"],
-                        "columns": schemas.get(t["table_name"], []),
-                    }
-                    for t in tables
-                },
-            },
-            indent=2,
-            default=str,
-        )
+        payload: dict[str, Any] = {
+            "columns": columns,
+            "row_count": len(records),
+            "truncated": truncated,
+            "max_rows": capped_rows,
+            "rows": records,
+            "available_tables": table_meta,
+        }
+        rendered = json.dumps(payload, indent=2, default=str)
+        byte_limit = max(4096, int(max_result_bytes))
+        if len(rendered.encode("utf-8")) > byte_limit:
+            while records and len(rendered.encode("utf-8")) > byte_limit:
+                # Halve remaining rows quickly until serialized JSON fits within byte budget
+                keep = len(records) // 2
+                records = records[:keep]
+                payload["rows"] = records
+                payload["row_count"] = len(records)
+                payload["truncated"] = True
+                payload["byte_truncated"] = True
+                rendered = json.dumps(payload, indent=2, default=str)
+        return rendered
     finally:
         conn.close()

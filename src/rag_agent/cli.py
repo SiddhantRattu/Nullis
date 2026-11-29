@@ -24,7 +24,7 @@ from rag_agent.enterprise import (
     issue_license_key,
     verify_license_key,
 )
-from rag_agent.eval import run_evaluation
+from rag_agent.eval import list_pillar_benchmarks, run_evaluation, run_four_pillar_benchmark
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip
 from rag_agent.ingestion import sync_paths
@@ -1210,3 +1210,27 @@ def license_issue_cmd(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     print(token)
+
+
+@app.command("benchmark-pillars")
+def benchmark_pillars_cmd(
+    pillars: Annotated[
+        Optional[str],
+        typer.Option("--pillars", help="Comma-separated pillar IDs (default: all 4)"),
+    ] = None,
+    baseline: Annotated[
+        bool,
+        typer.Option("--baseline", help="Also compare raw LLM baseline"),
+    ] = False,
+) -> None:
+    """Run the 4-pillar public benchmark suite (FRAMES, Legal, FinanceBench, KramaBench)."""
+    from rag_agent.server.runtime import ServerRuntime
+
+    rt = ServerRuntime()
+    selected = [p.strip() for p in pillars.split(",") if p.strip()] if pillars else None
+    report = run_four_pillar_benchmark(rt, pillars=selected, compare_baseline=baseline)
+    console.print(Markdown(report["markdown_table"]))
+    console.print(
+        f"[bold]Overall Pass Rate:[/bold] {report['overall']['avg_pass_rate']:.0%} | "
+        f"[bold]Error Breakdown:[/bold] {report['overall']['error_breakdown']}"
+    )

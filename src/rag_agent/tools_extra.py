@@ -270,7 +270,7 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
         si.wShowWindow = subprocess.SW_HIDE
         sub_kwargs.update(
             {
-                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
                 "startupinfo": si,
             }
         )

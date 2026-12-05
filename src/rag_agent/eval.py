@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import re
 import tempfile
@@ -106,18 +107,28 @@ def run_evaluation(
     """Run retrieval ablation + end-to-end QA evaluation."""
     console = console or Console(quiet=quiet)
     if questions_data is not None:
-        questions = questions_data
+        raw_questions = questions_data
     elif eval_file is not None:
-        questions = json.loads(eval_file.read_text(encoding="utf-8"))
+        raw_questions = json.loads(eval_file.read_text(encoding="utf-8"))
     else:
         raise ValueError("Either eval_file or questions_data must be provided.")
+    if isinstance(raw_questions, dict) and isinstance(raw_questions.get("questions"), list):
+        questions = raw_questions["questions"]
+    else:
+        questions = raw_questions
+    if not isinstance(questions, list) or not questions or not all(
+        isinstance(item, dict) and "question" in item for item in questions
+    ):
+        raise ValueError(
+            "Evaluation dataset must be a non-empty JSON list of objects containing 'question' fields."
+        )
     cfg = agent.config
 
     retrieval_rows: list[dict[str, Any]] = []
     qa_rows: list[dict[str, Any]] = []
 
-    for item in questions:
-        qid = item["id"]
+    for idx, item in enumerate(questions, start=1):
+        qid = str(item.get("id") or f"q{idx}")
         question = item["question"]
         expected_sources = item.get("expected_sources", [])
         expected_keywords = item.get("expected_keywords", [])
@@ -412,6 +423,80 @@ def list_pillar_benchmarks(pillars_dir: Path | None = None) -> list[dict[str, An
     return items
 
 
+def run_self_contained_eval(
+    runtime: Any,
+    eval_data: dict[str, Any],
+    *,
+    cfg: RagConfig | None = None,
+    compare_baseline: bool = False,
+    embedder: Any | None = None,
+    reranker: Any | None = None,
+    provider: Any | None = None,
+) -> dict[str, Any]:
+    """Run a self-contained dict benchmark (`documents` + `questions`) in an isolated temp store."""
+    documents = eval_data.get("documents")
+    questions = eval_data.get("questions")
+    if not isinstance(documents, list) or not isinstance(questions, list) or not questions:
+        raise ValueError("Self-contained eval dataset must include non-empty 'documents' and 'questions' lists.")
+
+    base_cfg = cfg or runtime.load_config()
+    eff_embedder = embedder or runtime.create_embedder(base_cfg)
+    eff_reranker = reranker or runtime.get_reranker(base_cfg)
+    eff_provider = provider or runtime.create_provider(base_cfg)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        tmp_root = Path(tmp)
+        docs_dir = tmp_root / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        doc_paths: list[Path] = []
+        for d in documents:
+            if not isinstance(d, dict) or not d.get("filename"):
+                continue
+            fpath = docs_dir / Path(str(d["filename"])).name
+            fpath.write_text(str(d.get("content") or ""), encoding="utf-8")
+            doc_paths.append(fpath)
+
+        iso_cfg = RagConfig(
+            provider=base_cfg.provider,
+            ollama_host=base_cfg.ollama_host,
+            openai_base_url=base_cfg.openai_base_url,
+            openai_api_key=base_cfg.openai_api_key,
+            llm_model=base_cfg.llm_model,
+            hf_models_dir=base_cfg.hf_models_dir,
+            hf_n_gpu_layers=base_cfg.hf_n_gpu_layers,
+            hf_token=base_cfg.hf_token,
+            embed_provider=base_cfg.embed_provider,
+            embed_model=base_cfg.embed_model,
+            embed_device=base_cfg.embed_device,
+            reranker_model=base_cfg.reranker_model,
+            reranker_device=base_cfg.reranker_device,
+            num_ctx=base_cfg.num_ctx,
+            temperature=base_cfg.temperature,
+            think=base_cfg.think,
+            rag_mode=base_cfg.rag_mode,
+            license_key=base_cfg.license_key,
+            config_file=base_cfg.config_file,
+            index_dir=tmp_root / "index",
+            logs_dir=tmp_root / "logs",
+        )
+        iso_cfg.ensure_dirs()
+        store = HybridStore(iso_cfg.index_dir / "workspaces" / "default")
+        agent: RagAgent | None = None
+        try:
+            sync_paths(doc_paths, store, eff_embedder, iso_cfg)
+            agent = RagAgent(iso_cfg, store, eff_embedder, eff_reranker, eff_provider)
+            return run_evaluation(
+                agent,
+                compare_baseline=compare_baseline,
+                questions_data=questions,
+                quiet=True,
+            )
+        finally:
+            store.close()
+            agent = None
+            gc.collect()
+
+
 def run_four_pillar_benchmark(
     runtime: Any,
     *,
@@ -435,7 +520,7 @@ def run_four_pillar_benchmark(
     results: list[dict[str, Any]] = []
     agg_errors = {"pass": 0, "retrieval_error": 0, "reasoning_error": 0, "hallucination": 0}
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp_root = Path(tmp)
         for meta in available:
             data = json.loads(Path(meta["path"]).read_text(encoding="utf-8"))
@@ -473,6 +558,7 @@ def run_four_pillar_benchmark(
             )
             p_cfg.ensure_dirs()
             store = HybridStore(p_cfg.index_dir / "workspaces" / "default")
+            agent: RagAgent | None = None
             try:
                 sync_paths(doc_paths, store, embedder, p_cfg)
                 agent = RagAgent(p_cfg, store, embedder, reranker, provider)
@@ -484,6 +570,8 @@ def run_four_pillar_benchmark(
                 )
             finally:
                 store.close()
+                agent = None
+                gc.collect()
 
             eb = summary["qa"]["error_breakdown"]
             for k in agg_errors:

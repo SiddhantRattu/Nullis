@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import logging
 import os
 import sys
 import tempfile
@@ -168,28 +169,52 @@ class _BackgroundServer:
         self._thread.join(timeout=5.0)
 
 
-def ensure_windowless_stdio() -> None:
-    """Bind missing stdout/stderr streams when launched via pythonw.exe on Windows."""
-    if sys.stdout is not None and sys.stderr is not None:
-        return
-    try:
-        from rag_agent.config import default_data_root
+def _resolve_webview_storage_dir() -> Path:
+    """Return an absolute, user-writable directory for WebView2 user data."""
+    if os.name == "nt":
+        base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        target = (Path(base) / "Nullis" / "webview2").resolve()
+    else:
+        target = (Path.home() / ".cache" / "nullis" / "webview2").resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
-        log_dir = default_data_root() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        stream = open(
-            log_dir / "desktop.log",
-            "a",
-            buffering=1,
-            encoding="utf-8",
-            errors="replace",
+
+def ensure_windowless_stdio() -> None:
+    """Bind missing stdout/stderr streams and StreamHandlers when launched windowless."""
+    stream: Any | None = None
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            from rag_agent.config import default_data_root
+
+            log_dir = default_data_root() / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            stream = open(
+                log_dir / "desktop.log",
+                "a",
+                buffering=1,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except Exception:
+            stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+
+    target_stream = sys.stderr or sys.stdout or stream
+    if target_stream is not None:
+        loggers: list[Any] = [logging.getLogger()]
+        loggers.extend(
+            obj
+            for obj in logging.Logger.manager.loggerDict.values()
+            if isinstance(obj, logging.Logger)
         )
-    except Exception:
-        stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
-    if sys.stdout is None:
-        sys.stdout = stream
-    if sys.stderr is None:
-        sys.stderr = stream
+        for lg in loggers:
+            for handler in getattr(lg, "handlers", []):
+                if isinstance(handler, logging.StreamHandler) and getattr(handler, "stream", None) is None:
+                    handler.setStream(target_stream)
 
 
 class _SingleInstanceGuard:
@@ -384,7 +409,10 @@ def run_desktop_app(
                 pystray.MenuItem("Quit", _quit),
             ),
         )
-        tray.run_detached()
+        try:
+            tray.run_detached()
+        except Exception:
+            tray = None
 
         try:
             if browser_only:
@@ -394,6 +422,8 @@ def run_desktop_app(
             else:
                 try:
                     import webview
+
+                    webview_data_dir = _resolve_webview_storage_dir()
 
                     win = webview.create_window(
                         "Nullis",
@@ -424,7 +454,11 @@ def run_desktop_app(
 
                     win.events.shown += _on_shown
                     win.events.closing += _on_closing
-                    webview.start(icon=str(app_icon) if app_icon else None)
+                    webview.start(
+                        private_mode=False,
+                        storage_path=str(webview_data_dir),
+                        icon=str(app_icon) if app_icon else None,
+                    )
                 except Exception:
                     window_ref["window"] = None
                     webbrowser.open(url)

@@ -44,6 +44,7 @@ from rag_agent.eval import (
     list_pillar_benchmarks,
     run_evaluation,
     run_four_pillar_benchmark,
+    run_self_contained_eval,
 )
 from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
 from rag_agent.extractor import batch_extract
@@ -1798,6 +1799,8 @@ def create_app(
             }
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             store.close()
 
@@ -2650,6 +2653,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             store.close()
 
@@ -2744,12 +2749,23 @@ def create_app(
         eval_dir = resolve_bundled_eval_dir()
         if not eval_dir.exists():
             return {"sets": []}
-        sets = [
-            str(p)
-            for p in sorted(eval_dir.glob("*.json"))
-            if not p.name.startswith("results_")
-        ]
-        return {"sets": sets}
+        valid_sets: list[Path] = []
+        for p in sorted(eval_dir.glob("*.json")):
+            if p.name.startswith("results_"):
+                continue
+            try:
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            q_list = parsed.get("questions") if isinstance(parsed, dict) else parsed
+            if (
+                isinstance(q_list, list)
+                and len(q_list) > 0
+                and all(isinstance(x, dict) and "question" in x for x in q_list[:3])
+            ):
+                valid_sets.append(p)
+        valid_sets.sort(key=lambda p: (0 if p.name == "sample_questions.json" else 1, p.name.lower()))
+        return {"sets": [str(p) for p in valid_sets]}
 
     @app.get("/api/eval/performance")
     def get_eval_performance() -> dict[str, Any]:
@@ -2775,6 +2791,7 @@ def create_app(
             think=req.think,
         )
         eval_path: Path | None = None
+        parsed_file: Any = None
         if req.questions is None:
             eval_root = resolve_bundled_eval_dir().resolve()
             if req.eval_file:
@@ -2790,6 +2807,26 @@ def create_app(
                 eval_path = cand
             else:
                 eval_path = eval_root / "sample_questions.json"
+            if not eval_path.exists():
+                raise HTTPException(
+                    status_code=404, detail=f"Evaluation file not found: {eval_path}"
+                )
+            parsed_file = json.loads(eval_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(parsed_file, dict)
+                and isinstance(parsed_file.get("documents"), list)
+                and isinstance(parsed_file.get("questions"), list)
+            ):
+                try:
+                    return run_self_contained_eval(
+                        rt,
+                        parsed_file,
+                        cfg=cfg,
+                        compare_baseline=req.compare_baseline,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         store = rt.open_store(cfg, cfg.active_workspace)
         try:
             if store.total_chunks() == 0:
@@ -2798,10 +2835,6 @@ def create_app(
                     detail=f"Workspace '{cfg.active_workspace}' has no indexed chunks.",
                 )
             agent = rt.create_agent(cfg, store)
-            if eval_path is not None and not eval_path.exists():
-                raise HTTPException(
-                    status_code=404, detail=f"Evaluation file not found: {eval_path}"
-                )
             return run_evaluation(
                 agent=agent,
                 eval_file=eval_path,
@@ -2811,6 +2844,8 @@ def create_app(
             )
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             store.close()
 
@@ -2828,6 +2863,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # ---- Phase 9: Updates, Windows Shell Integration, Templates, Audit & License ----
 

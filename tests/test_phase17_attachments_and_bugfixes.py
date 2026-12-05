@@ -313,6 +313,107 @@ class Phase17AttachmentsAndBugfixesTests(unittest.TestCase):
         self.assertNotIn("flex:wrap;", models_js)
         self.assertIn(".chat-drop-overlay *", app_css)
 
+    def test_benchmark_crash_fixes_and_windowless_webview_hardening(self) -> None:
+        import logging
+
+        from rag_agent import desktop, eval as eval_mod
+        from rag_agent.ingestion import sync_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eval_dir = root / "eval"
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            (eval_dir / "bad_fixture.json").write_text('{"entities": []}', encoding="utf-8")
+            (eval_dir / "finbalance_sample.json").write_text(
+                (ROOT / "eval" / "finbalance_sample.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (eval_dir / "sample_questions.json").write_text(
+                '[{"id": "q1", "question": "What is the limit?"}]',
+                encoding="utf-8",
+            )
+            sample_doc = root / "doc.txt"
+            sample_doc.write_text("Limit is 128 MB.", encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "RAG_INDEX_DIR": str(root / "index"),
+                    "RAG_LOGS_DIR": str(root / "logs"),
+                    "RAG_CONFIG_FILE": str(root / "config.json"),
+                },
+                clear=False,
+            ):
+                rt = ServerRuntime(
+                    config_path=root / "config.json",
+                    embedder_factory=lambda _c: FakeEmbedder(),
+                    reranker_factory=lambda _c: FakeReranker(),
+                    provider_factory=lambda _c: _CapturingVisionProvider(vision=False),
+                )
+                cfg = rt.load_config()
+                store = rt.open_store(cfg, "default")
+                try:
+                    sync_paths([sample_doc], store, rt.create_embedder(cfg), cfg)
+                finally:
+                    store.close()
+
+                app = create_app(runtime=rt, enable_watcher=False)
+                with (
+                    patch("rag_agent.server.app.resolve_bundled_eval_dir", return_value=eval_dir),
+                    TestClient(app) as client,
+                ):
+                    r_sets = client.get("/api/eval/sets")
+                    self.assertEqual(r_sets.status_code, 200)
+                    sets = r_sets.json()["sets"]
+                    self.assertEqual(len(sets), 2)
+                    self.assertTrue(sets[0].endswith("sample_questions.json"))
+                    self.assertTrue(any(s.endswith("finbalance_sample.json") for s in sets))
+                    self.assertFalse(any("bad_fixture.json" in s for s in sets))
+
+                    r_bad = client.post(
+                        "/api/eval/run",
+                        json={"eval_file": str(eval_dir / "bad_fixture.json"), "workspace": "default"},
+                    )
+                    self.assertEqual(r_bad.status_code, 400)
+                    self.assertIn("JSON list", r_bad.json()["detail"])
+
+                    r_fin = client.post(
+                        "/api/eval/run",
+                        json={"eval_file": str(eval_dir / "finbalance_sample.json"), "workspace": "default"},
+                    )
+                    self.assertEqual(r_fin.status_code, 200, r_fin.text)
+                    self.assertEqual(r_fin.json()["qa"]["total"], 3)
+
+        eval_src = Path(eval_mod.__file__).read_text(encoding="utf-8")
+        self.assertIn("ignore_cleanup_errors=True", eval_src)
+
+        desktop_src = Path(desktop.__file__).read_text(encoding="utf-8")
+        self.assertIn("private_mode=False", desktop_src)
+        self.assertNotIn("WEBVIEW2_USER_DATA_FOLDER", desktop_src)
+
+        with tempfile.TemporaryDirectory() as wv_tmp:
+            wv_env = {"LOCALAPPDATA": wv_tmp} if os.name == "nt" else {}
+            with (
+                patch.dict(os.environ, wv_env, clear=False),
+                patch("rag_agent.config.is_packaged_windows_app", return_value=False),
+            ):
+                wv_dir = desktop._resolve_webview_storage_dir()
+                self.assertTrue(wv_dir.is_absolute())
+                self.assertTrue(wv_dir.is_dir())
+                self.assertEqual(wv_dir.name, "webview2")
+                self.assertNotIn("Program Files", str(wv_dir))
+
+        bad_logger = logging.getLogger("nullis.test.none_stream")
+        handler = logging.StreamHandler(None)
+        handler.setStream(None)
+        bad_logger.addHandler(handler)
+        try:
+            with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):
+                desktop.ensure_windowless_stdio()
+            self.assertIsNotNone(handler.stream)
+        finally:
+            bad_logger.removeHandler(handler)
+
 
 if __name__ == "__main__":
     unittest.main()

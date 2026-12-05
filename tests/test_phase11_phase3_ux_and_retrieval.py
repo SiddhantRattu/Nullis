@@ -72,12 +72,15 @@ class Phase11Phase3Tests(unittest.TestCase):
 
         self.assertEqual(len(seen_calls), 2)
         for call_info in seen_calls:
-            self.assertEqual(call_info["creationflags"], create_no_win)
             if os.name == "nt":
+                self.assertEqual(call_info["creationflags"], create_no_win)
                 si = call_info["startupinfo"]
                 self.assertIsNotNone(si)
                 self.assertTrue(bool(si.dwFlags & subprocess.STARTF_USESHOWWINDOW))
                 self.assertEqual(si.wShowWindow, subprocess.SW_HIDE)
+            else:
+                self.assertEqual(call_info["creationflags"], 0)
+                self.assertIsNone(call_info["startupinfo"])
 
     def test_visual_pdf_bounding_box_source_inspector(self) -> None:
         chat_js = (ROOT / "src" / "rag_agent" / "ui" / "views" / "chat.js").read_text(

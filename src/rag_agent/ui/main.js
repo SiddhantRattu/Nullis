@@ -5,6 +5,7 @@ import { registerChatView } from "./views/chat.js";
 import { registerEnterpriseView } from "./views/enterprise.js";
 import { registerExtractView } from "./views/extract.js";
 import { registerFinetuneView } from "./views/finetune.js";
+import { registerGuideView } from "./views/guide.js";
 import { registerKnowledgeView } from "./views/knowledge.js";
 import { registerModelsView } from "./views/models.js";
 import { registerSettingsView } from "./views/settings.js";
@@ -34,7 +35,31 @@ function setThemeMode(mode, { silent = false } = {}) {
   }
 }
 
+function resolveViewLabel(view) {
+  if (!view) return "";
+  if (!appState.proActive && view.unlicensedLabel) return view.unlicensedLabel;
+  if (appState.uiMode !== "developer" && view.generalLabel) return view.generalLabel;
+  return view.label;
+}
+
+function updateSidebarDocsDisplay() {
+  const el = $("sidebar-docs");
+  if (!el) return;
+  if (appState.vaultLocked) {
+    el.textContent = appState.uiMode === "developer" ? "Vault locked · docs encrypted" : "Vault locked · files encrypted";
+    return;
+  }
+  const docs = Number(appState.docCount || 0);
+  const chunks = Number(appState.chunkCount || 0);
+  if (appState.uiMode !== "developer") {
+    el.textContent = docs === 0 ? "No files added yet" : `${docs} ${docs === 1 ? "file" : "files"} ready`;
+  } else {
+    el.textContent = `${docs} docs · ${chunks} chunks`;
+  }
+}
+
 function applyUiModeAndVisibility(mode) {
+  const prevMode = appState.uiMode;
   const norm = mode === "developer" ? "developer" : "general";
   appState.uiMode = norm;
   document.documentElement.dataset.uiMode = norm;
@@ -51,13 +76,21 @@ function applyUiModeAndVisibility(mode) {
     btn.classList.toggle("hidden", !visible);
     const lblEl = btn.querySelector(".nav-label");
     if (lblEl) {
-      lblEl.textContent = !appState.proActive && view.unlicensedLabel ? view.unlicensedLabel : view.label;
+      lblEl.textContent = resolveViewLabel(view);
     }
   });
+
+  updateSidebarDocsDisplay();
+  if (typeof appState.providerConnected === "boolean") {
+    applyProviderStatusUi(appState.providerConnected, appState._lastStatusProvider || appState.provider, appState._lastStatusErr || "");
+  }
 
   const active = byId.get(appState.activeView);
   if (active && !isViewVisible(active)) {
     navigate("chat");
+  }
+  if (prevMode !== norm) {
+    emit("ui:mode-changed", norm);
   }
 }
 
@@ -67,23 +100,30 @@ function applyProviderStatusUi(ok, providerName, errMsg = "") {
   const label = providerName || appState.provider || "ollama";
   const connected = Boolean(ok);
   appState.providerConnected = connected;
+  appState._lastStatusProvider = label;
+  appState._lastStatusErr = errMsg;
+  const isDev = appState.uiMode === "developer";
   $("btn-sidebar-reconnect")?.classList.toggle("hidden", connected);
   $("provider-offline-banner")?.classList.toggle("hidden", connected);
   if (connected) {
     $("health-dot").className = "dot dot-ok";
-    $("health-text").textContent = `${label} connected`;
+    $("health-text").textContent = isDev ? `${label} connected` : "AI Ready";
   } else {
     $("health-dot").className = "dot dot-err";
-    $("health-text").textContent = `${label} offline`;
+    $("health-text").textContent = isDev ? `${label} offline` : "AI Paused";
     const msgEl = $("provider-offline-msg");
     if (msgEl) {
-      msgEl.textContent = errMsg
-        ? `Unable to reach ${label} (${errMsg}). Click Reconnect to start and connect automatically.`
-        : `Unable to reach ${label}. Click Reconnect to start and connect automatically.`;
+      if (!isDev) {
+        msgEl.textContent = "Your local AI is paused. Click Reconnect or pick a built-in model.";
+      } else {
+        msgEl.textContent = errMsg
+          ? `Unable to reach ${label} (${errMsg}). Click Reconnect to start and connect automatically.`
+          : `Unable to reach ${label}. Click Reconnect to start and connect automatically.`;
+      }
     }
     const hfBtn = $("btn-banner-hf-fallback");
     if (hfBtn) {
-      hfBtn.textContent = label === "huggingface" ? "Open Models (HF)" : "Use Built-in HF Models";
+      hfBtn.textContent = label === "huggingface" ? (isDev ? "Open Models (HF)" : "Open AI Models") : (isDev ? "Use Built-in HF Models" : "Pick Built-in AI Model");
     }
   }
 }
@@ -160,13 +200,19 @@ async function syncGlobalState() {
     appState.activeModel = health.llm_model || "";
     appState.provider = health.provider || "ollama";
     appState.vaultLocked = Boolean(health.vault_locked);
+    appState.ragMode = health.rag_mode || "auto";
+    if (typeof health.think === "boolean") {
+      appState.think = health.think;
+    }
 
     $("vault-locked-banner")?.classList.toggle("hidden", !appState.vaultLocked);
     $("sidebar-ws").textContent = appState.workspace;
     $("sidebar-model").textContent = `Model: ${health.llm_model}`;
 
     if (appState.vaultLocked) {
-      $("sidebar-docs").textContent = "Vault locked · docs encrypted";
+      appState.docCount = 0;
+      appState.chunkCount = 0;
+      updateSidebarDocsDisplay();
       let modelsErr = null;
       const [modelsData, pluginData] = await Promise.all([
         apiJson("/api/models").catch((e) => {
@@ -188,7 +234,9 @@ async function syncGlobalState() {
       return;
     }
 
-    $("sidebar-docs").textContent = `${health.doc_count} docs · ${health.chunk_count} chunks`;
+    appState.docCount = Number(health.doc_count || 0);
+    appState.chunkCount = Number(health.chunk_count || 0);
+    updateSidebarDocsDisplay();
 
     let modelsErr = null;
     let wsErr = null;
@@ -257,7 +305,7 @@ function setupCommandPalette() {
     ...getViews()
       .filter(isViewVisible)
       .map((v) => ({
-        label: `Go to ${!appState.proActive && v.unlicensedLabel ? v.unlicensedLabel : v.label}`,
+        label: `Go to ${resolveViewLabel(v)}`,
         hint: "View",
         run: () => navigate(v.id),
       })),
@@ -456,6 +504,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   registerEnterpriseView();
   registerSettingsView();
   registerBenchmarksView();
+  registerGuideView();
 
   // Discover optional Pro UI modules & IT policy before mounting sidebar views
   appState.proInstalled = false;
@@ -549,7 +598,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     btn.className = "nav-btn";
     btn.dataset.view = v.id;
     const iconHtml = v.iconHtml || `<span class="nav-icon">${esc(v.icon)}</span>`;
-    const label = !appState.proActive && v.unlicensedLabel ? v.unlicensedLabel : v.label;
+    const label = resolveViewLabel(v);
     btn.innerHTML = `${iconHtml}<span class="nav-label">${esc(label)}</span>`;
     if (!isViewVisible(v)) btn.classList.add("hidden");
     btn.addEventListener("click", () => navigate(v.id));
@@ -581,6 +630,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   setInterval(() => {
     if (!document.hidden) void checkProviderHeartbeat({ notify: true });
   }, 8000);
+  window.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+  });
+  window.addEventListener("drop", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+  });
   window.addEventListener("focus", () => {
     void checkProviderHeartbeat({ notify: true });
   });

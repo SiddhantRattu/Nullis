@@ -56,7 +56,7 @@ function buildGeneralPresets(hw) {
       embed_provider: "onnx",
       embed_device: "cpu",
       embed_model: "nomic-ai/nomic-embed-text-v1.5",
-      reranker_model: "cross-encoder/ettin-reranker-17m-v1",
+      reranker_model: "cross-encoder/ettin-reranker-32m-v1",
       reranker_device: "cpu",
       rag_mode: "auto",
       temperature: 0.1,
@@ -87,7 +87,7 @@ function buildGeneralPresets(hw) {
       embed_provider: "onnx",
       embed_device: "cpu",
       embed_model: "nomic-ai/nomic-embed-text-v1.5",
-      reranker_model: "jinaai/jina-reranker-v1-turbo-en",
+      reranker_model: "cross-encoder/ettin-reranker-32m-v1",
       reranker_device: "cpu",
       rag_mode: "agent",
       temperature: 0.1,
@@ -475,7 +475,8 @@ export function registerSettingsView() {
                 <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="nomic-ai/nomic-embed-text-v1.5">nomic-v1.5 (ONNX CPU · 131 MB)</button>
                 <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/embeddinggemma-300m-ONNX">embeddinggemma-300m (CPU · 295 MB)</button>
                 <button type="button" class="btn btn-ghost btn-sm preset-embed" data-model="onnx-community/Qwen3-Embedding-0.6B-ONNX">Qwen3-Embed-0.6B (CPU · 585 MB)</button>
-                <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ettin-reranker-17m-v1">Ettin-17M (CPU · ~16ms)</button>
+                <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ettin-reranker-32m-v1">Ettin-32M INT8 (English Default)</button>
+                <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="cross-encoder/ettin-reranker-17m-v1">Ettin-17M (Fast · ~16ms)</button>
                 <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="jinaai/jina-reranker-v1-turbo-en">Jina-Turbo INT8 (CPU · ~38ms)</button>
                 <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="mixedbread-ai/mxbai-rerank-xsmall-v1">mxbai-xsmall (Apache-2.0)</button>
                 <button type="button" class="btn btn-ghost btn-sm preset-reranker" data-model="BAAI/bge-reranker-v2-m3">bge-reranker-v2-m3 (Multilingual)</button>

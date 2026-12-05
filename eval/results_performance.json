@@ -1,0 +1,198 @@
+{
+  "metadata": {
+    "version": "0.2.2",
+    "timestamp_utc": "2026-12-05T14:58:12.210568+00:00",
+    "hardware": {
+      "os": "Windows-11-10.0.26300-SP0",
+      "python": "3.14.4",
+      "cpu_count": null,
+      "ram_total_gb": 15.71,
+      "gpu_name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "gpu_vram_mb": null,
+      "ollama_flash_attention": true,
+      "ollama_kv_cache_type": "q4_0"
+    },
+    "config": {
+      "provider": "ollama",
+      "llm_model": "qwen3.5:4b",
+      "rag_mode": "direct",
+      "embed_provider": "ollama",
+      "embed_model": "nomic-embed-text:latest",
+      "reranker_model": "cross-encoder/ettin-reranker-32m-v1",
+      "reranker_device": "cpu",
+      "num_ctx": 8192,
+      "think": false
+    }
+  },
+  "sample_qa": {
+    "model": "qwen3.5:4b",
+    "think": false,
+    "retrieval": {
+      "count": 6,
+      "dense_recall_at_5": 1.0,
+      "hybrid_recall_at_5": 1.0,
+      "reranked_recall_at_5": 1.0,
+      "reranked_mrr_at_5": 1.0,
+      "reranked_keyword_recall_at_5": 1.0
+    },
+    "qa": {
+      "total": 8,
+      "pass_rate": 0.375,
+      "answerable_keyword_acc": 1.0,
+      "citation_rate": 0.16666666666666666,
+      "refusal_acc": 1.0,
+      "baseline_answerable_keyword_acc": 0.3194444444444444,
+      "citation_support_rate": 1.0,
+      "error_breakdown": {
+        "pass": 3,
+        "retrieval_error": 0,
+        "reasoning_error": 5,
+        "hallucination": 0
+      }
+    },
+    "latency_s": {
+      "rag_mean": 10.56,
+      "rag_median": 10.29,
+      "baseline_mean": 7.32,
+      "baseline_median": 8.07
+    }
+  },
+  "four_pillars": {
+    "model": "qwen3.5:4b",
+    "overall": {
+      "pillar_count": 4,
+      "avg_reranked_recall_at_5": 1.0,
+      "avg_pass_rate": 0.75,
+      "error_breakdown": {
+        "pass": 9,
+        "retrieval_error": 0,
+        "reasoning_error": 3,
+        "hallucination": 0
+      }
+    },
+    "pillars": [
+      {
+        "pillar": "financebench",
+        "name": "FinanceBench (SEC 10-K Numerical QA)",
+        "count": 3,
+        "dense_recall_at_5": 1.0,
+        "reranked_recall_at_5": 1.0,
+        "reranked_mrr_at_5": 1.0,
+        "pass_rate": 0.6667,
+        "answerable_keyword_acc": 1.0,
+        "citation_rate": 0.5,
+        "citation_support_rate": 1.0,
+        "refusal_acc": 1.0,
+        "avg_latency_s": null
+      },
+      {
+        "pillar": "frames",
+        "name": "Harvard FRAMES (Multi-Hop & Numerical)",
+        "count": 3,
+        "dense_recall_at_5": 1.0,
+        "reranked_recall_at_5": 1.0,
+        "reranked_mrr_at_5": 1.0,
+        "pass_rate": 0.6667,
+        "answerable_keyword_acc": 1.0,
+        "citation_rate": 0.5,
+        "citation_support_rate": 1.0,
+        "refusal_acc": 1.0,
+        "avg_latency_s": null
+      },
+      {
+        "pillar": "kramabench",
+        "name": "MIT KramaBench (Tabular + Text Synthesis)",
+        "count": 3,
+        "dense_recall_at_5": 1.0,
+        "reranked_recall_at_5": 1.0,
+        "reranked_mrr_at_5": 1.0,
+        "pass_rate": 1.0,
+        "answerable_keyword_acc": 1.0,
+        "citation_rate": 1.0,
+        "citation_support_rate": 1.0,
+        "refusal_acc": 1.0,
+        "avg_latency_s": null
+      },
+      {
+        "pillar": "legal_rag_bench",
+        "name": "Legal RAG Bench (Clause Grounding & Hallucination)",
+        "count": 3,
+        "dense_recall_at_5": 1.0,
+        "reranked_recall_at_5": 1.0,
+        "reranked_mrr_at_5": 1.0,
+        "pass_rate": 0.6667,
+        "answerable_keyword_acc": 1.0,
+        "citation_rate": 0.5,
+        "citation_support_rate": 1.0,
+        "refusal_acc": 1.0,
+        "avg_latency_s": null
+      }
+    ]
+  },
+  "engine_microbenchmarks": {
+    "quantized_shortlist_cascade": {
+      "corpus_chunks": 2000,
+      "vector_dim": 768,
+      "top_k": 5,
+      "exact_median_ms": 2.592,
+      "exact_p95_ms": 2.822,
+      "cascade_median_ms": 1.497,
+      "cascade_p95_ms": 1.757,
+      "median_ms": 1.497,
+      "p95_ms": 1.757,
+      "speedup_x": 1.73,
+      "top5_overlap": 0.36,
+      "backend": "sqlite-vec"
+    },
+    "hybrid_search_fts_vec": {
+      "runs": 20,
+      "median_ms": 6.266,
+      "mean_ms": 6.16,
+      "p95_ms": 6.749,
+      "corpus_chunks": 2000,
+      "lexical_backend": "fts5",
+      "vector_backend": "sqlite-vec"
+    },
+    "local_mcp_rpc": {
+      "runs": 30,
+      "median_ms": 6.205,
+      "mean_ms": 6.82,
+      "p95_ms": 7.35,
+      "verified_pins": true
+    },
+    "duckdb_readonly_sql": {
+      "runs": 10,
+      "median_ms": 47.711,
+      "mean_ms": 47.683,
+      "p95_ms": 50.183,
+      "rows_queried": 10000,
+      "groups_returned": 4
+    },
+    "citefix_trust_calibration": {
+      "runs": 50,
+      "median_ms": 0.041,
+      "mean_ms": 0.042,
+      "p95_ms": 0.045,
+      "trust_tier": "verified"
+    },
+    "reconcile_and_clause_diff": {
+      "runs": 20,
+      "median_ms": 114.053,
+      "mean_ms": 120.502,
+      "p95_ms": 144.516,
+      "clauses_compared": 20
+    },
+    "eu_ai_act_ed25519_provenance": {
+      "runs": 12,
+      "median_ms": 70.585,
+      "mean_ms": 71.644,
+      "p95_ms": 75.869,
+      "formats": [
+        "md",
+        "docx",
+        "pdf"
+      ],
+      "all_verified": true
+    }
+  }
+}

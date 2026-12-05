@@ -337,6 +337,19 @@ def _register_tables(conn: Any, tables: list[dict[str, str]]) -> dict[str, list[
     return schemas
 
 
+def _apply_duckdb_security_locks(conn: Any) -> None:
+    """Apply defense-in-depth extension, filesystem, resource, and configuration locks."""
+    conn.execute("SET autoload_known_extensions = false")
+    conn.execute("SET autoinstall_known_extensions = false")
+    conn.execute("SET allow_community_extensions = false")
+    conn.execute("SET enable_external_access = false")
+    conn.execute("SET disabled_filesystems = 'LocalFileSystem'")
+    conn.execute("SET memory_limit = '512MB'")
+    conn.execute("SET threads = 2")
+    conn.execute("SET max_temp_directory_size = '0MB'")
+    conn.execute("SET lock_configuration = true")
+
+
 def execute_table_query(
     store: HybridStore,
     sql: str,
@@ -382,12 +395,7 @@ def execute_table_query(
 
     try:
         schemas = _register_tables(conn, tables)
-        # Apply hard memory/CPU/disk caps and lock down external access before untrusted SQL
-        conn.execute("SET memory_limit = '512MB'")
-        conn.execute("SET threads = 2")
-        conn.execute("SET max_temp_directory_size = '0MB'")
-        conn.execute("SET enable_external_access = false")
-        conn.execute("SET lock_configuration = true")
+        _apply_duckdb_security_locks(conn)
 
         timed_out = False
 

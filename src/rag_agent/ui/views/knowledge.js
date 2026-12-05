@@ -22,9 +22,9 @@ function renderDocsTable(filterText = "") {
     const ext = (d.filename.split(".").pop() || "file").toUpperCase();
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td><span class="ext-badge ext-${esc(ext.toLowerCase())}">${esc(ext)}</span> ${esc(d.filename)}</td>
+      <td>${esc(d.filename)}</td>
       <td>${esc(d.page_count)}</td>
-      <td>${esc(d.chunk_count)}</td>
+      <td class="dev-only">${esc(d.chunk_count)}</td>
       <td class="muted small">${esc((d.indexed_at || "").slice(0, 19))}</td>
       <td><button class="btn btn-danger btn-sm" data-del-doc="${esc(d.doc_id)}">Delete</button></td>
     `;
@@ -124,6 +124,7 @@ export function registerKnowledgeView() {
   registerView({
     id: "kb",
     label: "Knowledge Base",
+    generalLabel: "My Files",
     icon: "📚",
     iconHtml: icon("kb"),
     order: 20,
@@ -131,27 +132,27 @@ export function registerKnowledgeView() {
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
-          <h2>Knowledge Base<span class="dev-only"> &amp; Retrieval Debugger</span></h2>
-          <button class="btn btn-primary" id="btn-sync-now">Sync Watched Folders</button>
+          <h2><span class="general-only">My Files</span><span class="dev-only">Knowledge Base &amp; Retrieval Debugger</span></h2>
+          <button class="btn btn-primary dev-only" id="btn-sync-now">Sync Watched Folders</button>
         </header>
 
         <div class="grid-2">
           <div class="card">
-            <h3>Workspaces</h3>
+            <h3><span class="general-only">Projects</span><span class="dev-only">Workspaces</span></h3>
             <div class="row-gap">
               <select id="kb-ws-select"></select>
               <button class="btn btn-ghost" id="btn-ws-activate">Set Active</button>
               <button class="btn btn-danger" id="btn-ws-delete">Delete</button>
             </div>
             <div class="row-gap mt-sm">
-              <input type="text" id="kb-ws-new" placeholder="New workspace (e.g. papers)">
+              <input type="text" id="kb-ws-new" placeholder="New project name (e.g. taxes)">
               <button class="btn btn-primary" id="btn-ws-create">Create</button>
             </div>
-            <div class="muted small mt-sm" id="kb-ws-meta">-</div>
+            <div class="muted small mt-sm dev-only" id="kb-ws-meta">-</div>
           </div>
 
           <div class="card">
-            <h3>Upload Documents</h3>
+            <h3><span class="general-only">Add Files</span><span class="dev-only">Upload Documents</span></h3>
             <div class="dropzone" id="dropzone">
               <div class="muted">${icon("upload")}</div>
               <p style="margin:6px 0 4px;">Drag &amp; drop files here or click to upload</p>
@@ -168,8 +169,8 @@ export function registerKnowledgeView() {
               <input type="file" id="file-input" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.csv" hidden>
             </div>
             <div class="row-gap mt-sm wrap">
-              <label class="check-label"><input type="checkbox" id="ingest-ocr"> OCR (Scanned PDFs)</label>
-              <label class="check-label"><input type="checkbox" id="ingest-vision"> Vision Diagrams</label>
+              <label class="check-label"><input type="checkbox" id="ingest-ocr"> <span class="general-only">Read scanned PDFs &amp; images</span><span class="dev-only">OCR (Scanned PDFs)</span></label>
+              <label class="check-label dev-only"><input type="checkbox" id="ingest-vision"> Vision Diagrams</label>
               <label class="check-label dev-only"><input type="checkbox" id="ingest-contextual"> Contextual Summaries</label>
             </div>
             <div class="muted small mt-sm" id="upload-status"></div>
@@ -178,16 +179,16 @@ export function registerKnowledgeView() {
 
         <div class="card">
           <div class="row-between mb-sm">
-            <h3>Indexed Documents</h3>
-            <input type="text" id="kb-doc-filter" placeholder="Filter documents..." style="max-width: 240px;">
+            <h3><span class="general-only">Your Files</span><span class="dev-only">Indexed Documents</span></h3>
+            <input type="text" id="kb-doc-filter" placeholder="Filter files..." style="max-width: 240px;">
           </div>
           <table class="data-table">
             <thead>
               <tr>
                 <th>Filename</th>
                 <th>Pages/Sheets</th>
-                <th>Chunks</th>
-                <th>Indexed At</th>
+                <th class="dev-only">Chunks</th>
+                <th>Added</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -195,7 +196,7 @@ export function registerKnowledgeView() {
           </table>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2 dev-only">
           <div class="card">
             <div class="row-between">
               <h3>Watched Folders (Watchdog)</h3>
@@ -392,7 +393,7 @@ export function registerKnowledgeView() {
           appState.workspaces.forEach((name) => {
             kbSel.add(new Option(name, name, false, name === current));
           });
-          if (appState.activeView === "knowledge") {
+          if (appState.activeView === "kb") {
             void loadKnowledgeBase();
           }
         }

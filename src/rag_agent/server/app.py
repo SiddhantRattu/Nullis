@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
+import sys
+import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -21,8 +26,13 @@ from pydantic import BaseModel, Field
 
 from rag_agent import __version__, win_integration
 from rag_agent.agent import serialize_sources
-from rag_agent.citefix import verify_citations
-from rag_agent.config import is_packaged_windows_app, resolve_hf_models_dir, resolve_hf_runtime_dir
+from rag_agent.citefix import NeuralSpanVerifier, calibrate_trust_score, verify_citations
+from rag_agent.config import (
+    is_packaged_windows_app,
+    resolve_bundled_eval_dir,
+    resolve_hf_models_dir,
+    resolve_hf_runtime_dir,
+)
 from rag_agent.embeddings import DEFAULT_ONNX_EMBED_MODEL, ONNX_EMBED_PRESETS
 from rag_agent.enterprise import (
     export_audit_log_report,
@@ -38,7 +48,7 @@ from rag_agent.eval import (
 from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
-from rag_agent.ingestion import SUPPORTED_EXTENSIONS, sync_paths
+from rag_agent.ingestion import SUPPORTED_EXTENSIONS, extract_pages, sync_paths
 from rag_agent.model_hub import (
     CURATED_HF_MODELS,
     build_catalog,
@@ -51,6 +61,7 @@ from rag_agent.model_hub import (
     verify_hf_token,
 )
 from rag_agent.pdf_inspector import render_pdf_page_with_highlights
+from rag_agent.provenance import build_output_path_map
 from rag_agent.plugins import (
     ProFeatureRequiredError,
     get_active_policy_overrides,
@@ -140,7 +151,7 @@ class SearchRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: str
+    question: str = ""
     thread_id: str | None = None
     workspace: str | None = None
     history: list[dict[str, str]] | None = None
@@ -149,6 +160,7 @@ class ChatRequest(BaseModel):
     rag_mode: str | None = None
     assistant_mode: str = "rag"
     think: bool | None = None
+    attachments: list[dict[str, Any]] | None = None
 
 
 class MemoryCreateRequest(BaseModel):
@@ -195,7 +207,7 @@ class ExtractRequest(BaseModel):
 
 
 class FinetuneExportRequest(BaseModel):
-    mode: str = "all"
+    mode: str = "grpo"
     base_model: str = "unsloth/Qwen3-4B-unsloth-bnb-4bit"
     include_high_conf_traces: bool = False
 
@@ -235,6 +247,14 @@ class LicenseActivateRequest(BaseModel):
 class CiteVerifyRequest(BaseModel):
     answer: str
     sources: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class VerifySpansRequest(BaseModel):
+    answer: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    model: str = NeuralSpanVerifier.DEFAULT_MODEL
+    allow_download: bool = False
+    threshold: float = 0.5
 
 
 class PillarEvalRequest(BaseModel):
@@ -302,11 +322,21 @@ _VAULT_LOCKED_PREFIXES: tuple[str, ...] = (
     "/api/memory",
     "/api/search",
     "/api/extract",
+    "/api/compliance",
     "/api/audit",
     "/api/eval",
     "/api/finetune",
     "/api/traces",
 )
+
+CHAT_ATTACHMENT_IMG_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+CHAT_ATTACHMENT_TEXT_EXTS: set[str] = {
+    ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".log", ".py", ".js", ".ts", ".html", ".css", ".sql",
+}
+CHAT_ATTACHMENT_DOC_EXTS: set[str] = set(SUPPORTED_EXTENSIONS) | CHAT_ATTACHMENT_TEXT_EXTS
+_MAX_CHAT_ATT_FILES: int = 10
+_MAX_CHAT_ATT_BYTES: int = 20 * 1024 * 1024  # 20 MB per attachment
+_MAX_CHAT_ATT_CHARS: int = 24_000
 
 _ALLOWED_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
 _ALLOWED_ORIGIN_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "tauri.localhost"}
@@ -358,19 +388,62 @@ _VAULT_LOCKED_DOC_REPLY = (
 )
 
 
+def _format_chat_attachments(
+    attachments: list[dict[str, Any]] | None,
+    *,
+    vision_supported: bool,
+) -> tuple[str, list[str], list[str]]:
+    """Build prompt text context, base64 image payloads, and display names for chat attachments."""
+    blocks: list[str] = []
+    images_b64: list[str] = []
+    names: list[str] = []
+    for item in attachments or []:
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("filename") or "attachment").strip() or "attachment"
+        kind = str(item.get("kind") or "document").strip().lower()
+        names.append(fname)
+        if kind == "image":
+            ocr_txt = str(item.get("ocr_text") or "").strip()
+            b64 = str(item.get("image_b64") or "").strip()
+            if b64.startswith("data:") and ";base64," in b64:
+                b64 = b64.split(";base64,", 1)[1]
+            if vision_supported and b64:
+                images_b64.append(b64)
+            img_lines = [f"[Attached Image: {fname}]"]
+            if ocr_txt:
+                img_lines.append(f"Extracted text (OCR):\n{ocr_txt[:_MAX_CHAT_ATT_CHARS]}")
+            elif not vision_supported:
+                img_lines.append(
+                    "(No text was detected by local OCR, and the active model does not support direct image input; "
+                    "select a vision-capable model or describe the image.)"
+                )
+            img_lines.append("[/Attached Image]")
+            blocks.append("\n".join(img_lines))
+        else:
+            txt = str(item.get("text") or "").strip()
+            if len(txt) > _MAX_CHAT_ATT_CHARS:
+                txt = txt[:_MAX_CHAT_ATT_CHARS] + "\n...[truncated]..."
+            blocks.append(f"[Attached File: {fname}]\n{txt or '(empty file)'}\n[/Attached File]")
+    return "\n\n".join(blocks), images_b64, names
+
+
 def _build_locked_general_messages(
     question: str,
     history: list[dict[str, str]] | None = None,
-) -> list[dict[str, str]]:
+    *,
+    attachment_context: str = "",
+    images: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Build chat messages for General Nullis conversation while documents remain sealed."""
-    msgs: list[dict[str, str]] = [
+    msgs: list[dict[str, Any]] = [
         {
             "role": "system",
             "content": (
                 "You are Nullis, a helpful local AI assistant. "
                 "Note: the user's Encrypted Local Vault is currently locked, so if they ask "
-                "you to read or search local documents, politely inform them that you cannot "
-                "access their documents until the vault is unlocked."
+                "you to read or search indexed workspace documents, politely inform them that you cannot "
+                "access their vault until it is unlocked."
             ),
         }
     ]
@@ -379,7 +452,12 @@ def _build_locked_general_messages(
         content = str(item.get("content") or "")
         if role in {"user", "assistant"} and content:
             msgs.append({"role": role, "content": content})
-    msgs.append({"role": "user", "content": question})
+    parts = [p for p in (str(attachment_context or "").strip(), str(question or "").strip()) if p]
+    user_msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(parts)}
+    clean_imgs = [str(im).strip() for im in (images or []) if str(im or "").strip()]
+    if clean_imgs:
+        user_msg["images"] = clean_imgs
+    msgs.append(user_msg)
     return msgs
 
 
@@ -505,7 +583,12 @@ def create_app(
         allow_headers=["*"],
     )
 
-    ui_dir = Path(__file__).resolve().parent.parent / "ui"
+    ui_candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        ui_candidates.append(Path(str(meipass)) / "rag_agent" / "ui")
+    ui_candidates.append(Path(__file__).resolve().parent.parent / "ui")
+    ui_dir = next((p for p in ui_candidates if p.exists()), ui_candidates[-1])
     if ui_dir.exists():
         app.mount("/static", StaticFiles(directory=str(ui_dir)), name="static")
 
@@ -541,6 +624,8 @@ def create_app(
                 "lexical_backend": "locked",
                 "watcher_active": watcher.status()["active"],
                 "ui_mode": cfg.ui_mode,
+                "rag_mode": cfg.rag_mode,
+                "think": cfg.think,
                 "vault_locked": True,
             }
 
@@ -571,6 +656,8 @@ def create_app(
             "lexical_backend": lexical_backend,
             "watcher_active": watcher.status()["active"],
             "ui_mode": cfg.ui_mode,
+            "rag_mode": cfg.rag_mode,
+            "think": cfg.think,
             "vault_locked": False,
         }
 
@@ -1342,7 +1429,17 @@ def create_app(
             deleted = ws_mgr.delete_workspace(norm)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Workspace '{norm}' not found.")
-        if cfg.active_workspace == norm:
+        current = load_user_settings(cfg.config_file)
+        watched = dict(current.get("watched_folders") or cfg.watched_folders or {})
+        if norm in watched:
+            watched.pop(norm, None)
+            current["watched_folders"] = watched
+            if cfg.active_workspace == norm:
+                current["active_workspace"] = "default"
+            save_user_settings(current, path=cfg.config_file)
+            if enable_watcher:
+                watcher.reload(watched)
+        elif cfg.active_workspace == norm:
             set_user_setting("active_workspace", "default", path=cfg.config_file)
         return {"deleted": True, "name": norm}
 
@@ -1397,7 +1494,7 @@ def create_app(
         upload_dir = cfg.index_dir.parent / "data" / "uploads" / norm
         upload_dir.mkdir(parents=True, exist_ok=True)
 
-        saved_paths: list[Path] = []
+        validated_files: list[tuple[UploadFile, str]] = []
         for uf in files:
             raw_name = Path(uf.filename or "").name
             if not raw_name:
@@ -1412,9 +1509,16 @@ def create_app(
                     status_code=400,
                     detail=f"Unsupported file type for '{raw_name}'. Allowed: {sorted(SUPPORTED_EXTENSIONS)}",
                 )
-            dest = upload_dir / raw_name
-            total_read = 0
-            try:
+            validated_files.append((uf, raw_name))
+
+        if not validated_files:
+            raise HTTPException(status_code=400, detail="No valid files uploaded.")
+
+        saved_paths: list[Path] = []
+        try:
+            for uf, raw_name in validated_files:
+                dest = upload_dir / raw_name
+                total_read = 0
                 with dest.open("wb") as out_fh:
                     while True:
                         chunk = await uf.read(1024 * 1024)
@@ -1427,15 +1531,11 @@ def create_app(
                                 detail=f"Uploaded file '{raw_name}' exceeds the 200 MB limit.",
                             )
                         out_fh.write(chunk)
-            except HTTPException:
-                dest.unlink(missing_ok=True)
-                for p in saved_paths:
-                    p.unlink(missing_ok=True)
-                raise
-            saved_paths.append(dest)
-
-        if not saved_paths:
-            raise HTTPException(status_code=400, detail="No valid files uploaded.")
+                saved_paths.append(dest)
+        except Exception:
+            for p in saved_paths:
+                p.unlink(missing_ok=True)
+            raise
 
         try:
             res = await asyncio.to_thread(
@@ -1529,6 +1629,7 @@ def create_app(
         try:
             docs = store.list_documents()
             target = next((d for d in docs if d["doc_id"] == doc_id), None)
+            stored_boxes = store.get_page_boxes(doc_id, page) if target else []
         finally:
             store.close()
         if not target:
@@ -1539,7 +1640,13 @@ def create_app(
             raise HTTPException(status_code=404, detail="Source PDF file not available on disk.")
 
         try:
-            png_bytes, boxes = render_pdf_page_with_highlights(doc_path, page, excerpt=q)
+            png_bytes, boxes = render_pdf_page_with_highlights(
+                doc_path,
+                page,
+                excerpt=q,
+                fallback_boxes=stored_boxes,
+                enable_ocr_fallback=True,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return Response(
@@ -1765,6 +1872,125 @@ def create_app(
             )
         return {"deleted": True, "memory_id": memory_id}
 
+    # ---- Direct Chat File & Image Attachment Parser ----
+
+    @app.post("/api/chat/attachments/parse")
+    async def parse_chat_attachments_endpoint(
+        files: list[UploadFile] = File(...),
+    ) -> dict[str, Any]:
+        """Parse dropped/pasted images or documents into ephemeral per-turn chat context."""
+        if len(files) > _MAX_CHAT_ATT_FILES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Attach at most {_MAX_CHAT_ATT_FILES} files per message.",
+            )
+
+        staged: list[tuple[str, str, bytes]] = []
+        allowed_all = CHAT_ATTACHMENT_IMG_EXTS | CHAT_ATTACHMENT_DOC_EXTS
+        for uf in files:
+            raw_name = Path(uf.filename or "").name or "pasted_image.png"
+            if any(ord(ch) < 32 for ch in raw_name) or Path(raw_name).stem.upper() in _WINDOWS_RESERVED_NAMES:
+                raise HTTPException(status_code=400, detail=f"Invalid filename '{raw_name}'.")
+            suffix = Path(raw_name).suffix.lower()
+            if not suffix and (uf.content_type or "").startswith("image/"):
+                suffix = ".png"
+                raw_name = f"{raw_name}.png"
+            if suffix not in allowed_all:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported chat attachment type '{suffix or raw_name}'.",
+                )
+            data = await uf.read()
+            if len(data) > _MAX_CHAT_ATT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Attachment '{raw_name}' exceeds the 20 MB direct-chat limit.",
+                )
+            if not data:
+                raise HTTPException(status_code=400, detail=f"Attachment '{raw_name}' is empty.")
+            staged.append((raw_name, suffix, data))
+
+        def _extract_sync() -> list[dict[str, Any]]:
+            out_items: list[dict[str, Any]] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                for fname, suffix, raw_bytes in staged:
+                    att_id = f"att_{uuid.uuid4().hex[:10]}"
+                    if suffix in CHAT_ATTACHMENT_IMG_EXTS:
+                        from PIL import Image
+
+                        try:
+                            with Image.open(io.BytesIO(raw_bytes)) as img_obj:
+                                norm_img = img_obj.convert("RGB")
+                                buf = io.BytesIO()
+                                norm_img.save(buf, format="PNG")
+                                png_bytes = buf.getvalue()
+                        except Exception as exc:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Could not decode image '{fname}': {exc}",
+                            ) from exc
+
+                        ocr_text = ""
+                        try:
+                            from rapidocr_onnxruntime import RapidOCR
+
+                            ocr_engine = RapidOCR()
+                            res, _ = ocr_engine(png_bytes)
+                            if res:
+                                ocr_text = "\n".join(
+                                    str(line[1]).strip() for line in res if len(line) >= 2 and str(line[1]).strip()
+                                )
+                        except Exception:
+                            ocr_text = ""
+
+                        b64 = base64.b64encode(png_bytes).decode("ascii")
+                        out_items.append(
+                            {
+                                "id": att_id,
+                                "filename": fname,
+                                "kind": "image",
+                                "mime_type": "image/png",
+                                "size_bytes": len(png_bytes),
+                                "page_count": 1,
+                                "char_count": len(ocr_text),
+                                "ocr_text": ocr_text[:_MAX_CHAT_ATT_CHARS],
+                                "text": "",
+                                "image_b64": b64,
+                                "preview": (ocr_text[:200] if ocr_text else "Image attached"),
+                            }
+                        )
+                    else:
+                        tmp_path = tmp_dir / fname
+                        tmp_path.write_bytes(raw_bytes)
+                        page_count = 1
+                        if suffix in SUPPORTED_EXTENSIONS:
+                            pages = extract_pages(tmp_path, enable_ocr=True, ocr_engine="rapidocr")
+                            page_count = max(1, len(pages))
+                            combined = "\n\n".join(f"[{fname}, p.{p}]\n{txt}" for p, txt in pages if txt.strip())
+                        else:
+                            combined = raw_bytes.decode("utf-8", errors="replace").strip()
+                        clipped = combined[:_MAX_CHAT_ATT_CHARS]
+                        out_items.append(
+                            {
+                                "id": att_id,
+                                "filename": fname,
+                                "kind": "document",
+                                "mime_type": "text/plain",
+                                "size_bytes": len(raw_bytes),
+                                "page_count": page_count,
+                                "char_count": len(combined),
+                                "ocr_text": "",
+                                "text": clipped,
+                                "image_b64": "",
+                                "preview": clipped[:200],
+                            }
+                        )
+            return out_items
+
+        parsed = await asyncio.to_thread(_extract_sync)
+        return {"attachments": parsed}
+
     # ---- Chat (Sync & SSE Streaming) ----
 
     @app.post("/api/chat")
@@ -1793,6 +2019,23 @@ def create_app(
                 detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
             )
 
+        llm_provider = rt.create_provider(cfg)
+        vision_ok = False
+        if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
+            try:
+                vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
+            except Exception:
+                vision_ok = False
+        att_ctx, att_images, att_names = _format_chat_attachments(
+            req.attachments, vision_supported=vision_ok
+        )
+        effective_q = (req.question or "").strip() or (
+            "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
+        )
+        if not effective_q:
+            raise HTTPException(status_code=400, detail="Question or attachment is required.")
+        stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
+
         if _is_vault_locked(cfg.index_dir):
             if a_mode != "general":
                 return {
@@ -1811,9 +2054,13 @@ def create_app(
                     "citation_verification": None,
                 }
             t0 = time.perf_counter()
-            llm_provider = rt.create_provider(cfg)
             safe_msgs, _ = run_before_llm_request(
-                _build_locked_general_messages(req.question, req.history),
+                _build_locked_general_messages(
+                    effective_q,
+                    req.history,
+                    attachment_context=att_ctx,
+                    images=att_images,
+                ),
                 {
                     "license_key": cfg.license_key,
                     "config_file": str(cfg.config_file),
@@ -1849,7 +2096,8 @@ def create_app(
         chat_store = rt.open_chat_store(cfg)
         mem_store = rt.open_memory_store(cfg)
         try:
-            if a_mode == "rag" and store.total_chunks() == 0:
+            has_direct_atts = bool(att_ctx or att_images)
+            if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Workspace '{cfg.active_workspace}' has no indexed chunks.",
@@ -1859,15 +2107,29 @@ def create_app(
                 thread_id = chat_store.create_thread(
                     workspace=cfg.active_workspace, model=cfg.llm_model
                 )["thread_id"]
-            chat_store.add_message(thread_id, "user", req.question)
+            chat_store.add_message(thread_id, "user", stored_q)
 
             agent = rt.create_agent(cfg, store, memory_store=mem_store)
             res = agent.ask(
-                req.question, history=req.history, assistant_mode=a_mode
+                effective_q,
+                history=req.history,
+                assistant_mode=a_mode,
+                attachment_context=att_ctx,
+                images=att_images,
             )
             sources = serialize_sources(res.retrieved_chunks)
             cite_check = (
                 verify_citations(res.answer, sources, reranker=rt.get_reranker(cfg))
+                if sources
+                else None
+            )
+            trust_cal = (
+                calibrate_trust_score(
+                    sources,
+                    cite_check,
+                    logprobs=getattr(res, "logprobs", None),
+                    min_rerank_score=cfg.min_rerank_score,
+                )
                 if sources
                 else None
             )
@@ -1909,6 +2171,7 @@ def create_app(
                 "latency_s": round(res.latency_s, 3),
                 "sources": sources,
                 "citation_verification": cite_check,
+                "trust_calibration": trust_cal,
             }
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1944,6 +2207,24 @@ def create_app(
             )
 
         def event_generator():
+            llm_provider = rt.create_provider(cfg)
+            vision_ok = False
+            if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
+                try:
+                    vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
+                except Exception:
+                    vision_ok = False
+            att_ctx, att_images, att_names = _format_chat_attachments(
+                req.attachments, vision_supported=vision_ok
+            )
+            effective_q = (req.question or "").strip() or (
+                "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
+            )
+            if not effective_q:
+                yield _sse_frame("error", {"detail": "Question or attachment is required."})
+                return
+            stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
+
             if _is_vault_locked(cfg.index_dir):
                 if a_mode != "general":
                     yield _sse_frame("token", {"text": _VAULT_LOCKED_DOC_REPLY})
@@ -1967,9 +2248,13 @@ def create_app(
                     return
                 try:
                     t0 = time.perf_counter()
-                    llm_provider = rt.create_provider(cfg)
                     safe_msgs, _ = run_before_llm_request(
-                        _build_locked_general_messages(req.question, req.history),
+                        _build_locked_general_messages(
+                            effective_q,
+                            req.history,
+                            attachment_context=att_ctx,
+                            images=att_images,
+                        ),
                         {
                             "license_key": cfg.license_key,
                             "config_file": str(cfg.config_file),
@@ -2018,7 +2303,8 @@ def create_app(
             chat_store = rt.open_chat_store(cfg)
             mem_store = rt.open_memory_store(cfg)
             try:
-                if a_mode == "rag" and store.total_chunks() == 0:
+                has_direct_atts = bool(att_ctx or att_images)
+                if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
                     yield _sse_frame(
                         "error",
                         {
@@ -2032,11 +2318,15 @@ def create_app(
                     thread_id = chat_store.create_thread(
                         workspace=cfg.active_workspace, model=cfg.llm_model
                     )["thread_id"]
-                chat_store.add_message(thread_id, "user", req.question)
+                chat_store.add_message(thread_id, "user", stored_q)
 
                 agent = rt.create_agent(cfg, store, memory_store=mem_store)
                 for ev in agent.ask_stream(
-                    req.question, history=req.history, assistant_mode=a_mode
+                    effective_q,
+                    history=req.history,
+                    assistant_mode=a_mode,
+                    attachment_context=att_ctx,
+                    images=att_images,
                 ):
                     ev_type = ev["type"]
                     if ev_type == "done":
@@ -2045,6 +2335,16 @@ def create_app(
                         cite_check = (
                             verify_citations(
                                 res.answer, sources, reranker=rt.get_reranker(cfg)
+                            )
+                            if sources
+                            else None
+                        )
+                        trust_cal = (
+                            calibrate_trust_score(
+                                sources,
+                                cite_check,
+                                logprobs=getattr(res, "logprobs", None),
+                                min_rerank_score=cfg.min_rerank_score,
                             )
                             if sources
                             else None
@@ -2075,6 +2375,7 @@ def create_app(
                             "top_rerank_score": round(res.top_rerank_score, 4),
                             "latency_s": round(res.latency_s, 3),
                             "citation_verification": cite_check,
+                            "trust_calibration": trust_cal,
                         }
                         yield _sse_frame("done", payload)
                         _record_audit(
@@ -2310,6 +2611,18 @@ def create_app(
             provider=req.provider,
             llm_model=req.model,
         )
+        policy = get_active_policy_overrides(cfg)
+        allowed_models = policy["allowed_models"]
+        requested_model = (req.model or "").strip()
+        if allowed_models and (
+            (requested_model and requested_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = requested_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
         store = rt.open_store(cfg, cfg.active_workspace)
         try:
             if store.total_chunks() == 0:
@@ -2337,6 +2650,17 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            store.close()
+
+    # ---- EU AI Act Article 50 Compliance Output Path Map ----
+
+    @app.get("/api/compliance/output-path-map")
+    def compliance_output_path_map_endpoint() -> dict[str, Any]:
+        cfg = rt.load_config()
+        store = rt.open_store(cfg, cfg.active_workspace)
+        try:
+            return build_output_path_map(cfg, store)
         finally:
             store.close()
 
@@ -2400,9 +2724,24 @@ def create_app(
         cfg = rt.load_config()
         return verify_citations(req.answer, req.sources, reranker=rt.get_reranker(cfg))
 
+    @app.post("/api/verify-spans")
+    def verify_spans_endpoint(req: VerifySpansRequest) -> dict[str, Any]:
+        context = "\n\n".join(
+            str(s.get("text") or s.get("preview") or "")
+            for s in (req.sources or [])
+            if isinstance(s, dict)
+        )
+        verifier = NeuralSpanVerifier(model_id=req.model)
+        return verifier.verify_spans(
+            context,
+            req.answer,
+            threshold=req.threshold,
+            allow_download=req.allow_download,
+        )
+
     @app.get("/api/eval/sets")
     def list_eval_sets() -> dict[str, Any]:
-        eval_dir = Path("eval")
+        eval_dir = resolve_bundled_eval_dir()
         if not eval_dir.exists():
             return {"sets": []}
         sets = [
@@ -2411,6 +2750,20 @@ def create_app(
             if not p.name.startswith("results_")
         ]
         return {"sets": sets}
+
+    @app.get("/api/eval/performance")
+    def get_eval_performance() -> dict[str, Any]:
+        perf_path = resolve_bundled_eval_dir() / "results_performance.json"
+        if not perf_path.exists():
+            return {"available": False}
+        try:
+            data = json.loads(perf_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["available"] = True
+                return data
+        except Exception:
+            pass
+        return {"available": False}
 
     @app.post("/api/eval/run")
     def run_eval_endpoint(req: EvalRequest) -> dict[str, Any]:
@@ -2423,10 +2776,12 @@ def create_app(
         )
         eval_path: Path | None = None
         if req.questions is None:
-            eval_root = Path("eval").resolve()
+            eval_root = resolve_bundled_eval_dir().resolve()
             if req.eval_file:
                 raw_path = Path(req.eval_file)
-                cand = (raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)).resolve()
+                cand = (
+                    raw_path if raw_path.is_absolute() else (eval_root / raw_path.name if raw_path.parent == Path("eval") else (Path.cwd() / raw_path))
+                ).resolve()
                 if not cand.is_relative_to(eval_root) or cand.suffix.lower() != ".json":
                     raise HTTPException(
                         status_code=400,
@@ -2434,7 +2789,7 @@ def create_app(
                     )
                 eval_path = cand
             else:
-                eval_path = Path("eval/sample_questions.json")
+                eval_path = eval_root / "sample_questions.json"
         store = rt.open_store(cfg, cfg.active_workspace)
         try:
             if store.total_chunks() == 0:

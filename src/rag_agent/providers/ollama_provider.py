@@ -64,7 +64,10 @@ def _to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 if isinstance(img, (bytes, bytearray)):
                     encoded.append(base64.b64encode(img).decode("ascii"))
                 else:
-                    encoded.append(str(img))
+                    raw = str(img).strip()
+                    if raw.startswith("data:") and ";base64," in raw:
+                        raw = raw.split(";base64,", 1)[1]
+                    encoded.append(raw)
             out["images"] = encoded
         if role == "assistant" and msg.get("tool_calls"):
             formatted_calls: list[dict[str, Any]] = []
@@ -116,7 +119,7 @@ class OllamaProvider(LLMProvider):
                         caps.context_length = int(val)
                         break
         except Exception:
-            pass
+            return caps
 
         self._cap_cache[model] = caps
         return caps

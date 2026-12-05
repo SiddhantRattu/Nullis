@@ -1,6 +1,6 @@
 import { $, apiJson, esc, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
-import { appState, emit, on, registerView } from "../core/registry.js";
+import { appState, emit, navigate, on, registerView } from "../core/registry.js";
 
 let _hfPollTimer = null;
 let _hfPollInFlight = false;
@@ -349,7 +349,7 @@ function renderCatalogAndInstalled(data) {
             <tr>
               <td><code>${esc(m.filename)}</code> ${isActive ? '<span class="badge badge-ok">ACTIVE</span>' : ""}</td>
               <td>${esc(m.size_gb)} GB</td>
-              <td class="muted small truncate" title="${esc(m.path)}">${esc(m.path)}</td>
+              <td class="muted small truncate dev-only" title="${esc(m.path)}">${esc(m.path)}</td>
               <td class="row-gap">
                 ${
                   isActive
@@ -425,6 +425,7 @@ export function registerModelsView() {
   registerView({
     id: "models",
     label: "Models (HF)",
+    generalLabel: "AI Models",
     icon: "📦",
     iconHtml: icon("download"),
     order: 25,
@@ -432,17 +433,17 @@ export function registerModelsView() {
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
-          <h2>Built-in Hugging Face Models (GGUF)</h2>
+          <h2><span class="general-only">Private AI Models</span><span class="dev-only">Built-in Hugging Face Models (GGUF)</span></h2>
           <div class="topbar-group">
-            <select id="hf-runtime-backend" aria-label="Acceleration Backend" title="Choose GPU/CPU engine build">
+            <select id="hf-runtime-backend" class="dev-only" aria-label="Acceleration Backend" title="Choose GPU/CPU engine build">
               <option value="auto">Auto Backend</option>
               <option value="cuda">CUDA (NVIDIA GPU)</option>
               <option value="vulkan">Vulkan (AMD / Intel / NVIDIA)</option>
               <option value="cpu">CPU Only</option>
             </select>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-hf-install-runtime">Install Engine</button>
-            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-stop-runtime">Stop Engine (Free VRAM)</button>
-            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-use-ollama">Switch Back to Ollama</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-hf-install-runtime"><span class="general-only">Prepare AI Engine</span><span class="dev-only">Install Engine</span></button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-stop-runtime"><span class="general-only">Pause AI Engine</span><span class="dev-only">Stop Engine (Free VRAM)</span></button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-use-ollama"><span class="general-only">Use Ollama Instead</span><span class="dev-only">Switch Back to Ollama</span></button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-hf-refresh">${icon("refresh")} Refresh</button>
           </div>
         </header>
@@ -452,14 +453,14 @@ export function registerModelsView() {
 
           <div class="card">
             <div class="row-between mb-sm">
-              <h3>Local Engine &amp; Active Provider</h3>
-              <span class="muted small">Runs locally alongside Ollama or as a full offline fallback</span>
+              <h3><span class="general-only">AI Engine Status</span><span class="dev-only">Local Engine &amp; Active Provider</span></h3>
+              <span class="muted small"><span class="general-only">Runs offline on your computer</span><span class="dev-only">Runs locally alongside Ollama or as a full offline fallback</span></span>
             </div>
             <div id="hf-runtime-summary" class="hw-grid">Loading runtime status...</div>
             <div id="hf-runtime-progress" class="hidden mt-sm"></div>
           </div>
 
-          <div class="card mt-md">
+          <div class="card mt-md dev-only">
             <div class="row-between mb-sm">
               <div>
                 <h3>Hugging Face Access Token (For Gated Models)</h3>
@@ -477,12 +478,16 @@ export function registerModelsView() {
           <div class="card mt-md">
             <div class="row-between mb-sm">
               <h3>Recommended Models for Your PC</h3>
-              <span class="muted small">Open-weight Apache-2.0 / MIT GGUF checkpoints scored against your GPU &amp; RAM</span>
+              <span class="muted small"><span class="general-only">Pick a private model that fits your computer — no account or internet required after download.</span><span class="dev-only">Open-weight Apache-2.0 / MIT GGUF checkpoints scored against your GPU &amp; RAM</span></span>
             </div>
             <div id="hf-catalog-grid" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;"></div>
+            <div class="row-between mt-sm general-only">
+              <span class="muted small">Looking for custom Hugging Face repos or quantization controls?</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-models-open-dev">Switch Mode in Settings</button>
+            </div>
           </div>
 
-          <div class="card mt-md">
+          <div class="card mt-md dev-only">
             <div class="row-between mb-sm">
               <h3>Search Hugging Face Hub (Live GGUF) &amp; Quant Selector</h3>
               <span class="muted small">Search any model or inspect all quantizations (Q4_K_M, Q5_K_M, Q8_0) before downloading</span>
@@ -502,11 +507,11 @@ export function registerModelsView() {
           </div>
 
           <div class="card mt-md">
-            <h3>Downloaded Local Models</h3>
+            <h3><span class="general-only">Downloaded Models</span><span class="dev-only">Downloaded Local Models</span></h3>
             <div class="table-wrap mt-sm">
               <table class="data-table">
                 <thead>
-                  <tr><th>Filename</th><th>Size</th><th>Path</th><th>Actions</th></tr>
+                  <tr><th><span class="general-only">Model</span><span class="dev-only">Filename</span></th><th>Size</th><th class="dev-only">Path</th><th>Actions</th></tr>
                 </thead>
                 <tbody id="hf-installed-body"></tbody>
               </table>
@@ -594,6 +599,7 @@ export function registerModelsView() {
       });
 
       $("btn-hf-refresh")?.addEventListener("click", () => loadHfModelsView());
+      $("btn-models-open-dev")?.addEventListener("click", () => navigate("settings"));
 
       $("btn-hf-install-runtime")?.addEventListener("click", async () => {
         const backend = $("hf-runtime-backend")?.value || "auto";

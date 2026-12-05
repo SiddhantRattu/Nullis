@@ -13,6 +13,7 @@ __pycache__/
 build/
 dist/
 exports/
+runtime/
 Nullis.lnk
 
 # User data, local indexes & runtime logs
@@ -20,6 +21,7 @@ data/
 index/
 logs/
 eval/results_*.json
+!eval/results_performance.json
 
 # Secrets & OS/editor files
 .env

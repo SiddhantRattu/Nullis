@@ -40,6 +40,8 @@ class ChatResponse:
     content: str
     thinking: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+    logprobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -47,6 +49,8 @@ class StreamChunk:
     kind: str  # "thinking" | "token" | "tool_call" | "done"
     text: str = ""
     tool_call: ToolCall | None = None
+    logprob: dict[str, Any] | None = None
+    usage: dict[str, Any] | None = None
 
 
 class LLMProvider(ABC):

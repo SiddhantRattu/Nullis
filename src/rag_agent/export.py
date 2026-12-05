@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import json
+from pathlib import Path
 from typing import Any
 
 import pymupdf
@@ -48,6 +50,10 @@ def export_thread_markdown(
     bookmarked_only: bool = False,
     compliance_banner: str | None = None,
     compliance_footer: str | None = None,
+    art50_footer: bool = False,
+    sign_provenance: bool = False,
+    provenance_meta: dict[str, Any] | None = None,
+    key_dir: Path | None = None,
 ) -> str:
     """Render a conversation thread and its cited sources as Markdown."""
     msgs, sources = _collect_turns_and_sources(thread, bookmarked_only=bookmarked_only)
@@ -94,9 +100,30 @@ def export_thread_markdown(
             lines.append(
                 f"{idx}. **{s.get('filename')}**, p.{s.get('page')} — *{s.get('section')}*{score}"
             )
-    if compliance_footer:
-        lines.extend(["", "---", "", f"_{compliance_footer}_"])
-    return "\n".join(lines).strip() + "\n"
+    eff_footer = compliance_footer
+    if art50_footer:
+        art50_line = "AI-Assisted — Verified with Nullis CiteFix (EU AI Act Art. 50)"
+        eff_footer = f"{eff_footer} | {art50_line}" if eff_footer else art50_line
+    if eff_footer:
+        lines.extend(["", "---", "", f"_{eff_footer}_"])
+
+    md_body = "\n".join(lines).strip() + "\n"
+    if sign_provenance:
+        from rag_agent.provenance import PROVENANCE_PREFIX, sign_provenance_manifest
+
+        pmeta = dict(provenance_meta or {})
+        manifest = sign_provenance_manifest(
+            content_text=md_body,
+            workspace=str(pmeta.get("workspace") or thread.get("workspace") or "default"),
+            model=str(pmeta.get("model") or thread.get("model") or ""),
+            source_hashes=pmeta.get("source_hashes"),
+            citefix_support_rate=pmeta.get("citefix_support_rate"),
+            model_sha256=str(pmeta.get("model_sha256") or ""),
+            key_dir=key_dir,
+        )
+        compact = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False)
+        md_body = f"{md_body}\n<!-- {PROVENANCE_PREFIX}{compact} -->\n"
+    return md_body
 
 
 def export_thread_docx(
@@ -105,6 +132,10 @@ def export_thread_docx(
     bookmarked_only: bool = False,
     compliance_banner: str | None = None,
     compliance_footer: str | None = None,
+    art50_footer: bool = False,
+    sign_provenance: bool = False,
+    provenance_meta: dict[str, Any] | None = None,
+    key_dir: Path | None = None,
 ) -> bytes:
     """Render a conversation thread and cited sources into Word (.docx) bytes."""
     msgs, sources = _collect_turns_and_sources(thread, bookmarked_only=bookmarked_only)
@@ -146,12 +177,51 @@ def export_thread_docx(
                 else "-"
             )
 
-    if compliance_footer:
-        doc.add_paragraph(str(compliance_footer))
+    eff_footer = compliance_footer
+    if art50_footer:
+        art50_line = "AI-Assisted — Verified with Nullis CiteFix (EU AI Act Art. 50)"
+        eff_footer = f"{eff_footer} | {art50_line}" if eff_footer else art50_line
+    if eff_footer:
+        doc.add_paragraph(str(eff_footer))
 
     buf = io.BytesIO()
     doc.save(buf)
-    return buf.getvalue()
+    if not sign_provenance:
+        return buf.getvalue()
+
+    import zipfile
+    from rag_agent.provenance import sign_provenance_manifest
+
+    pmeta = dict(provenance_meta or {})
+    body_text = "\n".join(par.text for par in doc.paragraphs)
+    manifest = sign_provenance_manifest(
+        content_text=body_text,
+        workspace=str(pmeta.get("workspace") or thread.get("workspace") or "default"),
+        model=str(pmeta.get("model") or thread.get("model") or ""),
+        source_hashes=pmeta.get("source_hashes"),
+        citefix_support_rate=pmeta.get("citefix_support_rate"),
+        model_sha256=str(pmeta.get("model_sha256") or ""),
+        key_dir=key_dir,
+    )
+    out_buf = io.BytesIO()
+    buf.seek(0)
+    with zipfile.ZipFile(buf, "r") as zin, zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                ct = data.decode("utf-8")
+                if "/customXml/nullis_provenance.json" not in ct:
+                    ct = ct.replace(
+                        "</Types>",
+                        '<Override PartName="/customXml/nullis_provenance.json" ContentType="application/json"/></Types>',
+                    )
+                data = ct.encode("utf-8")
+            zout.writestr(item, data)
+        zout.writestr(
+            "customXml/nullis_provenance.json",
+            json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
+        )
+    return out_buf.getvalue()
 
 
 def export_thread_pdf(
@@ -160,6 +230,10 @@ def export_thread_pdf(
     bookmarked_only: bool = False,
     compliance_banner: str | None = None,
     compliance_footer: str | None = None,
+    art50_footer: bool = False,
+    sign_provenance: bool = False,
+    provenance_meta: dict[str, Any] | None = None,
+    key_dir: Path | None = None,
 ) -> bytes:
     """Render a conversation thread and cited sources into multi-page PDF bytes."""
     md_text = export_thread_markdown(
@@ -167,6 +241,7 @@ def export_thread_pdf(
         bookmarked_only=bookmarked_only,
         compliance_banner=compliance_banner,
         compliance_footer=compliance_footer,
+        art50_footer=art50_footer,
     )
     doc = pymupdf.open()
     width, height = 612.0, 792.0
@@ -199,6 +274,23 @@ def export_thread_pdf(
         chunk = "\n".join(wrapped_lines[start : start + lines_per_page])
         rect = pymupdf.Rect(margin, margin, width - margin, height - margin)
         page.insert_textbox(rect, chunk, fontsize=fontsize, fontname="helv", color=(0.1, 0.1, 0.1))
+
+    if sign_provenance:
+        from rag_agent.provenance import PROVENANCE_PREFIX, sign_provenance_manifest
+
+        pmeta = dict(provenance_meta or {})
+        body_text = "\n".join(page.get_text("text") for page in doc)
+        manifest = sign_provenance_manifest(
+            content_text=body_text,
+            workspace=str(pmeta.get("workspace") or thread.get("workspace") or "default"),
+            model=str(pmeta.get("model") or thread.get("model") or ""),
+            source_hashes=pmeta.get("source_hashes"),
+            citefix_support_rate=pmeta.get("citefix_support_rate"),
+            model_sha256=str(pmeta.get("model_sha256") or ""),
+            key_dir=key_dir,
+        )
+        compact = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False)
+        doc.set_metadata({"keywords": f"{PROVENANCE_PREFIX}{compact}", "producer": "Nullis"})
 
     pdf_bytes = doc.tobytes()
     doc.close()

@@ -7,6 +7,10 @@ let _activeStreamController = null;
 let _streamSeq = 0;
 let _onboardingDismissed = false;
 let _lastSyncedProvider = null;
+let _pendingAttachments = [];
+let _chatModeUserPicked = false;
+let _chatThinkUserPicked = false;
+const _WS_INDEX_EXTS = new Set(["pdf", "docx", "pptx", "xlsx", "xlsm", "csv", "md", "txt"]);
 
 function cancelActiveStream() {
   _streamSeq += 1;
@@ -107,7 +111,8 @@ function renderSourceDrawer(sources, highlightFile = null, highlightPage = null)
 }
 
 function openDrawerForCitation(filename, page) {
-  $("source-drawer").classList.remove("hidden");
+  $("memory-drawer")?.classList.add("hidden");
+  $("source-drawer")?.classList.remove("hidden");
   renderSourceDrawer(appState.lastSources, filename, page);
 }
 
@@ -119,11 +124,17 @@ function setStepper(stage) {
     return;
   }
   stepper.classList.remove("hidden");
+  const mapped =
+    stage === "agent_step"
+      ? "thinking"
+      : stage === "tool"
+        ? "searching"
+        : stage;
   const order = ["searching", "reranking", "thinking", "generating"];
-  const idx = order.indexOf(stage);
+  const idx = order.indexOf(mapped);
   stepper.querySelectorAll(".step-pill").forEach((el) => {
     const sIdx = order.indexOf(el.dataset.stage);
-    el.classList.toggle("active", el.dataset.stage === stage);
+    el.classList.toggle("active", el.dataset.stage === mapped);
     el.classList.toggle("done", idx >= 0 && sIdx >= 0 && sIdx < idx);
   });
 }
@@ -235,7 +246,7 @@ function createAssistantElement(modelLabel = "Nullis") {
       <span class="bot-avatar">${icon("sparkles")}</span>
       <span>${esc(modelLabel)}</span>
     </div>
-    <details class="thinking-box hidden"><summary>Reasoning &amp; Tool Calls</summary><pre class="thinking-pre"></pre></details>
+    <details class="thinking-box hidden"><summary><span class="general-only">Show AI reasoning</span><span class="dev-only">Reasoning &amp; Tool Calls</span></summary><pre class="thinking-pre"></pre></details>
     <div class="answer-body"></div>
     <div class="msg-footer">
       <span class="msg-meta"></span>
@@ -263,20 +274,20 @@ function emptyWelcomeHtml(mode = "rag") {
     return `
       <div class="empty-state">
         <div class="hero-emblem">${icon("sparkles")}</div>
-        <h2>General Assistant Mode</h2>
-        <p>Brainstorm, draft emails &amp; reports, translate, debug code, run Python math, and save preferences into persistent <code>memory.db</code> — even in an empty workspace.</p>
+        <h2><span class="general-only">Private AI Chat</span><span class="dev-only">General Assistant Mode</span></h2>
+        <p><span class="general-only">Brainstorm, draft emails &amp; memos, explain topics, or do quick calculations — 100% private on your computer.</span><span class="dev-only">Brainstorm, draft emails &amp; reports, translate, debug code, run Python math, and save preferences into persistent <code>memory.db</code> — even in an empty workspace.</span></p>
         <div class="starter-grid">
-          <button type="button" class="starter-card chip" data-prompt="Draft a clear, concise engineering update email summarizing milestones delivered this week.">
+          <button type="button" class="starter-card chip" data-prompt="Draft a clear, concise update email summarizing key highlights from this week.">
             <div class="starter-title">Draft Email</div>
             <div class="starter-desc">Write and refine polished emails, memos, and reports locally.</div>
           </button>
-          <button type="button" class="starter-card chip" data-prompt="Write a Python function to compute CAGR and plot a sample 5-year revenue chart.">
-            <div class="starter-title">Code &amp; Chart</div>
-            <div class="starter-desc">Debug code, explain concepts, and render inline SVG charts.</div>
+          <button type="button" class="starter-card chip" data-prompt="Explain a complex topic clearly with pros, cons, and an easy-to-scan table.">
+            <div class="starter-title">Brainstorm &amp; Compare</div>
+            <div class="starter-desc">Break down ideas, compare options, and organize next steps.</div>
           </button>
-          <button type="button" class="starter-card chip" data-prompt="Remember that my preferred coding stack is Python 3.12, FastAPI, DuckDB, and SQLite.">
-            <div class="starter-title">Save Memory</div>
-            <div class="starter-desc">Persist your role, tone, and stack across future chats.</div>
+          <button type="button" class="starter-card chip" data-prompt="Remember that I prefer concise, bulleted summaries with key numbers highlighted.">
+            <div class="starter-title">Save Preferences</div>
+            <div class="starter-desc">Persist your preferred tone and style across future chats.</div>
           </button>
         </div>
       </div>
@@ -286,20 +297,20 @@ function emptyWelcomeHtml(mode = "rag") {
     return `
       <div class="empty-state">
         <div class="hero-emblem">${icon("sparkles")}</div>
-        <h2>Data Analyst &amp; BI Mode</h2>
-        <p>Run exact read-only DuckDB SQL over workspace CSV/XLSX tables, compute statistics in Python, and render monochrome inline charts.</p>
+        <h2><span class="general-only">Spreadsheets &amp; Charts</span><span class="dev-only">Data Analyst &amp; BI Mode</span></h2>
+        <p><span class="general-only">Upload Excel or CSV spreadsheets and ask for totals, rankings, comparisons, or clean downloadable charts.</span><span class="dev-only">Run exact read-only DuckDB SQL over workspace CSV/XLSX tables, compute statistics in Python, and render monochrome inline charts.</span></p>
         <div class="starter-grid">
           <button type="button" class="starter-card chip" data-prompt="Inspect all CSV/XLSX tables in this workspace and list their column names and row counts.">
-            <div class="starter-title">Inspect Tables</div>
-            <div class="starter-desc">Schema discovery via DuckDB DESCRIBE and list_documents.</div>
+            <div class="starter-title">Inspect Spreadsheets</div>
+            <div class="starter-desc">See columns, row counts, and what data is ready.</div>
           </button>
-          <button type="button" class="starter-card chip" data-prompt="Find the top 10 countries by wb_total_researchers_count and plot them as a horizontal bar chart.">
-            <div class="starter-title">Top 10 Chart</div>
-            <div class="starter-desc">Run exact SQL aggregations and render a bar/line/pie visual.</div>
+          <button type="button" class="starter-card chip" data-prompt="Find the top 10 items by total value and plot them as a horizontal bar chart.">
+            <div class="starter-title">Create a Bar Chart</div>
+            <div class="starter-desc">Turn spreadsheet numbers into an interactive visual chart.</div>
           </button>
-          <button type="button" class="starter-card chip" data-prompt="Calculate summary statistics (count, mean, min, max) across numeric columns using SQL and Python.">
-            <div class="starter-title">Summary Metrics</div>
-            <div class="starter-desc">Deterministic SQL + Python metrics with CSV export.</div>
+          <button type="button" class="starter-card chip" data-prompt="Calculate summary totals, averages, minimums, and maximums for the main numeric columns.">
+            <div class="starter-title">Summary Numbers</div>
+            <div class="starter-desc">Get exact totals and download clean CSV tables.</div>
           </button>
         </div>
       </div>
@@ -308,24 +319,40 @@ function emptyWelcomeHtml(mode = "rag") {
   return `
     <div class="empty-state">
       <div class="hero-emblem">${icon("sparkles")}</div>
-      <h2>What would you like to discover?</h2>
-      <p>Two-stage Hybrid Dense + BM25 retrieval with ONNX <code>bge-reranker-v2-m3</code>, embedded DuckDB SQL, and clickable page citations.</p>
+      <h2><span class="general-only">Ask anything about your files</span><span class="dev-only">What would you like to discover?</span></h2>
+      <p><span class="general-only">100% private on your computer. Drop PDFs, Word docs, or Excel sheets here and get answers backed by clickable page proofs.</span><span class="dev-only">Two-stage Hybrid Dense + FTS5/BM25 retrieval with ONNX reranking, embedded DuckDB SQL, and clickable page citations.</span></p>
+      <div class="welcome-steps general-only">
+        <div class="welcome-step">
+          <div class="welcome-step-num">Step 1 · AI Model</div>
+          <div class="small muted">Make sure an offline AI model is ready on your PC.</div>
+          <button type="button" class="btn btn-ghost btn-xs mt-sm" id="btn-empty-pick-model">Choose AI Model</button>
+        </div>
+        <div class="welcome-step">
+          <div class="welcome-step-num">Step 2 · Add Files</div>
+          <div class="small muted">Drop PDFs, Word, PowerPoint, or Excel files right here.</div>
+          <button type="button" class="btn btn-ghost btn-xs mt-sm" id="btn-empty-attach-step">${icon("paperclip")} Upload Files</button>
+        </div>
+        <div class="welcome-step">
+          <div class="welcome-step-num">Step 3 · Ask</div>
+          <div class="small muted">Click any starter question below or type your own.</div>
+        </div>
+      </div>
       <div class="starter-grid">
         <button type="button" class="starter-card chip" data-prompt="What documents are indexed and what key topics do they cover?">
-          <div class="starter-title">Summarize Workspace</div>
-          <div class="starter-desc">Overview of all indexed PDFs, slides, spreadsheets &amp; notes.</div>
+          <div class="starter-title"><span class="general-only">Summarize My Files</span><span class="dev-only">Summarize Workspace</span></div>
+          <div class="starter-desc"><span class="general-only">Get a clean overview of all PDFs, slides, and spreadsheets.</span><span class="dev-only">Overview of all indexed PDFs, slides, spreadsheets &amp; notes.</span></div>
         </button>
-        <button type="button" class="starter-card chip" data-prompt="What is the Ingestion Gateway maximum payload size and retry backoff policy?">
-          <div class="starter-title">Specs &amp; Limits</div>
-          <div class="starter-desc">Extract concrete configuration thresholds with exact citations.</div>
+        <button type="button" class="starter-card chip" data-prompt="List the key dates, dollar amounts, limits, and obligations with source citations.">
+          <div class="starter-title"><span class="general-only">Key Dates &amp; Numbers</span><span class="dev-only">Specs &amp; Limits</span></div>
+          <div class="starter-desc"><span class="general-only">Pull out exact amounts, deadlines, and rules with page links.</span><span class="dev-only">Extract concrete configuration thresholds with exact citations.</span></div>
         </button>
-        <button type="button" class="starter-card chip" data-prompt="How should on-call handle ERR-ING-429?">
-          <div class="starter-title">Error Runbooks</div>
-          <div class="starter-desc">Exact keyword search across procedures and remediation steps.</div>
+        <button type="button" class="starter-card chip" data-prompt="Explain the main findings in plain English using bullet points and citations.">
+          <div class="starter-title"><span class="general-only">Explain Simply</span><span class="dev-only">Plain-English Brief</span></div>
+          <div class="starter-desc"><span class="general-only">Turn dense reports or contracts into clear takeaways.</span><span class="dev-only">Synthesize multi-page findings with verifiable citations.</span></div>
         </button>
       </div>
       <div class="row-gap mt-sm" style="justify-content:center;">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-empty-attach">${icon("paperclip")} Upload Files to Workspace</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-empty-attach">${icon("paperclip")} <span class="general-only">Add Files to Project</span><span class="dev-only">Upload Files to Workspace</span></button>
       </div>
     </div>
   `;
@@ -425,6 +452,21 @@ async function openThread(threadId) {
     appState.threadId = thread.thread_id;
     appState.history = [];
     appState.lastSources = [];
+    if (thread.workspace && appState.workspace !== thread.workspace) {
+      appState.workspace = thread.workspace;
+      const wsSel = $("chat-ws-select");
+      if (wsSel) {
+        if (![...wsSel.options].some((o) => o.value === thread.workspace)) {
+          wsSel.add(new Option(thread.workspace, thread.workspace, false, true));
+        }
+        wsSel.value = thread.workspace;
+      }
+      const sbWs = $("sidebar-ws");
+      if (sbWs) sbWs.textContent = thread.workspace;
+      apiJson(`/api/workspaces/${encodeURIComponent(thread.workspace)}/activate`, {
+        method: "POST",
+      }).catch(() => null);
+    }
 
     const scrollWrap = $("chat-messages");
     const feed = $("chat-feed-inner");
@@ -617,6 +659,73 @@ async function refreshOnboarding() {
   }
 }
 
+function renderAttachmentsTray() {
+  const tray = $("chat-attachments-tray");
+  if (!tray) return;
+  if (!_pendingAttachments.length) {
+    tray.innerHTML = "";
+    tray.classList.add("hidden");
+    return;
+  }
+  tray.classList.remove("hidden");
+  const hasIndexableDoc = _pendingAttachments.some((a) => {
+    const ext = String(a.filename || "").split(".").pop().toLowerCase();
+    return a._rawFile && _WS_INDEX_EXTS.has(ext);
+  });
+  tray.innerHTML = `
+    <div class="chat-att-list">
+      ${_pendingAttachments
+        .map((a) => {
+          const isImg = a.kind === "image" && a.image_b64;
+          const meta = isImg
+            ? a.ocr_text
+              ? "Image + OCR text"
+              : "Image"
+            : `${a.page_count || 1}p`;
+          return `
+            <div class="chat-att-chip" data-att-id="${esc(a.id)}">
+              ${isImg ? `<img class="chat-att-thumb" src="data:image/png;base64,${esc(a.image_b64)}" alt="${esc(a.filename)}">` : ""}
+              <span class="chat-att-name" title="${esc(a.filename)}">${esc(a.filename)}</span>
+              <span class="muted small">(${esc(meta)})</span>
+              <button type="button" class="btn-att-remove" data-att-remove="${esc(a.id)}" title="Remove attachment">&times;</button>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+    ${
+      hasIndexableDoc
+        ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-att-save-ws" title="Also save &amp; index attached documents into your active Project permanently">Save to Project</button>`
+        : ""
+    }
+  `;
+}
+
+async function attachFilesToChat(fileList) {
+  const arr = [...(fileList || [])].filter(Boolean);
+  if (!arr.length) return;
+  const formData = new FormData();
+  arr.forEach((f, idx) => {
+    const fname = f.name && f.name !== "blob" ? f.name : `pasted_image_${Date.now()}_${idx + 1}.png`;
+    formData.append("files", f, fname);
+  });
+  showToast(`Reading ${arr.length} attached file(s) for chat...`, "info", 2200);
+  try {
+    const res = await apiJson("/api/chat/attachments/parse", {
+      method: "POST",
+      body: formData,
+    });
+    const parsed = res.attachments || [];
+    parsed.forEach((item, idx) => {
+      _pendingAttachments.push({ ...item, _rawFile: arr[idx] || null });
+    });
+    renderAttachmentsTray();
+    showToast(`Attached ${parsed.length} file(s) to message`, "ok");
+  } catch (err) {
+    showToast(`Could not attach file: ${err.message}`, "err");
+  }
+}
+
 async function uploadQuickFiles(fileList) {
   if (!fileList || !fileList.length) return;
   const ws = $("chat-ws-select")?.value || appState.workspace;
@@ -628,7 +737,14 @@ async function uploadQuickFiles(fileList) {
       method: "POST",
       body: formData,
     });
-    showToast(`Added ${res.uploaded_files.length} file(s) (${res.sync.total_chunks} total chunks)`, "ok");
+    const sync = res.sync || {};
+    if (sync.ocr_warning) {
+      showToast(sync.ocr_warning, "warn", 5000);
+    } else if (Number(sync.empty || 0) > 0 && Number(sync.indexed || 0) === 0) {
+      showToast("Uploaded file contained no readable text (enable OCR for scans).", "warn", 4500);
+    } else {
+      showToast(`Added ${res.uploaded_files.length} file(s) (${sync.total_chunks} total chunks)`, "ok");
+    }
     emit("app:refresh");
   } catch (err) {
     showToast(`Upload failed: ${err.message}`, "err");
@@ -636,7 +752,13 @@ async function uploadQuickFiles(fileList) {
 }
 
 async function sendChat(question) {
-  if (!question.trim() || appState.streaming) return;
+  const hasAtts = _pendingAttachments.length > 0;
+  if ((!String(question || "").trim() && !hasAtts) || appState.streaming) return;
+  const outgoingAttachments = _pendingAttachments.map(({ _rawFile, ...rest }) => rest);
+  _pendingAttachments = [];
+  renderAttachmentsTray();
+
+  const displayQuestion = String(question || "").trim() || "Analyze the attached file(s).";
   appState.streaming = true;
   $("btn-send").disabled = true;
 
@@ -647,7 +769,16 @@ async function sendChat(question) {
 
   const userEl = document.createElement("div");
   userEl.className = "msg msg-user";
-  userEl.innerHTML = renderMarkdown(question);
+  const attHtml = outgoingAttachments.length
+    ? `<div class="msg-user-atts">${outgoingAttachments
+        .map((a) =>
+          a.kind === "image" && a.image_b64
+            ? `<div class="chat-att-chip"><img class="chat-att-thumb" src="data:image/png;base64,${esc(a.image_b64)}" alt="${esc(a.filename)}"><span>${esc(a.filename)}</span></div>`
+            : `<div class="chat-att-chip"><span>${esc(a.filename)}</span></div>`
+        )
+        .join("")}</div>`
+    : "";
+  userEl.innerHTML = `${attHtml}${renderMarkdown(displayQuestion)}`;
   feed.appendChild(userEl);
 
   const selectedModel = $("chat-model-select").value || appState.activeModel || "Nullis";
@@ -679,19 +810,21 @@ async function sendChat(question) {
   _activeStreamController = controller;
 
   try {
+    const ragModeVal = appState.uiMode === "developer" ? ($("chat-mode-select").value || "auto") : null;
     const resp = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
-        question,
+        question: displayQuestion,
         thread_id: appState.threadId || null,
         workspace: $("chat-ws-select").value || appState.workspace,
         history: appState.history.slice(-10),
         model: $("chat-model-select").value || null,
-        rag_mode: $("chat-mode-select").value || "auto",
+        rag_mode: ragModeVal,
         assistant_mode: aMode,
         think: $("chat-think-check").checked,
+        attachments: outgoingAttachments,
       }),
     });
 
@@ -752,12 +885,19 @@ async function sendChat(question) {
         answerText += payload.text || "";
         ansBody.innerHTML = renderMarkdown(answerText);
         scrollWrap.scrollTop = scrollWrap.scrollHeight;
+      } else if (evName === "answer_reset") {
+        if (payload.preamble) {
+          toolTrace.push(`Draft before tool call:\n${payload.preamble}`);
+          updateTraceView();
+        }
+        answerText = "";
+        ansBody.innerHTML = "";
       } else if (evName === "sources") {
         appState.lastSources = payload.sources || [];
         renderSourceDrawer(appState.lastSources);
       } else if (evName === "done") {
         finalMeta = payload;
-        if (payload.answer && !answerText) {
+        if (payload.answer) {
           answerText = payload.answer;
           ansBody.innerHTML = renderMarkdown(answerText);
         }
@@ -793,7 +933,31 @@ async function sendChat(question) {
           : `⚠ ${cv.unsupported_count} unverified citation(s)`;
         citeBadgeHtml = ` · <span class="badge ${badgeCls}" title="CiteFix deterministic claim verification">${esc(badgeTxt)}</span>`;
       }
-      metaEl.innerHTML = `Mode=${esc(finalMeta.mode)} · Tools=${toolCount} · Rerank=${Number(finalMeta.top_rerank_score || 0).toFixed(3)} · ${esc(finalMeta.latency_s)}s${citeBadgeHtml}`;
+      const tc = finalMeta.trust_calibration;
+      let trustBadgeHtml = "";
+      let genTrustHtml = "";
+      if (tc && tc.tier) {
+        const tCls = tc.tier === "verified" ? "badge-ok" : tc.tier === "abstain" ? "badge-err" : "badge-warn";
+        const tLbl =
+          tc.tier === "verified"
+            ? "● High Confidence"
+            : tc.tier === "abstain"
+              ? "○ Low Grounding"
+              : "◐ Verify Sources";
+        const gLbl =
+          tc.tier === "verified"
+            ? "✓ Verified in your files"
+            : tc.tier === "abstain"
+              ? "○ Not found in your files"
+              : "◐ Double-check source";
+        trustBadgeHtml = ` · <span class="badge ${tCls}" title="${esc(tc.summary || "")} (score=${Number(tc.score || 0).toFixed(2)})">${esc(tLbl)}</span>`;
+        genTrustHtml = `<span class="badge ${tCls}" title="${esc(tc.summary || "")}">${esc(gLbl)}</span> · `;
+      } else if (cv && cv.total_citations > 0) {
+        genTrustHtml = cv.unsupported_count === 0
+          ? `<span class="badge badge-ok">✓ Verified in your files</span> · `
+          : `<span class="badge badge-warn">◐ Double-check source</span> · `;
+      }
+      metaEl.innerHTML = `<span class="general-only">${genTrustHtml}${esc(finalMeta.latency_s)}s</span><span class="dev-only">Mode=${esc(finalMeta.mode)} · Tools=${toolCount} · Rerank=${Number(finalMeta.top_rerank_score || 0).toFixed(3)} · ${esc(finalMeta.latency_s)}s${citeBadgeHtml}${trustBadgeHtml}</span>`;
       copyAnsBtn.addEventListener("click", async () => {
         await copyText(finalMeta.answer || answerText, "Copied answer to clipboard");
       });
@@ -805,9 +969,9 @@ async function sendChat(question) {
           bookmarked: false,
           feedback_rating: 0,
         },
-        question
+        displayQuestion
       );
-      appState.history.push({ role: "user", content: question });
+      appState.history.push({ role: "user", content: displayQuestion });
       appState.history.push({ role: "assistant", content: finalMeta.answer || answerText });
       refreshThreadsList();
     } else {
@@ -874,7 +1038,7 @@ export function registerChatView() {
         <header class="topbar">
           <div class="topbar-group">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-threads" title="Saved Chats">${icon("sidebar")} Saved Chats</button>
-            <label class="inline-select">Workspace <select id="chat-ws-select"></select></label>
+            <label class="inline-select"><span class="general-only">Project</span><span class="dev-only">Workspace</span> <select id="chat-ws-select"></select></label>
             <label class="inline-select">Model <select id="chat-model-select"></select></label>
           </div>
           <div class="topbar-group">
@@ -886,8 +1050,8 @@ export function registerChatView() {
                 <button type="button" class="dropdown-item" data-export-fmt="pdf">PDF Report (.pdf)</button>
               </div>
             </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-memory" title="Persistent User Memory">
-              Memory <span class="badge hidden" id="memory-count-badge">0</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-memory" title="Saved Preferences">
+              <span class="general-only">Preferences</span><span class="dev-only">Memory</span> <span class="badge hidden" id="memory-count-badge">0</span>
             </button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-sources">
               Sources <span class="badge hidden" id="source-count-badge">0</span>
@@ -923,28 +1087,29 @@ export function registerChatView() {
 
             <div class="stream-stepper hidden" id="stream-stepper">
               <div class="stepper-pills">
-                <span class="step-pill" data-stage="searching">1. Hybrid Search</span>
-                <span class="step-pill" data-stage="reranking">2. ONNX Rerank</span>
-                <span class="step-pill" data-stage="thinking">3. Reason</span>
-                <span class="step-pill" data-stage="generating">4. Cite &amp; Answer</span>
+                <span class="step-pill" data-stage="searching"><span class="general-only">1. Reading files</span><span class="dev-only">1. Hybrid Search</span></span>
+                <span class="step-pill" data-stage="reranking"><span class="general-only">2. Checking matches</span><span class="dev-only">2. ONNX Rerank</span></span>
+                <span class="step-pill" data-stage="thinking"><span class="general-only">3. Thinking</span><span class="dev-only">3. Reason</span></span>
+                <span class="step-pill" data-stage="generating"><span class="general-only">4. Writing answer</span><span class="dev-only">4. Cite &amp; Answer</span></span>
               </div>
               <span class="muted small" id="stream-status-text">Working...</span>
             </div>
 
             <div class="composer-shell">
               <form class="composer-box" id="chat-form">
-                <textarea id="chat-input" rows="2" placeholder="Ask anything about your documents... (Enter to send, Shift+Enter for newline)"></textarea>
+                <div class="chat-attachments-tray hidden" id="chat-attachments-tray"></div>
+                <textarea id="chat-input" rows="2" placeholder="Ask a question, drop files, or paste an image (Ctrl+V)... (Enter to send)"></textarea>
                 <div class="composer-toolbar">
                   <div class="composer-controls">
                     <div class="mode-switch" id="assistant-mode-switch" role="group" aria-label="Assistant Mode">
-                      <button type="button" class="mode-btn ${(appState.assistantMode || "rag") === "rag" ? "active" : ""}" data-assistant-mode="rag">Workspace RAG</button>
-                      <button type="button" class="mode-btn ${appState.assistantMode === "general" ? "active" : ""}" data-assistant-mode="general">General</button>
-                      <button type="button" class="mode-btn ${appState.assistantMode === "analyst" ? "active" : ""}" data-assistant-mode="analyst">Data Analyst</button>
+                      <button type="button" class="mode-btn ${(appState.assistantMode || "rag") === "rag" ? "active" : ""}" data-assistant-mode="rag"><span class="general-only">Ask My Files</span><span class="dev-only">Workspace RAG</span></button>
+                      <button type="button" class="mode-btn ${appState.assistantMode === "general" ? "active" : ""}" data-assistant-mode="general"><span class="general-only">General Chat</span><span class="dev-only">General</span></button>
+                      <button type="button" class="mode-btn ${appState.assistantMode === "analyst" ? "active" : ""}" data-assistant-mode="analyst"><span class="general-only">Spreadsheets &amp; Charts</span><span class="dev-only">Data Analyst</span></button>
                     </div>
-                    <button type="button" class="composer-pill" id="btn-chat-attach" title="Upload files into active workspace">
+                    <button type="button" class="composer-pill" id="btn-chat-attach" title="Attach files or images to chat">
                       ${icon("paperclip")} Attach
                     </button>
-                    <input type="file" id="chat-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.csv" hidden>
+                    <input type="file" id="chat-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv,.json,.yaml,.yml,.xml,.log,.py,.js,.ts,.html,.css,.sql,.png,.jpg,.jpeg,.webp,.gif,.bmp" hidden>
                     <span class="composer-pill dev-only">Engine:
                       <select id="chat-mode-select" aria-label="RAG Mode">
                         <option value="auto">auto</option>
@@ -968,7 +1133,7 @@ export function registerChatView() {
 
           <aside class="source-drawer hidden" id="source-drawer">
             <div class="drawer-header">
-              <h3>Source Inspector</h3>
+              <h3><span class="general-only">File Sources</span><span class="dev-only">Source Inspector</span></h3>
               <button class="btn btn-ghost btn-xs" id="btn-close-drawer">${icon("close")}</button>
             </div>
             <div class="drawer-list" id="source-list">
@@ -978,7 +1143,7 @@ export function registerChatView() {
 
           <aside class="source-drawer hidden" id="memory-drawer">
             <div class="drawer-header">
-              <h3>User Memory (memory.db)</h3>
+              <h3><span class="general-only">My Preferences</span><span class="dev-only">User Memory (memory.db)</span></h3>
               <button class="btn btn-ghost btn-xs" id="btn-close-memory">${icon("close")}</button>
             </div>
             <div class="drawer-list">
@@ -1004,8 +1169,8 @@ export function registerChatView() {
         <div class="chat-drop-overlay hidden" id="chat-drop-overlay">
           <div class="chat-drop-card">
             <div class="hero-emblem">${icon("upload")}</div>
-            <h3>Drop files to index</h3>
-            <p class="muted small">PDF, Word, PowerPoint, Excel, CSV, Markdown, or TXT -> active workspace</p>
+            <h3>Drop files or images to attach to chat</h3>
+            <p class="muted small">PDF, Word, PowerPoint, Excel, CSV, code, screenshots, or photos</p>
           </div>
         </div>
       `;
@@ -1035,10 +1200,19 @@ export function registerChatView() {
         appState.threadId = null;
         appState.history = [];
         appState.lastSources = [];
+        _pendingAttachments = [];
+        renderAttachmentsTray();
         $("chat-feed-inner").innerHTML = emptyWelcomeHtml(appState.assistantMode || "rag");
         renderSourceDrawer([]);
         refreshThreadsList();
       };
+
+      $("chat-mode-select")?.addEventListener("change", () => {
+        _chatModeUserPicked = true;
+      });
+      $("chat-think-check")?.addEventListener("change", () => {
+        _chatThinkUserPicked = true;
+      });
 
       $("assistant-mode-switch")?.addEventListener("click", (e) => {
         const btn = e.target.closest("[data-assistant-mode]");
@@ -1067,12 +1241,57 @@ export function registerChatView() {
 
       $("btn-chat-attach").addEventListener("click", () => $("chat-quick-upload").click());
       $("chat-quick-upload").addEventListener("change", (e) => {
-        uploadQuickFiles(e.target.files);
+        void attachFilesToChat(e.target.files);
         e.target.value = "";
+      });
+
+      $("chat-attachments-tray")?.addEventListener("click", (e) => {
+        const rmBtn = e.target.closest("[data-att-remove]");
+        if (rmBtn) {
+          const rid = rmBtn.dataset.attRemove;
+          _pendingAttachments = _pendingAttachments.filter((a) => a.id !== rid);
+          renderAttachmentsTray();
+          return;
+        }
+        const saveBtn = e.target.closest("#btn-att-save-ws");
+        if (saveBtn) {
+          const rawDocs = _pendingAttachments
+            .filter((a) => {
+              const ext = String(a.filename || "").split(".").pop().toLowerCase();
+              return a._rawFile && _WS_INDEX_EXTS.has(ext);
+            })
+            .map((a) => a._rawFile);
+          if (rawDocs.length) void uploadQuickFiles(rawDocs);
+        }
+      });
+
+      // Clipboard image & file paste (Ctrl+V screenshots / images)
+      inputEl.addEventListener("paste", (e) => {
+        const dt = e.clipboardData;
+        if (!dt) return;
+        const pastedFiles = [];
+        if (dt.files && dt.files.length) {
+          for (const f of dt.files) pastedFiles.push(f);
+        } else if (dt.items && dt.items.length) {
+          for (const item of dt.items) {
+            if (item.kind === "file") {
+              const f = item.getAsFile();
+              if (f) pastedFiles.push(f);
+            }
+          }
+        }
+        if (pastedFiles.length) {
+          e.preventDefault();
+          void attachFilesToChat(pastedFiles);
+        }
       });
 
       // Drag and drop onto entire chat panel
       let dragCounter = 0;
+      const hideDropOverlay = () => {
+        dragCounter = 0;
+        $("chat-drop-overlay")?.classList.add("hidden");
+      };
       panel.addEventListener("dragenter", (e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
           dragCounter++;
@@ -1082,23 +1301,29 @@ export function registerChatView() {
       panel.addEventListener("dragover", (e) => {
         if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
       });
-      panel.addEventListener("dragleave", () => {
+      panel.addEventListener("dragleave", (e) => {
+        if (!e.dataTransfer?.types?.includes("Files")) return;
         dragCounter = Math.max(0, dragCounter - 1);
         if (dragCounter === 0) $("chat-drop-overlay").classList.add("hidden");
       });
+      panel.addEventListener("dragend", hideDropOverlay);
       panel.addEventListener("drop", (e) => {
-        dragCounter = 0;
-        $("chat-drop-overlay").classList.add("hidden");
+        hideDropOverlay();
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
-          uploadQuickFiles(e.dataTransfer.files);
+          void attachFilesToChat(e.dataTransfer.files);
         }
       });
 
       $("chat-messages").addEventListener("click", async (e) => {
-        const attachEmpty = e.target.closest("#btn-empty-attach");
+        const attachEmpty = e.target.closest("#btn-empty-attach, #btn-empty-attach-step");
         if (attachEmpty) {
           $("chat-quick-upload").click();
+          return;
+        }
+        const pickModelEmpty = e.target.closest("#btn-empty-pick-model");
+        if (pickModelEmpty) {
+          navigate("models");
           return;
         }
         const citeBtn = e.target.closest(".cite-btn");
@@ -1330,6 +1555,12 @@ export function registerChatView() {
             const label = tags ? `${m.name} (${tags})` : m.name;
             mSel.add(new Option(label, m.name, false, m.name === targetModel));
           });
+        }
+        if (!_chatModeUserPicked && appState.ragMode && $("chat-mode-select")) {
+          $("chat-mode-select").value = appState.ragMode;
+        }
+        if (!_chatThinkUserPicked && typeof appState.think === "boolean" && $("chat-think-check")) {
+          $("chat-think-check").checked = appState.think;
         }
         refreshOnboarding();
         refreshThreadsList();

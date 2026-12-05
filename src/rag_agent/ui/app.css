@@ -784,6 +784,9 @@ input:focus, select:focus, textarea:focus {
   align-items: center;
   justify-content: center;
 }
+.chat-drop-overlay * {
+  pointer-events: none;
+}
 .chat-drop-card {
   border: 1.5px dashed var(--border-strong);
   background: var(--bg-card);
@@ -791,6 +794,62 @@ input:focus, select:focus, textarea:focus {
   padding: 32px 44px;
   text-align: center;
   box-shadow: var(--shadow);
+}
+
+/* Pending Chat Attachment Tray */
+.chat-attachments-tray {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+.chat-att-list,
+.msg-user-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.msg-user-atts {
+  margin-bottom: 6px;
+}
+.chat-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  font-size: 12px;
+}
+.chat-att-thumb {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+}
+.chat-att-name {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btn-att-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.btn-att-remove:hover {
+  color: var(--text);
 }
 
 /* Source Inspector Drawer */
@@ -1203,4 +1262,73 @@ html[data-ui-mode="developer"] .general-only { display: none !important; }
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+
+/* In-app User Guide */
+.guide-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 12px;
+}
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  margin-bottom: 0;
+}
+.guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.guide-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.guide-cmd {
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+/* Frictionless 3-step quickstart strip in empty Chat */
+.welcome-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  margin: 14px auto;
+  max-width: 680px;
+  text-align: left;
+}
+.welcome-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+.welcome-step-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }

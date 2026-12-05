@@ -1249,3 +1249,61 @@ def benchmark_pillars_cmd(
         f"[bold]Overall Pass Rate:[/bold] {report['overall']['avg_pass_rate']:.0%} | "
         f"[bold]Error Breakdown:[/bold] {report['overall']['error_breakdown']}"
     )
+
+
+@app.command("verify-export")
+def verify_export_cmd(
+    file_path: Annotated[Path, typer.Argument(help="Exported .md, .docx, or .pdf path to verify")],
+) -> None:
+    """Verify embedded EU AI Act Article 50 Ed25519 provenance on an exported file."""
+    from rag_agent.provenance import verify_exported_file
+
+    res = verify_exported_file(file_path)
+    if res.get("valid"):
+        console.print(f"[green]VALID:[/green] {res['reason']}")
+        return
+    console.print(f"[red]INVALID:[/red] {res['reason']}")
+    raise typer.Exit(code=1)
+
+
+@app.command("mcp")
+def mcp_cmd(
+    transport: Annotated[
+        str, typer.Option("--transport", help="stdio (Claude/Cursor) or http (stateless 127.0.0.1)")
+    ] = "stdio",
+    workspace: Annotated[Optional[str], typer.Option("--workspace", "-w", help="Scoped read-only workspace")] = None,
+    port: Annotated[int, typer.Option("--port", help="HTTP bind port (127.0.0.1 only)")] = 8425,
+    token: Annotated[Optional[str], typer.Option("--token", help="Bearer token for HTTP mode")] = None,
+) -> None:
+    """Start Nullis hardened read-only Local MCP Server (STDIO or stateless Streamable HTTP)."""
+    import secrets
+    import sys as _sys
+    import uvicorn
+    from rag_agent.mcp_server import LocalMCPServer, create_mcp_http_app
+    from rag_agent.workspaces import WorkspaceManager, normalize_workspace_name
+
+    ws_override = normalize_workspace_name(workspace) if workspace else None
+    cfg = RagConfig.load(active_workspace=ws_override)
+    ws_mgr = WorkspaceManager(cfg.index_dir)
+    store = HybridStore(ws_mgr.workspace_dir(cfg.active_workspace))
+    audit_log = AuditLog(cfg.index_dir / "audit.db")
+    try:
+        mcp_srv = LocalMCPServer(
+            store,
+            config=cfg,
+            audit_log=audit_log,
+            workspace=cfg.active_workspace,
+        )
+        mode = transport.strip().lower()
+        if mode == "stdio":
+            mcp_srv.serve_stdio()
+        elif mode == "http":
+            tok = (token or os.getenv("NULLIS_MCP_TOKEN") or "").strip() or secrets.token_urlsafe(24)
+            print(f"[nullis mcp] 127.0.0.1:{int(port)} Bearer token: {tok}", file=_sys.stderr, flush=True)
+            app_http = create_mcp_http_app(mcp_srv, bearer_token=tok)
+            uvicorn.run(app_http, host="127.0.0.1", port=int(port), log_level="warning")
+        else:
+            raise typer.BadParameter("transport must be 'stdio' or 'http'.")
+    finally:
+        audit_log.close()
+        store.close()

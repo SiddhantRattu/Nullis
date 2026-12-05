@@ -33,6 +33,90 @@ from rag_agent.providers.base import (
 from rag_agent.providers.openai_compat import OpenAICompatibleProvider
 
 
+_VALID_KV_CACHE_TYPES = {"f16", "q8_0", "q4_0"}
+_LARGE_MODEL_TAGS = ("7b", "8b", "9b", "12b", "14b", "27b", "32b", "70b")
+_LARGE_MODEL_BYTES = int(4.5 * 1024 * 1024 * 1024)
+
+
+def select_kv_cache_type(model_path: Path | str, kv_cache_type: str = "auto") -> str:
+    """Choose safe llama-server KV cache quantization ('f16', 'q8_0', or 'q4_0')."""
+    req = str(kv_cache_type or "auto").strip().lower()
+    if req in _VALID_KV_CACHE_TYPES:
+        return req
+    if req != "auto":
+        raise ValueError(f"Unsupported kv_cache_type '{kv_cache_type}'. Expected auto, f16, q8_0, or q4_0.")
+
+    p = Path(model_path)
+    low_name = p.name.lower()
+    if any(tag in low_name for tag in _LARGE_MODEL_TAGS):
+        return "q4_0"
+    try:
+        if p.is_file() and p.stat().st_size >= _LARGE_MODEL_BYTES:
+            return "q4_0"
+    except OSError:
+        pass
+    return "q8_0"
+
+
+def query_free_vram_mb() -> int | None:
+    """Return free GPU VRAM in MiB on device 0 via NVML ctypes or nvidia-smi, or None."""
+    try:
+        from rag_agent.server.hardware import _query_nvidia_gpus_nvml
+
+        nvml_gpus = _query_nvidia_gpus_nvml()
+        if nvml_gpus:
+            free_gb = nvml_gpus[0].get("vram_free_gb")
+            if free_gb is not None:
+                return max(0, int(round(float(free_gb) * 1024.0)))
+        if nvml_gpus is not None:
+            return None
+    except Exception:
+        pass
+
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        proc = subprocess.run(
+            [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            first_line = proc.stdout.strip().splitlines()[0].strip()
+            return int(float(first_line))
+    except Exception:
+        pass
+    return None
+
+
+def compute_safe_num_ctx(
+    requested_ctx: int,
+    free_vram_mb: int | None,
+    *,
+    model_loaded: bool = False,
+    model_size_bytes: int | None = None,
+) -> int:
+    """Elastic FlexQuant step-down (32K -> 16K -> 8K -> 4K) based on available VRAM."""
+    req = max(1024, int(requested_ctx))
+    if free_vram_mb is None or req <= 4096:
+        return req
+
+    model_mb = int((model_size_bytes or 0) / (1024 * 1024))
+    headroom_mb = int(free_vram_mb) if model_loaded else (int(free_vram_mb) - model_mb)
+    if headroom_mb < 600:
+        cap = 4096
+    elif headroom_mb < 1200:
+        cap = 8192
+    elif headroom_mb < 2200:
+        cap = 16384
+    else:
+        cap = req
+    return max(1024, min(req, cap))
+
+
 def find_llama_server_binary(runtime_dir: Path | None = None) -> Path | None:
     """Locate the managed or bundled llama-server executable if installed."""
     env_bin = os.getenv("NULLIS_LLAMA_SERVER_BIN", "").strip()
@@ -83,7 +167,10 @@ class LlamaServerManager:
         self._port: int | None = None
         self._model_path: Path | None = None
         self._num_ctx: int = 8192
+        self._requested_ctx: int | None = None
         self._n_gpu_layers: int = -1
+        self._kv_cache_type: str = "q8_0"
+        self._spec_type: str | None = None
         self._runtime_dir: Path | None = None
         self._ready: bool = False
 
@@ -92,6 +179,7 @@ class LlamaServerManager:
         self._proc = None
         self._port = None
         self._model_path = None
+        self._requested_ctx = None
         self._ready = False
         if proc is not None and proc.poll() is None:
             try:
@@ -154,6 +242,9 @@ class LlamaServerManager:
                 "port": self._port if running else None,
                 "loaded_model": self._model_path.name if (running and self._model_path) else None,
                 "loaded_model_path": str(self._model_path) if (running and self._model_path) else None,
+                "effective_num_ctx": self._num_ctx if running else None,
+                "kv_cache_type": self._kv_cache_type if running else None,
+                "spec_type": self._spec_type if running else None,
             }
 
     def ensure_running(
@@ -164,6 +255,9 @@ class LlamaServerManager:
         n_gpu_layers: int = -1,
         runtime_dir: Path | None = None,
         wait_seconds: float = 30.0,
+        kv_cache_type: str = "auto",
+        spec_type: str | None = None,
+        check_vram: bool = True,
     ) -> str:
         """Ensure llama-server is running with model_path and return its /v1 base URL."""
         target = Path(model_path).resolve()
@@ -177,22 +271,45 @@ class LlamaServerManager:
                 "Open Models (HF) and click 'Install Local Engine'."
             )
 
-        ctx = max(1024, int(num_ctx))
+        req_ctx = max(1024, int(num_ctx))
         ngl = int(n_gpu_layers)
+        eff_kv = select_kv_cache_type(target, kv_cache_type)
+        eff_spec = str(spec_type).strip() if spec_type else None
+        try:
+            model_size = target.stat().st_size
+        except OSError:
+            model_size = None
+
         with self._lock:
-            if (
+            same_model = (
                 self._proc is not None
                 and self._proc.poll() is None
-                and self._ready
                 and self._model_path == target
-                and self._num_ctx == ctx
+            )
+            if (
+                same_model
+                and self._ready
+                and self._requested_ctx == req_ctx
                 and self._n_gpu_layers == ngl
+                and self._kv_cache_type == eff_kv
+                and self._spec_type == eff_spec
                 and self._port is not None
             ):
                 return f"http://127.0.0.1:{self._port}/v1"
+            eff_ctx = (
+                compute_safe_num_ctx(
+                    req_ctx,
+                    query_free_vram_mb(),
+                    model_loaded=same_model,
+                    model_size_bytes=model_size,
+                )
+                if (check_vram and req_ctx > 4096)
+                else req_ctx
+            )
 
             self._stop_locked()
             port = _pick_free_port()
+            fa_mode = "on" if eff_kv in {"q8_0", "q4_0"} else "auto"
             cmd = [
                 str(binary),
                 "-m",
@@ -202,13 +319,17 @@ class LlamaServerManager:
                 "--port",
                 str(port),
                 "-c",
-                str(ctx),
+                str(eff_ctx),
                 "-ngl",
                 str(ngl),
                 "--jinja",
                 "--flash-attn",
-                "auto",
+                fa_mode,
             ]
+            if eff_kv != "f16":
+                cmd.extend(["-ctk", eff_kv, "-ctv", eff_kv])
+            if eff_spec:
+                cmd.extend(["--spec-type", eff_spec])
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
@@ -226,8 +347,11 @@ class LlamaServerManager:
             self._proc = proc
             self._port = port
             self._model_path = target
-            self._num_ctx = ctx
+            self._num_ctx = eff_ctx
+            self._requested_ctx = req_ctx
             self._n_gpu_layers = ngl
+            self._kv_cache_type = eff_kv
+            self._spec_type = eff_spec
             self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else resolve_hf_runtime_dir()
             self._ready = False
 
@@ -345,17 +469,31 @@ class HFLocalProvider(LLMProvider):
         )
 
     def _get_delegate(
-        self, model: str, *, num_ctx: int | None = None
+        self,
+        model: str,
+        *,
+        num_ctx: int | None = None,
+        kv_cache_type: str = "auto",
+        spec_type: str | None = None,
     ) -> tuple[str, OpenAICompatibleProvider]:
         model_path = self._resolve_model_path(model)
         eff_ctx = max(1024, int(num_ctx if num_ctx is not None else self.num_ctx))
-        base_url = self.server_manager.ensure_running(
-            model_path,
-            num_ctx=eff_ctx,
-            n_gpu_layers=self.n_gpu_layers,
-            runtime_dir=self.runtime_dir,
-        )
+        ensure_kwargs: dict[str, Any] = {
+            "num_ctx": eff_ctx,
+            "n_gpu_layers": self.n_gpu_layers,
+            "runtime_dir": self.runtime_dir,
+        }
+        if kv_cache_type != "auto":
+            ensure_kwargs["kv_cache_type"] = kv_cache_type
+        if spec_type:
+            ensure_kwargs["spec_type"] = spec_type
+        base_url = self.server_manager.ensure_running(model_path, **ensure_kwargs)
         if self._delegate is None or self._delegate_url != base_url:
+            if self._delegate is not None:
+                try:
+                    self._delegate.client.close()
+                except Exception:
+                    pass
             self._delegate_url = base_url
             self._delegate = OpenAICompatibleProvider(
                 base_url=base_url,
@@ -373,17 +511,37 @@ class HFLocalProvider(LLMProvider):
         temperature: float = 0.15,
         num_ctx: int = 8192,
         think: bool = False,
+        cache_prompt: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        n_probs: int | None = None,
+        spec_type: str | None = None,
+        kv_cache_type: str = "auto",
     ) -> ChatResponse:
-        model_name, client = self._get_delegate(model, num_ctx=num_ctx)
-        try:
-            return client.chat(
-                model_name,
-                messages,
-                tools=tools,
-                temperature=temperature,
-                num_ctx=num_ctx,
-                think=think,
+        if n_probs is not None and int(n_probs) > 0 and spec_type:
+            raise ValueError(
+                "Speculative decoding (spec_type) and n_probs logprob scoring are "
+                "mutually exclusive in llama-server (llama.cpp Issue #27972)."
             )
+        model_name, client = self._get_delegate(
+            model,
+            num_ctx=num_ctx,
+            kv_cache_type=kv_cache_type,
+            spec_type=spec_type,
+        )
+        call_kwargs: dict[str, Any] = {
+            "tools": tools,
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "think": think,
+        }
+        if cache_prompt is not None:
+            call_kwargs["cache_prompt"] = cache_prompt
+        if response_format is not None:
+            call_kwargs["response_format"] = response_format
+        if n_probs is not None:
+            call_kwargs["n_probs"] = n_probs
+        try:
+            return client.chat(model_name, messages, **call_kwargs)
         except ToolUnsupportedError:
             self._tools_unsupported.add(model_name)
             raise
@@ -397,17 +555,37 @@ class HFLocalProvider(LLMProvider):
         temperature: float = 0.15,
         num_ctx: int = 8192,
         think: bool = False,
+        cache_prompt: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        n_probs: int | None = None,
+        spec_type: str | None = None,
+        kv_cache_type: str = "auto",
     ) -> Iterator[StreamChunk]:
-        model_name, client = self._get_delegate(model, num_ctx=num_ctx)
-        try:
-            yield from client.stream_chat(
-                model_name,
-                messages,
-                tools=tools,
-                temperature=temperature,
-                num_ctx=num_ctx,
-                think=think,
+        if n_probs is not None and int(n_probs) > 0 and spec_type:
+            raise ValueError(
+                "Speculative decoding (spec_type) and n_probs logprob scoring are "
+                "mutually exclusive in llama-server (llama.cpp Issue #27972)."
             )
+        model_name, client = self._get_delegate(
+            model,
+            num_ctx=num_ctx,
+            kv_cache_type=kv_cache_type,
+            spec_type=spec_type,
+        )
+        call_kwargs: dict[str, Any] = {
+            "tools": tools,
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "think": think,
+        }
+        if cache_prompt is not None:
+            call_kwargs["cache_prompt"] = cache_prompt
+        if response_format is not None:
+            call_kwargs["response_format"] = response_format
+        if n_probs is not None:
+            call_kwargs["n_probs"] = n_probs
+        try:
+            yield from client.stream_chat(model_name, messages, **call_kwargs)
         except ToolUnsupportedError:
             self._tools_unsupported.add(model_name)
             raise

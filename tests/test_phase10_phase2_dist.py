@@ -227,6 +227,43 @@ class Phase10DistributionCiteFixAndBenchmarksTests(unittest.TestCase):
                     self.assertEqual(data["overall"]["error_breakdown"]["hallucination"], 0)
                     self.assertIn("Harvard FRAMES", data["markdown_table"])
 
+    def test_frozen_entrypoint_eval_dir_and_spec_collect_all(self) -> None:
+        from rag_agent import __main__ as entry_mod
+        from rag_agent.config import resolve_bundled_eval_dir
+
+        with (
+            patch.object(entry_mod, "ensure_windowless_stdio"),
+            patch.object(entry_mod, "is_packaged_windows_app", return_value=True),
+            patch.object(entry_mod, "run_desktop_app") as mock_desktop,
+            patch("rag_agent.cli.app") as mock_cli,
+            patch.object(sys, "argv", ["Nullis.exe"]),
+        ):
+            entry_mod.main()
+            mock_desktop.assert_called_once()
+            mock_cli.assert_not_called()
+
+        with (
+            patch.object(entry_mod, "ensure_windowless_stdio"),
+            patch.object(entry_mod, "is_packaged_windows_app", return_value=True),
+            patch.object(entry_mod, "run_desktop_app") as mock_desktop,
+            patch("rag_agent.cli.app") as mock_cli,
+            patch.object(sys, "argv", ["Nullis.exe", "status"]),
+        ):
+            entry_mod.main()
+            mock_desktop.assert_not_called()
+            mock_cli.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_meipass = Path(tmp)
+            (fake_meipass / "eval" / "pillars").mkdir(parents=True)
+            with patch.object(sys, "_MEIPASS", str(fake_meipass), create=True):
+                self.assertEqual(resolve_bundled_eval_dir(), fake_meipass / "eval")
+
+        spec_src = (ROOT / "packaging" / "windows" / "nullis.spec").read_text(encoding="utf-8")
+        self.assertIn("collect_all", spec_src)
+        self.assertIn('"sqlite_vec"', spec_src)
+        self.assertIn('"rapidocr_onnxruntime"', spec_src)
+
 
 if __name__ == "__main__":
     unittest.main()

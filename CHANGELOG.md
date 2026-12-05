@@ -2,6 +2,24 @@
 
 All notable changes to **Nullis** are documented in this file.
 
+## [0.2.2] - 2026-12-05
+
+### Added
+* **Quantized Shortlist Cascade, Disk-Backed FTS5 & `ettin-reranker-32m-v1` (`store.py`, `reranker.py`, `citefix.py`):** Added binary/int8 `sqlite-vec` quantized shortlist cascade (`vec_int8` / `vec_bit`) with exact float32 rescoring (**1.497 ms** median vs. **2.592 ms** exact = **1.73x** speedup at 2K×768d), persistent disk-backed `chunks_fts` FTS5 BM25 index, CPU ONNX `cross-encoder/ettin-reranker-32m-v1` default reranker (8,192-token context), calibrated Conformal **Trust Score** (`Verified` / `Verify` / `Abstain`), and PDF bounding-box highlighting inside Source Inspector (`pdf_inspector.py`).
+* **Direct Chat File & Image Attachments, Clipboard Paste & Drag-Drop (`server/app.py`, `agent.py`, `views/chat.js`):** Added `POST /api/chat/attachments/parse` and `ChatRequest.attachments` so users can attach documents, spreadsheets, code files, and images directly to chat prompts via the composer paperclip button, `Ctrl+V` clipboard paste, or drag-and-drop onto any drop zone — routing images to vision-capable models (`llama-server` `--mmproj` / Ollama vision / OpenAI-Compat) and automatically falling back to local CPU **RapidOCR** text extraction for text-only LLMs.
+* **Plain-English General Mode UI & In-App User Guide (`main.js`, `views/guide.js`, `views/chat.js`, `app.css`):** Refreshed **General Mode** labels into non-technical plain English (`Private Local AI`, `My Files`, `AI Models`, `Extract to Table`, `Ask My Files`, `General Chat`, `Spreadsheets & Charts`, `Verified in your files`) with a 3-step welcome empty state and added a searchable, mode-aware **User Guide** view (`views/guide.js`), while keeping **Developer Mode** 100% intact.
+* **Reproducible `v0.2.2` Benchmark Suite (`scripts/run_benchmarks.py`, `eval/results_performance.json`, `views/benchmarks.js`):** Added an end-to-end automated benchmark runner recording Sample QA, 4-Pillar Public Eval (`financebench`, `frames`, `kramabench`, `legal_rag_bench`), and 7 engine microbenchmarks (`GET /api/eval/performance`), surfaced directly in the **Benchmarks** view, `README.md`, and `docs/Nullis_Full_Report.pdf`.
+* **EU AI Act Art. 50 Ed25519 Export Provenance (`provenance.py`, `cli.py`, `export.py`):** Signed Markdown, DOCX (`customXml/nullis_provenance.json`), and PDF exports with local Ed25519 keys plus offline CLI verification (`verify-export`).
+* **Hardened Read-Only Local MCP Server (`mcp_server.py`, `cli.py`):** Added `nullis mcp` supporting `stdio` and `127.0.0.1` loopback HTTP with Bearer auth, SHA-256 tool schema pins (`schemaPins`), and OWASP MCP08 audit logging.
+* **Restraint-Safe GRPO & SEAL Exports (`finetune.py`):** Expanded `finetune-export` with GRPO preference pairs, SEAL self-edit study bundles, automatic PII scrubbing, and eval-set decontamination.
+* **`Nullis-Pro v0.2.2` Commercial Expansion (`Nullis-Pro`):**
+  * **Cross-Modal Ledger Reconciliation & Temporal Clause Diff (`reconcile.py`, `pro-reconcile`, `routes.py`):** Audits narrative PDF/DOCX figures against DuckDB CSV/XLSX tables across 5 deterministic states (including FinBalance debit/credit checks) and diffs clauses across document versions/uploads (strictly separated into `Nullis-Pro` with license + vault lock gating).
+  * **Accelerated Review Matrix (`matrix.py`):** Added ONNX domain pre-filtering and LLM prefix-cache reuse for multi-document playbooks.
+  * **Reversible Entity-Consistent PII Pseudonymization (`hooks.py`):** Added `PseudonymizationVault` for fail-closed reversible entity tokens alongside pre-LLM/pre-export redaction.
+
+### Fixed
+* **Full-Stack 19-Bug Audit & Stabilization (`tests/test_phase17_attachments_and_bugfixes.py`):** Fixed `LlamaServerManager` `_requested_ctx` context-size restart detection (`4096 -> 8192`), non-Ollama OCR provider delegation, vision-gated multimodal message normalization across Ollama / HF Local / OpenAI-Compat providers, attachment size/format validation, global window drag-drop overlay suppression, Pro vault-lock & license enforcement across Reconcile & Matrix routes, SQLite concurrency hardening, and open-core isolation boundaries (`90` Core + `17` Pro = `107` offline tests passing).
+
 ## [0.2.1] - 2026-11-29
 
 ### Added

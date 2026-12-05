@@ -2,9 +2,11 @@
   <img src="assets/nullis-icon.svg" alt="Nullis" width="56" height="56">
 </p>
 
-# Nullis User Guide (`v0.2.1`)
+# Nullis User Guide (`v0.2.2`)
 
-Welcome to **Nullis (`v0.2.1`)** — a local-first agentic Hybrid RAG desktop application and CLI suite built by **Siddhant Rattu**, with optional commercial enterprise capabilities provided by **Nullis Pro**. Run completely offline using either the **built-in Hugging Face GGUF Model Hub (`llama-server`)** or **Ollama**, backed by single-file `sqlite-vec` + `BM25Okapi` hybrid search, read-only embedded DuckDB SQL analytics, pure-ONNX cross-encoder reranking, deterministic **CiteFix** verification, and clickable PDF page previews (`[filename, p.X]`).
+Welcome to **Nullis (`v0.2.2`)** — a local-first agentic Hybrid RAG desktop application and CLI suite built by **Siddhant Rattu**, with optional commercial enterprise capabilities provided by **Nullis Pro**. Run completely offline using either the **built-in Hugging Face GGUF Model Hub (`llama-server`)** or **Ollama**, backed by single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, read-only embedded DuckDB SQL analytics, pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`), deterministic **CiteFix** + conformal **Trust Score** verification, EU AI Act Art. 50 Ed25519 export provenance, a hardened read-only local MCP server, and clickable PDF page previews (`[filename, p.X]`).
+
+> **In-App User Guide:** Every installation also includes an interactive **User Guide** view inside the desktop/web sidebar (available in both **General** and **Developer** modes) with instant topic search, category filters, one-click navigation buttons, and copyable CLI snippets.
 
 > **Windows command convention:** Invoke the Python CLI from the repository root with a leading `.\` (e.g., `.\.venv\Scripts\python.exe -m rag_agent ...`). This prevents PowerShell module lookup confusion and avoids Windows Smart App Control `os error 4551` on unsigned `.venv\Scripts\*.exe` shims.
 
@@ -83,16 +85,18 @@ Nullis serves a minimalist **Auto / Light / Dark** interface on `http://127.0.0.
 
 | View | Availability | Purpose |
 | --- | :---: | --- |
-| **Chat** | All Modes | Cited streaming Q&A, **Workspace RAG / General / Data Analyst** switch, **User Memory** drawer, inline SVG charts, CiteFix badges, visual PDF Source Inspector, saved sessions & exports |
+| **Chat** | All Modes | Cited streaming Q&A, **Workspace RAG / General / Data Analyst** switch, **Trust Score** + **CiteFix** badges, **User Memory** drawer, inline SVG charts, visual PDF Source Inspector, saved sessions & Art. 50 signed exports |
 | **Knowledge Base** | All Modes | Workspace management (create/activate/delete), drag-and-drop upload, OCR/Vision/Contextual/Late Chunking toggles, Watchdog sync status, indexed files, and (Dev Mode) Retrieval Debugger |
 | **Models (HF)** | All Modes | Built-in Hugging Face GGUF Model Hub, live HF repo search, custom quant selector + hardware fit badges, `llama-server` backend installer (`CUDA`/`Vulkan`/`Metal`/`CPU`), and `Switch Back to Ollama` |
 | **Batch Extract** | All Modes | Structured schema extraction across all active documents in a workspace into CSV |
-| **Review Matrix** *(Pro)* | Pro (Active) | Multi-document extraction playbooks, custom column/rule editor, live SSE cell grid, quote/page inspector, styled `.xlsx`/`.docx`/`.csv` exports |
-| **Pro Suite** *(Pro / Upgrade)* | All Modes | Ed25519 license activation + **Pause/Restore Community Preview**, **AES-256-GCM Encrypted Vault** controls, Vertical Templates overview, and PII Redaction previewer |
+| **Review Matrix** *(Pro)* | Pro (Active) | Accelerated multi-document extraction playbooks (ONNX pre-filtering & prefix cache reuse), custom column/rule editor, live SSE cell grid, quote/page inspector, styled `.xlsx`/`.docx`/`.csv` exports |
+| **Reconcile & Diff** *(Pro)* | Pro (Active) | Cross-modal prose-vs.-DuckDB ledger audit (including FinBalance accounting identity checks) and temporal `v1 -> v2` or two-document clause diffing |
+| **Pro Suite** *(Pro / Upgrade)* | All Modes | Ed25519 license activation + **Pause/Restore Community Preview**, **AES-256-GCM Encrypted Vault** controls, Vertical Templates overview, and PII Redaction / Pseudonymization previewer |
 | **Settings** | All Modes | General presets vs. Developer parameter form, Ollama/HF/OpenAI-Compat switching, CPU ONNX & OCR presets, **Ollama KV Cache** tuning, **Reconnect**, and Theme |
-| **Self-Improve (HF)** | Developer Mode | Inspect 👍/👎 & corrected answers and export ShareGPT/Alpaca/OpenAI/SFT/DPO/GRPO ZIP bundles for Unsloth |
-| **Benchmarks** | Developer Mode | Single-file ablation evaluations (`eval`) and **4-Pillar Public Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`) |
+| **Self-Improve (HF)** | Developer Mode | Inspect 👍/👎 & corrected answers and export restraint-safe GRPO / SEAL / ShareGPT / Alpaca / OpenAI / SFT / DPO ZIP bundles for Unsloth |
+| **Benchmarks** | Developer Mode | Displays the verified `v0.2.2` performance baseline (`eval/results_performance.json`) and runs live single-file ablations or the **4-Pillar Public Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`) |
 | **Templates & Admin** | Developer Mode | Domain templates, Windows Explorer integration, SHA-256 audit log viewer/verifier/exporter, license management & update checker |
+| **User Guide** | All Modes | Searchable, filterable in-app documentation hub with quick-jump buttons and copyable CLI recipes |
 
 ### Global Keyboard Shortcuts
 - **`Ctrl + K`**: Open the **Command Palette** (jump to views, switch workspaces, switch General/Developer mode, reconnect AI provider, toggle theme)
@@ -152,9 +156,13 @@ Nullis isolates data into named **workspaces** (such as `default`, `legal`, or `
 2. **General:** Works on empty workspaces (`0` files) for drafting, coding, debugging, summarizing, and saving preferences (`memory.db`).
 3. **Data Analyst:** Prioritizes read-only DuckDB SQL (`query_table`), schema discovery, Python calculations, and monochrome SVG charts.
 
-### CiteFix Verification & Visual PDF Page Preview
-- **CiteFix Badges:** Completed grounded responses show deterministic claim verification status (`Verified X/Y citations` or `unverified citation(s)`), checking all matched chunks on every cited `(filename, page)`.
-- **Source Inspector & PDF Preview:** Click any inline `[filename, p.X]` pill (works seamlessly even when filenames contain `&`, such as `R&D_Report.pdf`) to inspect the chunk text, rerank score bar, and rendered PDF page image (`GET /api/workspaces/{name}/documents/{doc_id}/page/{page}/preview`). *(Note: PDF page preview is cleanly unavailable while the encrypted vault is locked.)*
+### CiteFix Verification, Trust Score & Visual PDF Page Preview
+- **CiteFix & Conformal Trust Score:** Completed grounded responses show deterministic claim verification (`Verified X/Y citations` or `unverified citation(s)`), fuse retrieval margin, CiteFix support, logprobs, and optional neural span checks into a calibrated **Verified / Verify / Abstain** Trust Score (`POST /api/chat/verify-spans`).
+- **Source Inspector & PDF Preview:** Click any inline `[filename, p.X]` pill (works seamlessly even when filenames contain `&`, such as `R&D_Report.pdf`) to inspect the chunk text, rerank score bar, DocTags bounding-box highlights, and rendered PDF page image (`GET /api/workspaces/{name}/documents/{doc_id}/page/{page}/preview`). *(Note: PDF page preview is cleanly unavailable while the encrypted vault is locked.)*
+
+### EU AI Act Art. 50 Export Provenance & Read-Only Local MCP Server
+- **Cryptographic Export Verification:** Sign exported `.md`, `.docx` (`customXml/nullis_provenance.json`), and `.pdf` threads with Ed25519 keys, inspect assessor output paths via `GET /api/compliance/output-path-map`, and verify offline via `nullis verify-export <file>`.
+- **Hardened Read-Only Local MCP Server:** Launch `nullis mcp --transport stdio` (or `--transport http --port <port> --token <bearer>` bound strictly to `127.0.0.1`) to expose read-only tools (`search_documents`, `exact_text_search`, `query_table`, `list_documents`) protected by SHA-256 tool schema pins and OWASP MCP08 audit logging.
 
 ### Persistent User Memory, Inline SVG Charts & Session Exports
 - Open the **Memory** drawer in Chat (or ask the assistant in General/Analyst modes via `save_user_memory`) to manage entries in `index/memory.db`.
@@ -181,10 +189,10 @@ Nullis isolates data into named **workspaces** (such as `default`, `legal`, or `
 
 ---
 
-## 7. Self-Improving Loop, 4-Pillar Benchmarks & 8 GB VRAM Tuning
+## 7. Self-Improving Loop, `v0.2.2` Benchmarks & 8 GB VRAM Tuning
 
-- **Unsloth Fine-Tuning (`Self-Improve (HF)` / `finetune-export`):** Rate messages (`1–5` stars), record expected corrections, and export ShareGPT / Alpaca / OpenAI / SFT / DPO / GRPO JSONL datasets + Colab notebook & Modelfile template.
-- **Evaluations & 4-Pillar Public Suite:** Run custom benchmark JSON sets or the built-in **4-Pillar Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`) via CLI `eval` or **Benchmarks** tab.
+- **Restraint-Safe GRPO/SEAL Self-Improvement (`Self-Improve (HF)` / `finetune-export`):** Rate messages (`1–5` stars), record expected corrections, and export bundles defaulting to verifiable-reward **GRPO** with **SEAL** atomic study edits (`seal_study_edits.jsonl`), automatic PII scrubbing, benchmark prompt hash decontamination (`eval/` + `eval/pillars/`), and restraint balance warnings.
+- **Evaluations, 4-Pillar Suite & `v0.2.2` Verified Performance:** Run custom benchmark JSON sets, the built-in **4-Pillar Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`), or the full reproducible suite via `.\.venv\Scripts\python.exe scripts\run_benchmarks.py` -> [eval/results_performance.json](../eval/results_performance.json) (surfaced inside the **Benchmarks** tab). Measured `v0.2.2` results (`qwen3.5:4b`, `think=False`, `rag_mode=direct`, `cross-encoder/ettin-reranker-32m-v1`): **100.0%** Retrieval Recall@5 (`MRR@5 = 1.000`), **100.0%** Sample QA Answerable Keyword Accuracy (vs. **31.9%** raw baseline), **100.0%** Unanswerable Refusal Accuracy (`0` hallucinations), **75.0%** 4-Pillar Avg Pass Rate (**100.0%** on KramaBench), and sub-millisecond (`0.041 ms`) CiteFix + Trust Score calibration.
 - **Zero-VRAM CPU Embeddings & KV Cache Auto-Tuning:** Keep Ollama/GGUF chat weights pinned in 8 GB GPU VRAM by setting `embed_provider = "onnx"` and `reranker_device = "cpu"`. On Ollama, setting `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`) lets **Settings** safely unlock `16K–32K` context (`recommended_num_ctx`) while preventing CUDA crash `0xc0000409`.
 
 ---
@@ -203,6 +211,11 @@ When the **`Nullis-Pro`** plugin is installed alongside Nullis:
 2. Select target documents from the active workspace and click **Run Review Matrix**.
 3. Watch cells stream live into the comparison grid (`OK`, `Risk`, `Missing`), click any cell to inspect its verbatim quote, page number, and rationale, and export styled **`.xlsx`**, **`.docx`**, or **`.csv`** reports.
 
+### Cross-Modal Ledger Reconciliation & Temporal Clause Diff (`Reconcile & Diff`)
+1. Open **Reconcile & Diff** (unlocked automatically when your `Nullis Pro` license is active).
+2. Under **Prose vs. Tables (Ledger Audit)**, click **Run Ledger Audit** to check narrative numbers from indexed PDFs/DOCX against DuckDB CSV/XLSX totals across 5 deterministic states (`verified`, `numeric_discrepancy`, `contradicted`, `period_unit_mismatch`, `unverified`) and verify FinBalance debit/credit balance identities.
+3. Under **Temporal Clause Diff**, choose either **Document Version History** (`archived = 1 -> active`) or **Compare Two Separate Documents** to inspect clause-by-clause similarity and material risk shifts.
+
 ### AES-256-GCM Encrypted Workspace Vault
 1. In **Pro Suite -> Encrypted Vault**, choose:
    - **Windows DPAPI (Automatic):** Bound seamlessly to your Windows user profile, or
@@ -210,8 +223,8 @@ When the **`Nullis-Pro`** plugin is installed alongside Nullis:
 2. Set an **Auto-Lock Timer** (default 15 minutes of inactivity) and click **Lock Vault Now** whenever needed.
 3. While locked (`HTTP 423`), all workspace DBs are sealed on disk as `.db.nlsv` and unencrypted workspace/matrix/audit writes are blocked. Even if your Pro license later expires or is paused, **Community Unlock** lets you decrypt your own `.db.nlsv` files anytime.
 
-### Automatic PII Redaction, IT Policies & Compliance Audit Exports
-- **PII Redaction:** Automatically redacts emails, phones, SSNs, credit cards, and identifiers before LLM inference (`before_llm_request`) and before exports (`before_export`), with confidential banners on exported Matrix spreadsheets/docs and an interactive previewer in **Pro Suite**.
+### Automatic PII Redaction, Pseudonymization, IT Policies & Compliance Audit Exports
+- **PII Redaction & Reversible Pseudonymization:** Automatically redacts emails, phones, SSNs, credit cards, and identifiers before LLM inference (`before_llm_request`) and before exports (`before_export`), with optional reversible fail-closed session pseudonymization (`PseudonymizationVault`), confidential banners on exported Matrix spreadsheets/docs, and an interactive previewer in **Pro Suite**.
 - **IT Governance Policies:** Administrators can deploy `policy.json` or Windows Registry policies to enforce `allowed_models`, restrict web/Python tools, block external endpoints, or require vault/redaction compliance.
 - **Compliance Audit Exports:** Export SHA-256 hash-chained `audit.db` logs to CSV or signed verification JSON (`Templates & Admin` -> Export CSV/JSON or `audit export`).
 
@@ -222,7 +235,8 @@ When the **`Nullis-Pro`** plugin is installed alongside Nullis:
 ### CLI Summary
 - `desktop [--browser] [--no-watch] [--minimize-to-tray]`, `serve [--host] [--port] [--no-watch]`
 - `status`, `models`, `init-samples`, `ingest`, `sync`, `search`, `query`, `chat`
-- `extract`, `eval`, `finetune-export`, `quick-add`, `win-setup`, `check-updates`
+- `extract`, `verify-export`, `mcp [--transport stdio|http]`
+- `eval`, `benchmark-pillars`, `finetune-export`, `quick-add`, `win-setup`, `check-updates`
 - `workspace {list,create,use,delete,watch,unwatch}`
 - `config {path,show,set,reset}`
 - `audit {list,verify,export}`

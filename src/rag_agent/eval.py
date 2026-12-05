@@ -13,7 +13,7 @@ from rich.table import Table
 
 from rag_agent.agent import RagAgent, serialize_sources
 from rag_agent.citefix import verify_citations
-from rag_agent.config import RagConfig, is_packaged_windows_app
+from rag_agent.config import RagConfig, is_packaged_windows_app, resolve_bundled_eval_dir
 from rag_agent.ingestion import sync_paths
 from rag_agent.store import HybridStore
 
@@ -389,7 +389,11 @@ def run_evaluation(
 
 def list_pillar_benchmarks(pillars_dir: Path | None = None) -> list[dict[str, Any]]:
     """List available 4-pillar public benchmark datasets under eval/pillars."""
-    root = Path(pillars_dir) if pillars_dir is not None else Path("eval/pillars")
+    root = (
+        Path(pillars_dir)
+        if pillars_dir is not None
+        else (resolve_bundled_eval_dir() / "pillars")
+    )
     if not root.exists():
         return []
     items: list[dict[str, Any]] = []

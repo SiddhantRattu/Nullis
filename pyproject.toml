@@ -1,6 +1,6 @@
 [project]
 name = "nullis"
-version = "0.2.1"
+version = "0.2.2"
 description = "Nullis — Local Hybrid RAG (Ollama + BM25 + ONNX Cross-Encoder Reranker) with Agentic Tool Loop and Desktop App"
 readme = "README.md"
 license = { file = "LICENSE" }

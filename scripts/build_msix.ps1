@@ -1,7 +1,7 @@
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.2.2",
     [string]$PackageName = "SiddhantRattu.Nullis",
-    [string]$Publisher = "CN=SiddhantRattu",
+    [string]$Publisher = "CN=6CA32797-9A21-4EC8-9A77-D5F56AC30D88",
     [string]$PublisherDisplayName = "Siddhant Rattu",
     [string]$SignPfx = "",
     [string]$SignPassword = "",
@@ -17,7 +17,7 @@ Set-Location $RepoRoot
 $DistDir = Join-Path $RepoRoot "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-# Normalize 3-part SemVer (0.2.1 -> 0.2.1.0) required by MSIX AppxManifest
+# Normalize 3-part SemVer (0.2.2 -> 0.2.2.0) required by MSIX AppxManifest
 $cleanVer = $Version.TrimStart("v").Split("-")[0]
 $parts = $cleanVer.Split(".")
 while ($parts.Count -lt 4) { $parts += "0" }
@@ -55,15 +55,27 @@ try {
     elseif ($FetchVulkanLlamaServer) {
         Write-Host "Fetching official Windows Vulkan llama-server release for Store bundle..." -ForegroundColor Cyan
         New-Item -ItemType Directory -Force -Path $TargetLlamaDir | Out-Null
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Nullis-Build" }
-        $asset = $rel.assets | Where-Object { $_.name -like "*bin-win-vulkan-x64.zip" } | Select-Object -First 1
-        if (-not $asset) { throw "Could not find bin-win-vulkan-x64.zip in latest llama.cpp release." }
+        $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Nullis-Build" }
+        $rel = $null
+        $asset = $null
+        foreach ($candidate in $rels) {
+            $found = $candidate.assets | Where-Object { $_.name -like "*bin-win-vulkan-x64.zip" -or $_.name -like "*vulkan*win64*.zip" } | Select-Object -First 1
+            if ($found) {
+                $rel = $candidate
+                $asset = $found
+                break
+            }
+        }
+        if (-not $asset) { throw "Could not find Windows Vulkan zip asset in recent llama.cpp releases." }
         $TmpZip = Join-Path $StageDir "llama-vulkan.zip"
         $TmpExtract = Join-Path $StageDir "llama-vulkan-extract"
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $TmpZip -UseBasicParsing
         Expand-Archive -Path $TmpZip -DestinationPath $TmpExtract -Force
         Get-ChildItem -Path $TmpExtract -Recurse -File | ForEach-Object {
             Copy-Item -Path $_.FullName -Destination (Join-Path $TargetLlamaDir $_.Name) -Force
+        }
+        if (-not (Test-Path (Join-Path $TargetLlamaDir "llama-server.exe"))) {
+            throw "Extracted Vulkan archive did not contain llama-server.exe."
         }
         $metaJson = @{
             backend = "vulkan"
@@ -74,6 +86,19 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $TargetLlamaDir "runtime_meta.json"), $metaJson, [System.Text.UTF8Encoding]::new($false))
         Remove-Item -Path $TmpZip -Force -ErrorAction SilentlyContinue
         Remove-Item -Path $TmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Validate critical staged payloads before packing
+    foreach ($reqRel in @("Nullis.exe", "_internal\rag_agent\ui\index.html", "Assets\StoreLogo.png")) {
+        $reqFull = Join-Path $StageDir $reqRel
+        if (-not (Test-Path $reqFull)) {
+            throw "Required MSIX payload missing from stage directory: $reqRel"
+        }
+    }
+    if ($EffectiveLlamaDir -or $FetchVulkanLlamaServer) {
+        if (-not (Test-Path (Join-Path $TargetLlamaDir "llama-server.exe"))) {
+            throw "Required bundled runtime missing from stage directory: runtime\llama-server\llama-server.exe"
+        }
     }
 
     # Strip OPC-invalid bracketed paths (e.g. python-docx's unused default-docx-template\[Content_Types].xml)

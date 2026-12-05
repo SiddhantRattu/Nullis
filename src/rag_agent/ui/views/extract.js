@@ -8,19 +8,20 @@ export function registerExtractView() {
   registerView({
     id: "extract",
     label: "Batch Extract",
+    generalLabel: "Extract to Table",
     icon: "📋",
     iconHtml: icon("extract"),
     order: 25,
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
-          <h2>Structured Batch Extraction (PDFs / Office -> CSV)</h2>
+          <h2><span class="general-only">Extract Info to a Spreadsheet</span><span class="dev-only">Structured Batch Extraction (PDFs / Office -&gt; CSV)</span></h2>
           <button type="button" class="btn btn-ghost hidden" id="btn-download-csv">Download CSV</button>
         </header>
 
         <div class="card">
           <div class="form-grid">
-            <label>Workspace
+            <label><span class="general-only">Project</span><span class="dev-only">Workspace</span>
               <select id="extract-ws-select"></select>
             </label>
             <label>Fields to Extract (comma-separated)
@@ -31,8 +32,8 @@ export function registerExtractView() {
             </label>
           </div>
           <div class="row-gap mt-sm">
-            <button type="button" class="btn btn-primary" id="btn-run-extract">Extract Across Documents</button>
-            <span class="muted small" id="extract-status">Pulls structured fields across every document in the selected workspace.</span>
+            <button type="button" class="btn btn-primary" id="btn-run-extract"><span class="general-only">Create Table</span><span class="dev-only">Extract Across Documents</span></button>
+            <span class="muted small" id="extract-status">Pulls structured fields across every document in the selected project.</span>
           </div>
         </div>
 

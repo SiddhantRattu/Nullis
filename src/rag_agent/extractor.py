@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import io
 import json
 import re
@@ -89,6 +90,37 @@ def _neutralize_csv_cell(val: Any) -> Any:
     return val
 
 
+def _build_extract_response_format(fields: list[str]) -> dict[str, Any]:
+    """Build reasoning-first LLGuidance JSON Schema putting _rationale before extracted fields."""
+    props: dict[str, Any] = {"_rationale": {"type": "string"}}
+    for f in fields:
+        props[f] = {"type": "string"}
+    props["_pages"] = {"type": "array", "items": {"type": "integer"}}
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "batch_extract_row",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": props,
+                "required": ["_rationale", *fields, "_pages"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _provider_supported_chat_kwargs(provider: LLMProvider) -> set[str]:
+    fn = getattr(provider, "chat", None)
+    if fn is None:
+        return set()
+    try:
+        return set(inspect.signature(fn).parameters.keys())
+    except (TypeError, ValueError):
+        return set()
+
+
 def batch_extract(
     store: HybridStore,
     embedder: Any,
@@ -111,6 +143,16 @@ def batch_extract(
         docs = [d for d in docs if d["doc_id"] in wanted]
 
     query = f"Extract {', '.join(clean_fields)}. {instructions}".strip()
+    response_format = _build_extract_response_format(clean_fields)
+    supported_kwargs = _provider_supported_chat_kwargs(provider)
+    extra_chat_kwargs: dict[str, Any] = {}
+    if "cache_prompt" in supported_kwargs:
+        extra_chat_kwargs["cache_prompt"] = True
+    if "response_format" in supported_kwargs:
+        extra_chat_kwargs["response_format"] = response_format
+    if "spec_type" in supported_kwargs:
+        extra_chat_kwargs["spec_type"] = "ngram-mod"
+
     rows: list[dict[str, Any]] = []
 
     for d in docs:
@@ -124,8 +166,8 @@ def batch_extract(
             f"Extract the following fields from the document excerpts for '{d['filename']}':\n"
             f"Fields: {json.dumps(clean_fields)}\n"
             + (f"Extra instructions: {instructions}\n" if instructions else "")
-            + "Return ONLY a valid JSON object containing exactly those field names plus "
-            '"_pages" (a list of integer page numbers used). Use "Not found" if a field is absent.\n\n'
+            + 'Return ONLY a valid JSON object containing "_rationale" (1-sentence reason first), '
+            + 'those exact field names, and "_pages" (integer page numbers). Use "Not found" if absent.\n\n'
             f"Excerpts:\n{excerpts}"
         )
         safe_msgs, _ = run_before_llm_request(
@@ -151,6 +193,7 @@ def batch_extract(
             temperature=0.05,
             num_ctx=config.num_ctx,
             think=False,
+            **extra_chat_kwargs,
         )
         parsed = _parse_json_object(resp.content, clean_fields)
         row: dict[str, Any] = {

@@ -2,32 +2,53 @@
 """PyInstaller spec for Nullis (pure ONNX stack, no PyTorch bloat)."""
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).resolve().parent.parent
 
 block_cipher = None
 
+extra_datas = [
+    (str(ROOT / "src" / "rag_agent" / "ui"), "rag_agent/ui"),
+    (str(ROOT / "eval" / "sample_questions.json"), "eval"),
+    (str(ROOT / "eval" / "results_performance.json"), "eval"),
+    (str(ROOT / "eval" / "pillars"), "eval/pillars"),
+    (str(ROOT / "packaging" / "windows" / "nullis.ico"), "packaging/windows"),
+]
+extra_binaries = []
+extra_hiddenimports = [
+    "uvicorn.logging",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.lifespan.on",
+    "onnxruntime",
+    "tokenizers",
+    "rapidocr_onnxruntime",
+    "duckdb",
+    "sqlite_vec",
+    "pydantic_monty",
+]
+
+for pkg_name in (
+    "sqlite_vec",
+    "rapidocr_onnxruntime",
+    "onnxruntime",
+    "pydantic_monty",
+    "webview",
+    "pythonnet",
+    "clr_loader",
+):
+    d, b, h = collect_all(pkg_name)
+    extra_datas += d
+    extra_binaries += b
+    extra_hiddenimports += h
+
 a = Analysis(
     [str(ROOT / "src" / "rag_agent" / "__main__.py")],
     pathex=[str(ROOT / "src")],
-    binaries=[],
-    datas=[
-        (str(ROOT / "src" / "rag_agent" / "ui"), "rag_agent/ui"),
-        (str(ROOT / "eval" / "sample_questions.json"), "eval"),
-        (str(ROOT / "eval" / "pillars"), "eval/pillars"),
-    ],
-    hiddenimports=[
-        "uvicorn.logging",
-        "uvicorn.loops.auto",
-        "uvicorn.protocols.http.auto",
-        "uvicorn.lifespan.on",
-        "onnxruntime",
-        "tokenizers",
-        "rapidocr_onnxruntime",
-        "duckdb",
-        "sqlite_vec",
-        "pydantic_monty",
-    ],
+    binaries=extra_binaries,
+    datas=extra_datas,
+    hiddenimports=list(dict.fromkeys(extra_hiddenimports)),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

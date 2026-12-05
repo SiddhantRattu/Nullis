@@ -39,15 +39,15 @@ def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 {"type": "text", "text": str(raw_content)}
             ]
             for img in msg["images"]:
-                b64 = (
-                    base64.b64encode(img).decode("ascii")
-                    if isinstance(img, (bytes, bytearray))
-                    else str(img)
-                )
+                if isinstance(img, (bytes, bytearray)):
+                    url_val = f"data:image/png;base64,{base64.b64encode(img).decode('ascii')}"
+                else:
+                    raw = str(img).strip()
+                    url_val = raw if raw.startswith("data:") else f"data:image/png;base64,{raw}"
                 parts.append(
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64}"},
+                        "image_url": {"url": url_val},
                     }
                 )
             out: dict[str, Any] = {"role": role, "content": parts}
@@ -111,6 +111,32 @@ def _parse_openai_tool_calls(raw_calls: list[dict[str, Any]] | None) -> list[Too
     return parsed
 
 
+def _extract_usage(body: dict[str, Any]) -> dict[str, Any]:
+    """Merge OpenAI usage counters and llama.cpp timings into a normalized usage dict."""
+    usage: dict[str, Any] = {}
+    raw_usage = body.get("usage")
+    if isinstance(raw_usage, dict):
+        usage.update(raw_usage)
+    timings = body.get("timings")
+    if isinstance(timings, dict):
+        for key in ("cache_n", "prompt_n", "predicted_n", "prompt_ms", "predicted_ms"):
+            if key in timings and timings[key] is not None:
+                usage[key] = timings[key]
+    return usage
+
+
+def _extract_logprobs(
+    choice: dict[str, Any], body: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Extract token logprob entries from OpenAI or native llama-server responses."""
+    raw_lp = choice.get("logprobs")
+    if isinstance(raw_lp, dict) and isinstance(raw_lp.get("content"), list):
+        return [dict(item) for item in raw_lp["content"] if isinstance(item, dict)]
+    if isinstance(body, dict) and isinstance(body.get("completion_probabilities"), list):
+        return [dict(item) for item in body["completion_probabilities"] if isinstance(item, dict)]
+    return []
+
+
 class OpenAICompatibleProvider(LLMProvider):
     """Generic HTTP client for OpenAI-compatible Chat Completions servers."""
 
@@ -151,7 +177,7 @@ class OpenAICompatibleProvider(LLMProvider):
     def list_models(self, include_capabilities: bool = False) -> list[ModelInfo]:
         resp = self.client.get("/models")
         resp.raise_for_status()
-        data = resp.json().get("data", [])
+        data = resp.json().get("data") or []
         models: list[ModelInfo] = []
         for entry in data:
             model_id = str(entry.get("id") or "")
@@ -177,6 +203,9 @@ class OpenAICompatibleProvider(LLMProvider):
         temperature: float,
         stream: bool,
         think: bool = False,
+        cache_prompt: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        n_probs: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
@@ -188,6 +217,13 @@ class OpenAICompatibleProvider(LLMProvider):
             payload["tools"] = tools
         if self.supports_thinking_toggle:
             payload["chat_template_kwargs"] = {"enable_thinking": bool(think)}
+        if cache_prompt is not None:
+            payload["cache_prompt"] = bool(cache_prompt)
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if n_probs is not None and int(n_probs) > 0:
+            # Native llama-server n_probs avoids OpenAI logprobs+tools+stream 400 (#28478)
+            payload["n_probs"] = int(n_probs)
         return payload
 
     def _maybe_raise_tool_error(
@@ -215,21 +251,41 @@ class OpenAICompatibleProvider(LLMProvider):
         temperature: float = 0.15,
         num_ctx: int = 8192,
         think: bool = False,
+        cache_prompt: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        n_probs: int | None = None,
     ) -> ChatResponse:
         del num_ctx
         payload = self._build_payload(
-            model, messages, tools=tools, temperature=temperature, stream=False, think=think
+            model,
+            messages,
+            tools=tools,
+            temperature=temperature,
+            stream=False,
+            think=think,
+            cache_prompt=cache_prompt,
+            response_format=response_format,
+            n_probs=n_probs,
         )
         resp = self.client.post("/chat/completions", json=payload)
         self._maybe_raise_tool_error(model, resp, tools)
 
         body = resp.json()
         choices = body.get("choices") or []
-        msg = (choices[0].get("message") if choices else {}) or {}
+        choice0 = choices[0] if choices else {}
+        msg = (choice0.get("message") if isinstance(choice0, dict) else {}) or {}
         content = (msg.get("content") or "").strip()
         thinking = (msg.get("reasoning_content") or "").strip()
         tool_calls = _parse_openai_tool_calls(msg.get("tool_calls"))
-        return ChatResponse(content=content, thinking=thinking, tool_calls=tool_calls)
+        usage = _extract_usage(body)
+        logprobs = _extract_logprobs(choice0 if isinstance(choice0, dict) else {}, body)
+        return ChatResponse(
+            content=content,
+            thinking=thinking,
+            tool_calls=tool_calls,
+            usage=usage,
+            logprobs=logprobs,
+        )
 
     def stream_chat(
         self,
@@ -240,12 +296,24 @@ class OpenAICompatibleProvider(LLMProvider):
         temperature: float = 0.15,
         num_ctx: int = 8192,
         think: bool = False,
+        cache_prompt: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        n_probs: int | None = None,
     ) -> Iterator[StreamChunk]:
         del num_ctx
         payload = self._build_payload(
-            model, messages, tools=tools, temperature=temperature, stream=True, think=think
+            model,
+            messages,
+            tools=tools,
+            temperature=temperature,
+            stream=True,
+            think=think,
+            cache_prompt=cache_prompt,
+            response_format=response_format,
+            n_probs=n_probs,
         )
         accum_calls: dict[int, dict[str, str]] = {}
+        final_usage: dict[str, Any] | None = None
 
         with self.client.stream("POST", "/chat/completions", json=payload) as resp:
             if resp.status_code >= 400:
@@ -263,10 +331,16 @@ class OpenAICompatibleProvider(LLMProvider):
                     event = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+                event_usage = _extract_usage(event)
+                if event_usage:
+                    final_usage = event_usage
                 choices = event.get("choices") or []
                 if not choices:
                     continue
-                delta = choices[0].get("delta") or {}
+                choice0 = choices[0]
+                delta = choice0.get("delta") or {}
+                lps = _extract_logprobs(choice0, event)
+                token_lp = lps[0] if lps else None
 
                 reasoning = delta.get("reasoning_content") or ""
                 if reasoning:
@@ -274,7 +348,7 @@ class OpenAICompatibleProvider(LLMProvider):
 
                 content = delta.get("content") or ""
                 if content:
-                    yield StreamChunk(kind="token", text=str(content))
+                    yield StreamChunk(kind="token", text=str(content), logprob=token_lp)
 
                 for tc_delta in delta.get("tool_calls") or []:
                     idx = int(tc_delta.get("index", 0))
@@ -306,4 +380,4 @@ class OpenAICompatibleProvider(LLMProvider):
                     id=entry["id"] or f"call_{idx}",
                 ),
             )
-        yield StreamChunk(kind="done")
+        yield StreamChunk(kind="done", usage=final_usage)

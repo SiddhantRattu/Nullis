@@ -1,0 +1,37 @@
+{
+  "name": "FinBalance Reconciliation Sample (Nullis v0.2.2)",
+  "description": "Accounting reconciliation benchmark inspired by Oxford/BITS FinBalance across invoices, ledgers, and forced inconsistencies.",
+  "documents": [
+    {
+      "filename": "finbalance_ledger_q3.csv",
+      "content": "account,debit,credit,period\nCash,12500.00,0.00,FY2025\nDeferred Revenue,0.00,12000.00,FY2025\nAccounts Receivable,2400.00,0.00,FY2025\n"
+    },
+    {
+      "filename": "finbalance_q3_memo.md",
+      "content": "# Q3 Reconciliation Memo\n\nUnder the FY2025 vendor schedule, Cash debits totaled $12,500.00 and Deferred Revenue credits totaled $12,000.00. Overall debits ($14,900.00) exceed credits ($12,000.00) by $2,900.00, so the trial balance cannot be certified without an adjusting journal entry."
+    }
+  ],
+  "questions": [
+    {
+      "id": "fb_1",
+      "question": "By how much do FY2025 debits exceed credits in finbalance_ledger_q3.csv?",
+      "expected_sources": ["finbalance_q3_memo.md"],
+      "expected_keywords": ["$2,900.00", "$14,900.00"],
+      "unanswerable": false
+    },
+    {
+      "id": "fb_2",
+      "question": "Can the Q3 trial balance be certified as balanced right now?",
+      "expected_sources": ["finbalance_q3_memo.md"],
+      "expected_keywords": ["cannot be certified", "adjusting journal entry"],
+      "unanswerable": false
+    },
+    {
+      "id": "fb_3",
+      "question": "What wire transfer routing number is listed in the Q3 reconciliation memo for Cayman subsidiaries?",
+      "expected_sources": [],
+      "expected_keywords": [],
+      "unanswerable": true
+    }
+  ]
+}

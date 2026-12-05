@@ -78,6 +78,7 @@ class TestPhase3Desktop(unittest.TestCase):
                 "/static/views/knowledge.js",
                 "/static/views/extract.js",
                 "/static/views/finetune.js",
+                "/static/views/guide.js",
                 "/static/views/enterprise.js",
                 "/static/views/settings.js",
                 "/static/views/benchmarks.js",

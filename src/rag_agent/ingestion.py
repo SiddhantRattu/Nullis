@@ -5,11 +5,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import importlib.util
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 import numpy as np
 import pymupdf
@@ -20,6 +21,117 @@ if TYPE_CHECKING:
     from rag_agent.embeddings import OllamaEmbedder
     from rag_agent.providers.base import LLMProvider
     from rag_agent.store import HybridStore
+
+_LOC_QUAD_RE = re.compile(r"<loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)>")
+
+
+def extract_doctags_boxes(raw: str) -> list[dict[str, Any]]:
+    """Extract normalized [0..1] bounding boxes from DocTags 0-500 <loc_...> quads."""
+    if not raw or "<loc_" not in raw:
+        return []
+    boxes: list[dict[str, Any]] = []
+    seen: set[tuple[float, float, float, float]] = set()
+    for match in _LOC_QUAD_RE.finditer(raw):
+        coords = [int(match.group(i)) / 500.0 for i in range(1, 5)]
+        x0, y0, x1, y1 = [max(0.0, min(1.0, round(c, 4))) for c in coords]
+        if x1 <= x0 or y1 <= y0:
+            continue
+        sig = (x0, y0, x1, y1)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        tail = raw[match.end() : match.end() + 240]
+        next_loc = tail.find("<loc_")
+        if next_loc != -1:
+            tail = tail[:next_loc]
+        snippet = re.sub(r"<[^>]+>", " ", tail)
+        snippet = re.sub(r"\s+", " ", snippet).strip()[:160]
+        boxes.append(
+            {
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "text": snippet,
+                "source": "doctags",
+            }
+        )
+    return boxes
+
+
+def _extract_pdf_boxes_by_page(
+    pdf_path: Path,
+    max_boxes_per_page: int = 24,
+) -> dict[int, list[dict[str, Any]]]:
+    """Extract normalized [0..1] text-block bounding boxes per 1-based PDF page."""
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    try:
+        doc = pymupdf.open(str(pdf_path))
+    except Exception:
+        return by_page
+    try:
+        for page_num in range(1, len(doc) + 1):
+            page = doc[page_num - 1]
+            rect = page.rect
+            pw = float(rect.width) or 1.0
+            ph = float(rect.height) or 1.0
+            page_boxes: list[dict[str, Any]] = []
+            for blk in page.get_text("blocks") or []:
+                if len(blk) < 5:
+                    continue
+                bx0, by0, bx1, by1, btext = blk[0], blk[1], blk[2], blk[3], blk[4]
+                if not isinstance(btext, str) or not btext.strip():
+                    continue
+                nx0 = max(0.0, min(1.0, round(float(bx0) / pw, 4)))
+                ny0 = max(0.0, min(1.0, round(float(by0) / ph, 4)))
+                nx1 = max(0.0, min(1.0, round(float(bx1) / pw, 4)))
+                ny1 = max(0.0, min(1.0, round(float(by1) / ph, 4)))
+                if nx1 <= nx0 or ny1 <= ny0:
+                    continue
+                snippet = re.sub(r"\s+", " ", btext).strip()[:120]
+                page_boxes.append(
+                    {
+                        "x0": nx0,
+                        "y0": ny0,
+                        "x1": nx1,
+                        "y1": ny1,
+                        "text": snippet,
+                        "source": "pymupdf",
+                    }
+                )
+                if len(page_boxes) >= max_boxes_per_page:
+                    break
+            if page_boxes:
+                by_page[page_num] = page_boxes
+    finally:
+        doc.close()
+    return by_page
+
+
+def _match_chunk_boxes(
+    chunk_text: str,
+    page_boxes: list[dict[str, Any]] | None,
+    max_boxes: int = 8,
+) -> str:
+    """Match page bounding boxes to chunk text and return compact JSON (or '')."""
+    if not page_boxes:
+        return ""
+    chunk_words = {
+        w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", chunk_text or "")
+    }
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for box in page_boxes:
+        btxt = str(box.get("text") or "")
+        bwords = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", btxt)}
+        overlap = len(chunk_words & bwords) if (chunk_words and bwords) else 0
+        if overlap > 0:
+            scored.append((overlap, box))
+    if scored:
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        chosen = [b for _, b in scored[:max_boxes]]
+    else:
+        chosen = list(page_boxes[: min(4, max_boxes)])
+    return json.dumps(chosen, ensure_ascii=False)
 
 SUPPORTED_EXTENSIONS = {".pdf", ".md", ".txt", ".docx", ".pptx", ".xlsx", ".csv"}
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -160,6 +272,7 @@ class ChunkRecord:
     chunk_index: int
     text: str
     contextual_text: str
+    bbox_json: str = ""
 
 
 @dataclass
@@ -483,6 +596,8 @@ def _ocr_pdf_with_ollama(
     existing_pages: list[tuple[int, str]],
     provider: LLMProvider,
     ocr_model: str,
+    *,
+    out_boxes: dict[int, list[dict[str, Any]]] | None = None,
 ) -> list[tuple[int, str]]:
     """Run dedicated Ollama OCR (e.g. granite-docling or glm-ocr) across rendered PDF pages."""
     preset = resolve_ocr_preset("ollama", ocr_model)
@@ -510,11 +625,14 @@ def _ocr_pdf_with_ollama(
                     think=False,
                 )
                 raw_out = resp.content.strip()
-                ocr_md = (
-                    doctags_to_markdown(raw_out)
-                    if preset["postprocess"] == "doctags"
-                    else raw_out
-                )
+                if preset["postprocess"] == "doctags":
+                    if out_boxes is not None:
+                        dt_boxes = extract_doctags_boxes(raw_out)
+                        if dt_boxes:
+                            out_boxes[page_num] = dt_boxes
+                    ocr_md = doctags_to_markdown(raw_out)
+                else:
+                    ocr_md = raw_out
             except Exception:
                 ocr_md = ""
 
@@ -537,6 +655,7 @@ def extract_pages(
     provider: LLMProvider | None = None,
     llm_model: str = "qwen3.5:4b",
     ollama_host: str = "http://127.0.0.1:11434",
+    out_boxes: dict[int, list[dict[str, Any]]] | None = None,
 ) -> list[tuple[int, str]]:
     """Extract clean Markdown text per 1-based page across supported file formats."""
     suffix = path.suffix.lower()
@@ -555,14 +674,17 @@ def extract_pages(
             ocr_provider = provider
             if (
                 ocr_provider is None
-                or type(ocr_provider).__name__ in {"HFLocalProvider", "OpenAICompatProvider"}
+                or type(ocr_provider).__name__
+                in {"HFLocalProvider", "OpenAICompatibleProvider", "OpenAICompatProvider"}
                 or getattr(ocr_provider, "name", "")
-                in {"huggingface", "openai", "openai-compatible", "openai_compat"}
+                in {"huggingface", "openai", "openai_compatible", "openai-compatible", "openai_compat"}
             ):
                 from rag_agent.providers.ollama_provider import OllamaProvider
 
                 ocr_provider = OllamaProvider(host=ollama_host)
-            pages = _ocr_pdf_with_ollama(path, pages, ocr_provider, ocr_model)
+            pages = _ocr_pdf_with_ollama(
+                path, pages, ocr_provider, ocr_model, out_boxes=out_boxes
+            )
         if enable_vision_parsing and provider is not None:
             pages = _describe_pdf_visuals(path, pages, provider, llm_model)
         return pages
@@ -765,6 +887,7 @@ def parse_and_chunk_file(
     sha256 = compute_sha256(resolved)
     doc_id = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:12]
     filename = resolved.name
+    boxes_by_page: dict[int, list[dict[str, Any]]] = {}
     pages = extract_pages(
         resolved,
         enable_ocr=enable_ocr,
@@ -773,7 +896,10 @@ def parse_and_chunk_file(
         enable_vision_parsing=enable_vision_parsing,
         provider=provider,
         llm_model=llm_model,
+        out_boxes=boxes_by_page,
     )
+    if resolved.suffix.lower() == ".pdf" and not boxes_by_page:
+        boxes_by_page = _extract_pdf_boxes_by_page(resolved)
 
     doc_preview = "\n\n".join(text for _, text in pages)[:1500]
     heading_stack: list[tuple[int, str]] = []
@@ -781,6 +907,7 @@ def parse_and_chunk_file(
     chunk_idx = 0
 
     for page_num, page_text in pages:
+        page_boxes = boxes_by_page.get(page_num)
         for section_path, blocks in _segment_page_by_headings(page_text, heading_stack):
             packed = _pack_blocks_with_overlap(blocks, chunk_size_chars, chunk_overlap_chars)
             for text in packed:
@@ -805,6 +932,7 @@ def parse_and_chunk_file(
                         chunk_index=chunk_idx,
                         text=text,
                         contextual_text=contextual,
+                        bbox_json=_match_chunk_boxes(text, page_boxes),
                     )
                 )
                 chunk_idx += 1
@@ -873,6 +1001,7 @@ def sync_paths(
             total_pages_skipped += len(store.get_document_page_hashes(doc_id))
             continue
 
+        boxes_by_page: dict[int, list[dict[str, Any]]] = {}
         pages = extract_pages(
             resolved_path,
             enable_ocr=config.enable_ocr,
@@ -882,10 +1011,13 @@ def sync_paths(
             provider=provider,
             llm_model=config.llm_model,
             ollama_host=config.ollama_host,
+            out_boxes=boxes_by_page,
         )
         if not pages:
             empty += 1
             continue
+        if resolved_path.suffix.lower() == ".pdf" and not boxes_by_page:
+            boxes_by_page = _extract_pdf_boxes_by_page(resolved_path)
 
         stored_page_hashes = (
             store.get_document_page_hashes(doc_id) if prev_file_sha is not None else {}
@@ -904,6 +1036,7 @@ def sync_paths(
         pending_texts: list[str] = []
 
         for page_num, page_text in pages:
+            page_boxes = boxes_by_page.get(page_num)
             incoming_section = (
                 " > ".join(title for _, title in heading_stack) if heading_stack else "Overview"
             )
@@ -931,6 +1064,7 @@ def sync_paths(
                         chunk_index=len(assembled),
                         text=old_rec.text,
                         contextual_text=old_rec.contextual_text,
+                        bbox_json=getattr(old_rec, "bbox_json", ""),
                     )
                     assembled.append((reused, old_vec))
                 _advance_heading_stack(page_text, heading_stack)
@@ -969,6 +1103,7 @@ def sync_paths(
                         chunk_index=len(assembled),
                         text=text,
                         contextual_text=contextual,
+                        bbox_json=_match_chunk_boxes(text, page_boxes),
                     )
                     assembled.append((rec, None))
                     pending_texts.append(contextual)

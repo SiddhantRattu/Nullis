@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -52,6 +53,7 @@ class HybridStore:
             pass
         self._vec_enabled = self._try_load_sqlite_vec()
         self.vector_backend = "sqlite-vec" if self._vec_enabled else "numpy"
+        self.binary_shortlist_threshold: int = 10_000
         self._fts5_enabled = False
         self.lexical_backend = "bm25"
         self._init_schema()
@@ -92,7 +94,8 @@ class HybridStore:
                 contextual_text TEXT NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0,
                 version INTEGER NOT NULL DEFAULT 1,
-                superseded_at TEXT NOT NULL DEFAULT ''
+                superseded_at TEXT NOT NULL DEFAULT '',
+                bbox_json TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_chunks_doc_chunk
@@ -110,6 +113,7 @@ class HybridStore:
         self._ensure_column("chunks", "archived", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("chunks", "version", "INTEGER NOT NULL DEFAULT 1")
         self._ensure_column("chunks", "superseded_at", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("chunks", "bbox_json", "TEXT NOT NULL DEFAULT ''")
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_doc_archived ON chunks (doc_id, archived, chunk_index)"
         )
@@ -207,6 +211,7 @@ class HybridStore:
         with self.conn:
             if self._vec_enabled:
                 self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+                self.conn.execute("DROP TABLE IF EXISTS vec_chunks_bin")
             if self._fts5_enabled:
                 self.conn.execute("DELETE FROM chunks_fts")
             self.conn.execute("DELETE FROM chunks")
@@ -240,6 +245,12 @@ class HybridStore:
         ).fetchone()
         return row is not None
 
+    def _has_vec_bin_table(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks_bin'"
+        ).fetchone()
+        return row is not None
+
     def _vec_storage_mode(self) -> str:
         """Inspect vec_chunks DDL and return 'int8' or legacy 'float32'."""
         row = self.conn.execute(
@@ -259,6 +270,34 @@ class HybridStore:
             f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
             f"row_idx INTEGER PRIMARY KEY, embedding int8[{int(dim)}] distance_metric=cosine)"
         )
+
+    def _ensure_vec_bin_table(self, dim: int) -> bool:
+        if not self._vec_enabled or dim <= 0 or dim % 8 != 0:
+            return False
+        if self._has_vec_bin_table():
+            return True
+        try:
+            self.conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks_bin USING vec0("
+                f"row_idx INTEGER PRIMARY KEY, embedding bit[{int(dim)}])"
+            )
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _pack_vec_binary(vec: np.ndarray) -> bytes:
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+        bits = (arr >= 0.0).astype(np.uint8)
+        return np.packbits(bits, bitorder="little").tobytes()
+
+    def optimize_fts(self) -> bool:
+        """Run SQLite FTS5 optimize maintenance command when FTS5 is active."""
+        if not self._fts5_enabled:
+            return False
+        with self.conn:
+            self.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+        return True
 
     @staticmethod
     def _serialize_vec(vec: np.ndarray) -> bytes:
@@ -301,8 +340,31 @@ class HybridStore:
                 )
 
     def _ensure_vec_migrated(self) -> None:
-        """Backfill legacy embeddings.npy into int8 sqlite-vec vec_chunks inside store.db."""
-        if not self._vec_enabled or self._has_vec_table() or not self.emb_path.exists():
+        """Backfill legacy embeddings.npy into int8/bit sqlite-vec tables inside store.db."""
+        if not self._vec_enabled:
+            return
+        if self._has_vec_table():
+            if not self._has_vec_bin_table():
+                rows = self.conn.execute(
+                    "SELECT row_idx, embedding FROM vec_chunks ORDER BY row_idx ASC"
+                ).fetchall()
+                if rows:
+                    mode = self._vec_storage_mode()
+                    sample = self._decode_vec_blob(rows[0]["embedding"], mode)
+                    dim = int(sample.size)
+                    if dim > 0 and dim % 8 == 0:
+                        with self.conn:
+                            if self._ensure_vec_bin_table(dim):
+                                bin_rows = [
+                                    (int(r["row_idx"]), self._pack_vec_binary(self._decode_vec_blob(r["embedding"], mode)))
+                                    for r in rows
+                                ]
+                                self.conn.executemany(
+                                    "INSERT OR REPLACE INTO vec_chunks_bin (row_idx, embedding) VALUES (?, vec_bit(?))",
+                                    bin_rows,
+                                )
+            return
+        if not self.emb_path.exists():
             return
         embs = self._load_embeddings()
         if embs.ndim != 2 or embs.shape[0] == 0:
@@ -322,6 +384,12 @@ class HybridStore:
                 "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, vec_int8(?))",
                 payload,
             )
+            if dim % 8 == 0 and self._ensure_vec_bin_table(dim):
+                bin_payload = [(idx, self._pack_vec_binary(embs[idx])) for idx in row_indices]
+                self.conn.executemany(
+                    "INSERT INTO vec_chunks_bin (row_idx, embedding) VALUES (?, vec_bit(?))",
+                    bin_payload,
+                )
             if self.get_meta("embed_dim") is None:
                 self.set_meta("embed_dim", str(dim))
 
@@ -354,7 +422,7 @@ class HybridStore:
 
         rows = self.conn.execute(
             """
-            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text, bbox_json
             FROM chunks
             WHERE doc_id = ? AND archived = 0
             ORDER BY page ASC, chunk_index ASC
@@ -399,9 +467,51 @@ class HybridStore:
                 chunk_index=int(r["chunk_index"]),
                 text=str(r["text"]),
                 contextual_text=str(r["contextual_text"]),
+                bbox_json=str(r["bbox_json"] or "") if "bbox_json" in r.keys() else "",
             )
             grouped.setdefault(page, []).append((rec, vec))
         return grouped
+
+    def get_page_boxes(self, doc_id: str, page: int) -> list[dict[str, Any]]:
+        """Return deduplicated normalized [0..1] bounding boxes stored for (doc_id, page)."""
+        rows = self.conn.execute(
+            """
+            SELECT bbox_json
+            FROM chunks
+            WHERE doc_id = ? AND page = ? AND archived = 0 AND bbox_json != ''
+            ORDER BY chunk_index ASC
+            """,
+            (doc_id, int(page)),
+        ).fetchall()
+        boxes: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for row in rows:
+            raw = str(row["bbox_json"] or "").strip()
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    sig = (
+                        round(float(item["x0"]), 4),
+                        round(float(item["y0"]), 4),
+                        round(float(item["x1"]), 4),
+                        round(float(item["y1"]), 4),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                boxes.append(item)
+        return boxes
 
     def list_documents(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -452,7 +562,7 @@ class HybridStore:
         rows = self.conn.execute(
             f"""
             SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
-                   archived, version, superseded_at
+                   archived, version, superseded_at, bbox_json
             FROM chunks
             {where}
             ORDER BY row_idx ASC
@@ -483,7 +593,7 @@ class HybridStore:
         row = self.conn.execute(
             """
             SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
-                   archived, version, superseded_at
+                   archived, version, superseded_at, bbox_json
             FROM chunks
             WHERE row_idx = ?
             """,
@@ -501,7 +611,7 @@ class HybridStore:
         remaining = self.conn.execute(
             """
             SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
-                   archived, version, superseded_at
+                   archived, version, superseded_at, bbox_json
             FROM chunks
             ORDER BY row_idx ASC
             """
@@ -521,8 +631,8 @@ class HybridStore:
                 """
                 INSERT INTO chunks (
                     row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
-                    archived, version, superseded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    archived, version, superseded_at, bbox_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_idx,
@@ -536,6 +646,7 @@ class HybridStore:
                     int(r["archived"] or 0),
                     int(r["version"] or 1),
                     str(r["superseded_at"] or ""),
+                    str(r["bbox_json"] or ""),
                 ),
             )
             if self._fts5_enabled and not int(r["archived"] or 0):
@@ -575,6 +686,11 @@ class HybridStore:
                         "DELETE FROM vec_chunks WHERE row_idx = ?",
                         [(int(r["row_idx"]),) for r in old_rows],
                     )
+                if old_rows and self._has_vec_bin_table():
+                    self.conn.executemany(
+                        "DELETE FROM vec_chunks_bin WHERE row_idx = ?",
+                        [(int(r["row_idx"]),) for r in old_rows],
+                    )
                 if old_rows and self._fts5_enabled:
                     self.conn.executemany(
                         "DELETE FROM chunks_fts WHERE rowid = ?",
@@ -594,6 +710,7 @@ class HybridStore:
                 )
                 if self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0:
                     self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+                    self.conn.execute("DROP TABLE IF EXISTS vec_chunks_bin")
             self._invalidate_caches()
             return len(found_ids)
 
@@ -630,8 +747,8 @@ class HybridStore:
                 """
                 INSERT INTO chunks (
                     row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text,
-                    archived, version, superseded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')
+                    archived, version, superseded_at, bbox_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)
                 """,
                 (
                     base_idx + offset,
@@ -643,6 +760,7 @@ class HybridStore:
                     chunk.text,
                     chunk.contextual_text,
                     new_version,
+                    str(getattr(chunk, "bbox_json", "") or ""),
                 ),
             )
         if self._fts5_enabled and chunks:
@@ -726,6 +844,11 @@ class HybridStore:
                             "DELETE FROM vec_chunks WHERE row_idx = ?",
                             [(int(r["row_idx"]),) for r in old_rows],
                         )
+                    if self._has_vec_bin_table():
+                        self.conn.executemany(
+                            "DELETE FROM vec_chunks_bin WHERE row_idx = ?",
+                            [(int(r["row_idx"]),) for r in old_rows],
+                        )
                     if self._fts5_enabled:
                         self.conn.executemany(
                             "DELETE FROM chunks_fts WHERE rowid = ?",
@@ -764,6 +887,15 @@ class HybridStore:
                         self.conn.executemany(
                             "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
                             vec_rows,
+                        )
+                    if dim % 8 == 0 and self._ensure_vec_bin_table(dim):
+                        bin_rows = [
+                            (base_idx + offset, self._pack_vec_binary(embeddings[offset]))
+                            for offset in range(len(chunks))
+                        ]
+                        self.conn.executemany(
+                            "INSERT INTO vec_chunks_bin (row_idx, embedding) VALUES (?, vec_bit(?))",
+                            bin_rows,
                         )
 
                 self._insert_doc_chunks_and_meta(
@@ -840,6 +972,53 @@ class HybridStore:
                 return []
             k = min(int(top_k), total)
             vec_mode = self._vec_storage_mode()
+            q_arr = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+            if (
+                total >= self.binary_shortlist_threshold
+                and self._has_vec_bin_table()
+                and q_arr.size > 0
+                and q_arr.size % 8 == 0
+            ):
+                shortlist_k = min(total, max(k * 4, 40))
+                bin_rows = self.conn.execute(
+                    """
+                    SELECT row_idx
+                    FROM vec_chunks_bin
+                    WHERE embedding MATCH vec_bit(?)
+                      AND k = ?
+                    ORDER BY distance ASC
+                    """,
+                    (self._pack_vec_binary(q_arr), shortlist_k),
+                ).fetchall()
+                cand_ids = [int(r["row_idx"]) for r in bin_rows]
+                if cand_ids:
+                    q_norm = float(np.linalg.norm(q_arr))
+                    q_unit = (q_arr / q_norm) if q_norm > 0.0 else q_arr
+                    placeholders = ",".join("?" for _ in cand_ids)
+                    vrows = self.conn.execute(
+                        f"SELECT row_idx, embedding FROM vec_chunks WHERE row_idx IN ({placeholders})",
+                        tuple(cand_ids),
+                    ).fetchall()
+                    scored_cands: list[tuple[float, dict[str, Any]]] = []
+                    for vr in vrows:
+                        ridx = int(vr["row_idx"])
+                        chunk = self._get_chunk_by_row(ridx)
+                        if chunk is None or chunk.get("archived"):
+                            continue
+                        cand_vec = self._decode_vec_blob(vr["embedding"], vec_mode)
+                        cnorm = float(np.linalg.norm(cand_vec))
+                        if cnorm > 0.0:
+                            cand_vec = cand_vec / cnorm
+                        cos_sim = float(np.dot(q_unit, cand_vec))
+                        scored_cands.append((cos_sim, chunk))
+                    scored_cands.sort(key=lambda pair: pair[0], reverse=True)
+                    results: list[dict[str, Any]] = []
+                    for rank, (cos_sim, chunk) in enumerate(scored_cands[:k], start=1):
+                        chunk["dense_score"] = cos_sim
+                        chunk["dense_rank"] = rank
+                        results.append(chunk)
+                    return results
+
             if vec_mode == "int8":
                 q_bytes = self._serialize_vec_int8(query_vec)
                 rows = self.conn.execute(
@@ -997,7 +1176,7 @@ class HybridStore:
         high = chunk_index + max(0, window)
         rows = self.conn.execute(
             """
-            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text
+            SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text, bbox_json
             FROM chunks
             WHERE doc_id = ? AND archived = 0 AND chunk_index BETWEEN ? AND ?
             ORDER BY chunk_index ASC

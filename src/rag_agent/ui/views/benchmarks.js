@@ -2,6 +2,112 @@ import { $, apiJson, esc, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { appState, registerView } from "../core/registry.js";
 
+async function loadPerformanceBaseline() {
+  const card = $("eval-perf-card");
+  if (!card) return;
+  try {
+    const perf = await apiJson("/api/eval/performance");
+    if (!perf || !perf.available) {
+      card.innerHTML = `<div class="muted small">No saved v0.2.2 benchmark snapshot yet. Run <code>python scripts/run_benchmarks.py</code> to generate <code>eval/results_performance.json</code>.</div>`;
+      return;
+    }
+    const meta = perf.metadata || {};
+    const hw = meta.hardware || {};
+    const cfg = meta.config || {};
+    const sqa = perf.sample_qa || {};
+    const sRet = sqa.retrieval || {};
+    const sQa = sqa.qa || {};
+    const fp = perf.four_pillars || {};
+    const fpOverall = fp.overall || {};
+    const micro = perf.engine_microbenchmarks || {};
+
+    const gpuLabel = hw.gpu_name ? `${hw.gpu_name} (${hw.gpu_vram_mb ? `${Math.round(hw.gpu_vram_mb / 1024)} GB` : "GPU"})` : "CPU";
+    const ramLabel = hw.ram_total_gb ? `${hw.ram_total_gb} GB RAM` : "";
+    const pct = (v) => (v == null ? "-" : `${(Number(v) * 100).toFixed(1)}%`);
+
+    const kpiHtml = `
+      <div class="hw-grid mt-sm">
+        <div class="hw-stat"><div class="label">Sample QA Pass</div><div class="val">${pct(sQa.pass_rate)}</div></div>
+        <div class="hw-stat"><div class="label">Reranked Recall@5</div><div class="val">${pct(sRet.reranked_recall_at_5)}</div></div>
+        <div class="hw-stat"><div class="label">Reranked MRR@5</div><div class="val">${sRet.reranked_mrr_at_5 != null ? Number(sRet.reranked_mrr_at_5).toFixed(3) : "-"}</div></div>
+        <div class="hw-stat"><div class="label">Inline Citations</div><div class="val">${pct(sQa.citation_rate)}</div></div>
+        <div class="hw-stat"><div class="label">Unanswerable Refusal</div><div class="val">${pct(sQa.refusal_acc)}</div></div>
+        <div class="hw-stat"><div class="label">4-Pillar Avg Pass</div><div class="val">${pct(fpOverall.avg_pass_rate)}</div></div>
+      </div>
+    `;
+
+    const pillarRows = (fp.pillars || [])
+      .map(
+        (p) => `
+          <tr>
+            <td><strong>${esc(p.pillar)}</strong></td>
+            <td>${esc(p.name || p.pillar)}</td>
+            <td>${pct(p.reranked_recall_at_5)}</td>
+            <td>${pct(p.pass_rate)}</td>
+            <td>${pct(p.citation_rate)}</td>
+            <td>${p.avg_latency_s != null ? `${Number(p.avg_latency_s).toFixed(2)}s` : "-"}</td>
+          </tr>
+        `
+      )
+      .join("");
+
+    const microMeta = [
+      ["quantized_shortlist_cascade", "Quantized Shortlist Cascade (2K x 768d)", (m) => `${m.speedup_x}x vs exact (${m.exact_median_ms}ms), ${pct(m.top5_overlap)} top-5 overlap`],
+      ["hybrid_search_fts_vec", "Hybrid Search (sqlite-vec + FTS5 RRF)", (m) => `${m.corpus_chunks || 0} chunks · ${m.lexical_backend || "bm25"}`],
+      ["duckdb_readonly_sql", "Read-Only DuckDB SQL Aggregation", (m) => `${(m.rows_queried || 0).toLocaleString()} rows -> ${m.groups_returned || 0} groups`],
+      ["citefix_trust_calibration", "CiteFix + Conformal Trust Score", (m) => `Tier: ${m.trust_tier || "-"}`],
+      ["reconcile_and_clause_diff", "Prose-vs-DuckDB Reconcile + Clause Diff (Pro)", (m) => `${m.clauses_compared || 0} clauses diffed`],
+      ["eu_ai_act_ed25519_provenance", "EU AI Act Art. 50 Ed25519 Sign + Verify", (m) => `MD/DOCX/PDF · Verified: ${m.all_verified ? "Yes" : "No"}`],
+      ["local_mcp_rpc", "Local MCP RPC + Schema Pin Verify", (m) => `Pins Verified: ${m.verified_pins ? "Yes" : "No"}`],
+    ];
+    const microRows = microMeta
+      .filter(([key]) => micro[key])
+      .map(([key, title, noteFn]) => {
+        const m = micro[key];
+        return `
+          <tr>
+            <td>${esc(title)}</td>
+            <td>${Number(m.median_ms || 0).toFixed(2)} ms</td>
+            <td>${Number(m.p95_ms || 0).toFixed(2)} ms</td>
+            <td class="muted small">${esc(noteFn(m))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    card.innerHTML = `
+      <div class="row-between">
+        <div>
+          <h3>Verified v${esc(meta.version || "0.2.2")} Performance Baseline</h3>
+          <div class="muted small">${esc(gpuLabel)} · ${esc(ramLabel)} · LLM: <code>${esc(cfg.llm_model || "n/a")}</code> · Reranker: <code>${esc(cfg.reranker_model || "ettin-32m")}</code></div>
+        </div>
+        <span class="badge badge-ok">Measured Snapshot</span>
+      </div>
+      ${kpiHtml}
+      ${pillarRows ? `
+        <h4 class="mt-md mb-sm">4-Pillar Public Benchmark Breakdown</h4>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Pillar</th><th>Dataset</th><th>Recall@5</th><th>QA Pass</th><th>Cited</th><th>Avg Latency</th></tr></thead>
+            <tbody>${pillarRows}</tbody>
+          </table>
+        </div>
+      ` : ""}
+      ${microRows ? `
+        <h4 class="mt-md mb-sm">Core Engine Microbenchmarks</h4>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Operation</th><th>Median</th><th>P95</th><th>Notes</th></tr></thead>
+            <tbody>${microRows}</tbody>
+          </table>
+        </div>
+      ` : ""}
+    `;
+  } catch (err) {
+    card.innerHTML = `<div class="muted small">Could not load v0.2.2 performance baseline: ${esc(err.message)}</div>`;
+  }
+}
+
 async function loadEvalSets() {
   try {
     const data = await apiJson("/api/eval/sets");
@@ -90,7 +196,10 @@ export function registerBenchmarksView() {
     iconHtml: icon("eval"),
     order: 40,
     devOnly: true,
-    onActivate: () => loadEvalSets(),
+    onActivate: () => {
+      loadEvalSets();
+      loadPerformanceBaseline();
+    },
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
@@ -103,6 +212,10 @@ export function registerBenchmarksView() {
             <button class="btn btn-ghost" id="btn-run-pillars">Run 4-Pillar Public Suite</button>
           </div>
         </header>
+
+        <div class="card" id="eval-perf-card">
+          <div class="muted small">Loading verified v0.2.2 performance baseline...</div>
+        </div>
 
         <div class="card">
           <div id="eval-status" class="muted small">Select an evaluation JSON file and click Run Benchmark.</div>

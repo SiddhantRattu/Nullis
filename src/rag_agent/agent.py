@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from collections.abc import Iterator
@@ -18,6 +19,34 @@ from rag_agent.providers.base import LLMProvider, ToolCall, ToolUnsupportedError
 from rag_agent.reranker import HfReranker
 from rag_agent.store import HybridStore
 from rag_agent.tools_extra import run_sandboxed_python, search_web
+
+
+def _sanitize_history(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Restrict caller-supplied chat history strictly to non-empty user/assistant turns."""
+    cleaned: list[dict[str, str]] = []
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "")
+        if role in {"user", "assistant"} and content:
+            cleaned.append({"role": role, "content": content})
+    return cleaned
+
+
+def _format_user_turn(
+    body: str,
+    *,
+    attachment_context: str = "",
+    images: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compose a user message dict with optional attached document context and images."""
+    parts = [p for p in (str(attachment_context or "").strip(), str(body or "").strip()) if p]
+    msg: dict[str, Any] = {"role": "user", "content": "\n\n".join(parts)}
+    clean_imgs = [str(im).strip() for im in (images or []) if str(im or "").strip()]
+    if clean_imgs:
+        msg["images"] = clean_imgs
+    return msg
 
 
 def _safe_int(val: Any, default: int) -> int:
@@ -285,6 +314,7 @@ class AgentResult:
     latency_s: float = 0.0
     mode: str = "agent"
     provider: str = ""
+    logprobs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def serialize_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -408,6 +438,21 @@ class RagAgent:
             },
         )
         return prepared
+
+    def _whitebox_nprobs_kwargs(self, method_name: str, *, include_n_probs: bool) -> dict[str, Any]:
+        """Pass native n_probs=2 only for HFLocalProvider interactive calls (never with spec_type)."""
+        if not include_n_probs or getattr(self.provider, "name", "") != "huggingface":
+            return {}
+        fn = getattr(self.provider, method_name, None)
+        if fn is None:
+            return {}
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return {}
+        if "n_probs" in params:
+            return {"n_probs": 2}
+        return {}
 
     def _system_prompt(
         self, *, direct: bool = False, assistant_mode: str = "rag"
@@ -604,29 +649,47 @@ class RagAgent:
         question: str,
         history: list[dict[str, str]] | None,
         hits: list[dict[str, Any]],
+        *,
+        attachment_context: str = "",
+        images: list[str] | None = None,
+        has_direct_attachments: bool = False,
     ) -> list[dict[str, Any]]:
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
-        context_block = _format_chunks_for_tool(hits, include_score=True)
-        if not hits or top_score < self.config.min_rerank_score:
-            context_block += (
-                "\n\n[LOW CONFIDENCE MATCH: retrieved excerpts scored below "
+        if hits:
+            context_block = _format_chunks_for_tool(hits, include_score=True)
+            if top_score < self.config.min_rerank_score:
+                context_block += (
+                    "\n\n[LOW CONFIDENCE MATCH: retrieved excerpts scored below "
+                    f"{self.config.min_rerank_score:.2f}. Answer only if directly supported, "
+                    "otherwise state that the information is not found.]"
+                )
+            user_body = (
+                f"Retrieved Document Excerpts:\n{context_block}\n\n"
+                f"Question: {question}"
+            )
+        elif has_direct_attachments:
+            user_body = f"Question: {question}"
+        else:
+            context_block = (
+                "(no excerpts found)\n\n[LOW CONFIDENCE MATCH: retrieved excerpts scored below "
                 f"{self.config.min_rerank_score:.2f}. Answer only if directly supported, "
                 "otherwise state that the information is not found.]"
+            )
+            user_body = (
+                f"Retrieved Document Excerpts:\n{context_block}\n\n"
+                f"Question: {question}"
             )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(direct=True)}
         ]
-        if history:
-            messages.extend(history)
+        messages.extend(_sanitize_history(history))
         messages.append(
-            {
-                "role": "user",
-                "content": (
-                    f"Retrieved Document Excerpts:\n{context_block}\n\n"
-                    f"Question: {question}"
-                ),
-            }
+            _format_user_turn(
+                user_body,
+                attachment_context=attachment_context,
+                images=images,
+            )
         )
         return messages
 
@@ -635,11 +698,25 @@ class RagAgent:
         question: str,
         history: list[dict[str, str]] | None = None,
         t0: float | None = None,
+        *,
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
-        hits = self.retrieve(question, top_k=self.config.final_top_k)
+        has_atts = bool((attachment_context or "").strip() or images)
+        if self.store.total_chunks() == 0 and has_atts:
+            hits: list[dict[str, Any]] = []
+        else:
+            hits = self.retrieve(question, top_k=self.config.final_top_k)
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
-        messages = self._build_direct_messages(question, history, hits)
+        messages = self._build_direct_messages(
+            question,
+            history,
+            hits,
+            attachment_context=attachment_context,
+            images=images,
+            has_direct_attachments=has_atts,
+        )
 
         resp = self.provider.chat(
             self.config.llm_model,
@@ -648,6 +725,7 @@ class RagAgent:
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
             think=self.config.think,
+            **self._whitebox_nprobs_kwargs("chat", include_n_probs=True),
         )
         return AgentResult(
             answer=resp.content,
@@ -658,6 +736,7 @@ class RagAgent:
             latency_s=time.perf_counter() - start,
             mode="direct",
             provider=self.provider.name,
+            logprobs=list(getattr(resp, "logprobs", None) or []),
         )
 
     def _build_non_rag_messages(
@@ -666,6 +745,8 @@ class RagAgent:
         history: list[dict[str, str]] | None,
         *,
         assistant_mode: str,
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
             {
@@ -673,8 +754,7 @@ class RagAgent:
                 "content": self._system_prompt(direct=True, assistant_mode=assistant_mode),
             }
         ]
-        if history:
-            messages.extend(history)
+        messages.extend(_sanitize_history(history))
         user_content = question
         if assistant_mode == "analyst":
             tables = list_workspace_tables(self.store)
@@ -683,7 +763,13 @@ class RagAgent:
                 user_content = (
                     f"[Available workspace DuckDB tables: {tbl_desc}]\n\n{question}"
                 )
-        messages.append({"role": "user", "content": user_content})
+        messages.append(
+            _format_user_turn(
+                user_content,
+                attachment_context=attachment_context,
+                images=images,
+            )
+        )
         return messages
 
     def _ask_direct_non_rag(
@@ -693,10 +779,16 @@ class RagAgent:
         t0: float | None = None,
         *,
         assistant_mode: str = "general",
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
         messages = self._build_non_rag_messages(
-            question, history, assistant_mode=assistant_mode
+            question,
+            history,
+            assistant_mode=assistant_mode,
+            attachment_context=attachment_context,
+            images=images,
         )
         resp = self.provider.chat(
             self.config.llm_model,
@@ -724,10 +816,15 @@ class RagAgent:
         t0: float | None = None,
         *,
         assistant_mode: str = "rag",
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
         a_mode = self._normalize_assistant_mode(assistant_mode)
-        if a_mode == "rag" or (a_mode == "analyst" and self.store.total_chunks() > 0):
+        if (
+            (a_mode == "rag" and self.store.total_chunks() > 0)
+            or (a_mode == "analyst" and self.store.total_chunks() > 0)
+        ):
             self.store.validate_embed_compatibility(self.config.embed_model)
         messages: list[dict[str, Any]] = [
             {
@@ -735,9 +832,14 @@ class RagAgent:
                 "content": self._system_prompt(direct=False, assistant_mode=a_mode),
             }
         ]
-        if history:
-            messages.extend(history)
-        messages.append({"role": "user", "content": question})
+        messages.extend(_sanitize_history(history))
+        messages.append(
+            _format_user_turn(
+                question,
+                attachment_context=attachment_context,
+                images=images,
+            )
+        )
 
         tool_logs: list[dict[str, Any]] = []
         collected_chunks: list[dict[str, Any]] = []
@@ -745,6 +847,7 @@ class RagAgent:
         thinking_parts: list[str] = []
         max_rerank_score = 0.0
         final_answer = ""
+        final_logprobs: list[dict[str, Any]] = []
         tainted_by_docs = False
 
         active_tools = self._active_tools(assistant_mode=a_mode)
@@ -756,6 +859,7 @@ class RagAgent:
                 temperature=self.config.temperature,
                 num_ctx=self.config.num_ctx,
                 think=self.config.think,
+                **self._whitebox_nprobs_kwargs("chat", include_n_probs=(a_mode == "rag")),
             )
             if resp.thinking:
                 thinking_parts.append(resp.thinking)
@@ -772,6 +876,7 @@ class RagAgent:
 
             if not resp.tool_calls:
                 final_answer = resp.content
+                final_logprobs = list(getattr(resp, "logprobs", None) or [])
                 break
 
             for tc in resp.tool_calls:
@@ -822,8 +927,10 @@ class RagAgent:
                 temperature=self.config.temperature,
                 num_ctx=self.config.num_ctx,
                 think=self.config.think,
+                **self._whitebox_nprobs_kwargs("chat", include_n_probs=(a_mode == "rag")),
             )
             final_answer = resp.content
+            final_logprobs = list(getattr(resp, "logprobs", None) or [])
             if resp.thinking:
                 thinking_parts.append(resp.thinking)
 
@@ -836,6 +943,7 @@ class RagAgent:
             latency_s=time.perf_counter() - start,
             mode=a_mode if a_mode != "rag" else "agent",
             provider=self.provider.name,
+            logprobs=final_logprobs,
         )
 
     def ask(
@@ -845,34 +953,69 @@ class RagAgent:
         log_trace: bool = True,
         *,
         assistant_mode: str = "rag",
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> AgentResult:
         """Run agentic RAG, Data Analyst, or General Assistant mode."""
         t0 = time.perf_counter()
         a_mode = self._normalize_assistant_mode(assistant_mode)
         exec_mode = self._resolve_mode()
+        has_atts = bool((attachment_context or "").strip() or images)
         if a_mode != "rag":
             if exec_mode == "direct":
                 result = self._ask_direct_non_rag(
-                    question, history=history, t0=t0, assistant_mode=a_mode
+                    question,
+                    history=history,
+                    t0=t0,
+                    assistant_mode=a_mode,
+                    attachment_context=attachment_context,
+                    images=images,
                 )
             else:
                 try:
                     result = self._ask_agent(
-                        question, history=history, t0=t0, assistant_mode=a_mode
+                        question,
+                        history=history,
+                        t0=t0,
+                        assistant_mode=a_mode,
+                        attachment_context=attachment_context,
+                        images=images,
                     )
                 except ToolUnsupportedError:
                     result = self._ask_direct_non_rag(
-                        question, history=history, t0=t0, assistant_mode=a_mode
+                        question,
+                        history=history,
+                        t0=t0,
+                        assistant_mode=a_mode,
+                        attachment_context=attachment_context,
+                        images=images,
                     )
-        elif exec_mode == "direct":
-            result = self._ask_direct(question, history=history, t0=t0)
+        elif exec_mode == "direct" or (has_atts and self.store.total_chunks() == 0):
+            result = self._ask_direct(
+                question,
+                history=history,
+                t0=t0,
+                attachment_context=attachment_context,
+                images=images,
+            )
         else:
             try:
                 result = self._ask_agent(
-                    question, history=history, t0=t0, assistant_mode="rag"
+                    question,
+                    history=history,
+                    t0=t0,
+                    assistant_mode="rag",
+                    attachment_context=attachment_context,
+                    images=images,
                 )
             except ToolUnsupportedError:
-                result = self._ask_direct(question, history=history, t0=t0)
+                result = self._ask_direct(
+                    question,
+                    history=history,
+                    t0=t0,
+                    attachment_context=attachment_context,
+                    images=images,
+                )
 
         if log_trace:
             self._append_trace(question, result)
@@ -883,31 +1026,45 @@ class RagAgent:
         question: str,
         history: list[dict[str, str]] | None,
         t0: float,
+        *,
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
+        has_atts = bool((attachment_context or "").strip() or images)
         yield {"type": "mode", "mode": "direct"}
-        yield {
-            "type": "status",
-            "stage": "searching",
-            "text": "Searching documents (Hybrid Dense + BM25)...",
-        }
-        q_vec = self.embedder.embed_query(question)
-        candidates = self.store.hybrid_search(
-            query=question,
-            query_vec=q_vec,
-            dense_top_k=self.config.dense_top_k,
-            bm25_top_k=self.config.bm25_top_k,
-            rrf_top_k=self.config.rerank_candidates,
-        )
-        yield {
-            "type": "status",
-            "stage": "reranking",
-            "text": f"Reranking {len(candidates)} chunks with {self.config.reranker_model}...",
-        }
-        hits = self.reranker.rerank(
-            query=question, candidates=candidates, top_k=self.config.final_top_k
-        )
+        if self.store.total_chunks() == 0 and has_atts:
+            hits: list[dict[str, Any]] = []
+        else:
+            yield {
+                "type": "status",
+                "stage": "searching",
+                "text": "Searching documents (Hybrid Dense + BM25)...",
+            }
+            q_vec = self.embedder.embed_query(question)
+            candidates = self.store.hybrid_search(
+                query=question,
+                query_vec=q_vec,
+                dense_top_k=self.config.dense_top_k,
+                bm25_top_k=self.config.bm25_top_k,
+                rrf_top_k=self.config.rerank_candidates,
+            )
+            yield {
+                "type": "status",
+                "stage": "reranking",
+                "text": f"Reranking {len(candidates)} chunks with {self.config.reranker_model}...",
+            }
+            hits = self.reranker.rerank(
+                query=question, candidates=candidates, top_k=self.config.final_top_k
+            )
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
-        messages = self._build_direct_messages(question, history, hits)
+        messages = self._build_direct_messages(
+            question,
+            history,
+            hits,
+            attachment_context=attachment_context,
+            images=images,
+            has_direct_attachments=has_atts,
+        )
 
         yield {
             "type": "status",
@@ -916,6 +1073,7 @@ class RagAgent:
         }
         thinking_buf: list[str] = []
         answer_buf: list[str] = []
+        logprobs_buf: list[dict[str, Any]] = []
         thinking_notified = False
         for chunk in self.provider.stream_chat(
             self.config.llm_model,
@@ -924,6 +1082,7 @@ class RagAgent:
             temperature=self.config.temperature,
             num_ctx=self.config.num_ctx,
             think=self.config.think,
+            **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=True),
         ):
             if chunk.kind == "thinking":
                 if not thinking_notified:
@@ -933,6 +1092,8 @@ class RagAgent:
                 yield {"type": "thinking", "text": chunk.text}
             elif chunk.kind == "token":
                 answer_buf.append(chunk.text)
+                if getattr(chunk, "logprob", None):
+                    logprobs_buf.append(chunk.logprob)
                 yield {"type": "token", "text": chunk.text}
 
         result = AgentResult(
@@ -944,6 +1105,7 @@ class RagAgent:
             latency_s=time.perf_counter() - t0,
             mode="direct",
             provider=self.provider.name,
+            logprobs=logprobs_buf,
         )
         yield {"type": "sources", "sources": serialize_sources(hits)}
         yield {"type": "done", "result": result}
@@ -955,10 +1117,16 @@ class RagAgent:
         t0: float,
         *,
         assistant_mode: str = "general",
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         yield {"type": "mode", "mode": assistant_mode}
         messages = self._build_non_rag_messages(
-            question, history, assistant_mode=assistant_mode
+            question,
+            history,
+            assistant_mode=assistant_mode,
+            attachment_context=attachment_context,
+            images=images,
         )
         yield {
             "type": "status",
@@ -1006,18 +1174,29 @@ class RagAgent:
         log_trace: bool = True,
         *,
         assistant_mode: str = "rag",
+        attachment_context: str = "",
+        images: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream structured status, thinking, tool, and token events for UIs."""
         t0 = time.perf_counter()
         a_mode = self._normalize_assistant_mode(assistant_mode)
-        if a_mode == "rag" or (a_mode == "analyst" and self.store.total_chunks() > 0):
+        has_atts = bool((attachment_context or "").strip() or images)
+        if (
+            (a_mode == "rag" and self.store.total_chunks() > 0)
+            or (a_mode == "analyst" and self.store.total_chunks() > 0)
+        ):
             self.store.validate_embed_compatibility(self.config.embed_model)
         mode = self._resolve_mode()
 
         if a_mode != "rag" and mode == "direct":
             final_res: AgentResult | None = None
             for ev in self._stream_direct_non_rag(
-                question, history, t0, assistant_mode=a_mode
+                question,
+                history,
+                t0,
+                assistant_mode=a_mode,
+                attachment_context=attachment_context,
+                images=images,
             ):
                 if ev["type"] == "done":
                     final_res = ev["result"]
@@ -1026,9 +1205,15 @@ class RagAgent:
                 self._append_trace(question, final_res)
             return
 
-        if mode == "direct":
+        if mode == "direct" or (a_mode == "rag" and self.store.total_chunks() == 0 and has_atts):
             final_res = None
-            for ev in self._stream_direct(question, history, t0):
+            for ev in self._stream_direct(
+                question,
+                history,
+                t0,
+                attachment_context=attachment_context,
+                images=images,
+            ):
                 if ev["type"] == "done":
                     final_res = ev["result"]
                 yield ev
@@ -1043,9 +1228,14 @@ class RagAgent:
                 "content": self._system_prompt(direct=False, assistant_mode=a_mode),
             }
         ]
-        if history:
-            messages.extend(history)
-        messages.append({"role": "user", "content": question})
+        messages.extend(_sanitize_history(history))
+        messages.append(
+            _format_user_turn(
+                question,
+                attachment_context=attachment_context,
+                images=images,
+            )
+        )
 
         tool_logs: list[dict[str, Any]] = []
         collected_chunks: list[dict[str, Any]] = []
@@ -1053,6 +1243,7 @@ class RagAgent:
         thinking_parts: list[str] = []
         max_rerank_score = 0.0
         final_answer = ""
+        final_logprobs: list[dict[str, Any]] = []
         tainted_by_docs = False
 
         try:
@@ -1065,6 +1256,7 @@ class RagAgent:
                 }
                 step_thinking: list[str] = []
                 step_tokens: list[str] = []
+                step_logprobs: list[dict[str, Any]] = []
                 step_calls: list[ToolCall] = []
                 thinking_notified = False
 
@@ -1075,6 +1267,7 @@ class RagAgent:
                     temperature=self.config.temperature,
                     num_ctx=self.config.num_ctx,
                     think=self.config.think,
+                    **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=(a_mode == "rag")),
                 ):
                     if chunk.kind == "thinking":
                         if not thinking_notified:
@@ -1088,6 +1281,8 @@ class RagAgent:
                         yield {"type": "thinking", "text": chunk.text}
                     elif chunk.kind == "token":
                         step_tokens.append(chunk.text)
+                        if getattr(chunk, "logprob", None):
+                            step_logprobs.append(chunk.logprob)
                         yield {"type": "token", "text": chunk.text}
                     elif chunk.kind == "tool_call" and chunk.tool_call is not None:
                         step_calls.append(chunk.tool_call)
@@ -1109,7 +1304,11 @@ class RagAgent:
 
                 if not step_calls:
                     final_answer = content_str
+                    final_logprobs = step_logprobs
                     break
+
+                if content_str:
+                    yield {"type": "answer_reset", "preamble": content_str}
 
                 for tc in step_calls:
                     yield {
@@ -1220,6 +1419,7 @@ class RagAgent:
                 messages.append({"role": "user", "content": synth_prompt})
                 step_thinking = []
                 step_tokens = []
+                step_logprobs = []
                 for chunk in self.provider.stream_chat(
                     self.config.llm_model,
                     self._prepare_llm_messages(messages, purpose="stream_agent_synthesis"),
@@ -1227,16 +1427,20 @@ class RagAgent:
                     temperature=self.config.temperature,
                     num_ctx=self.config.num_ctx,
                     think=self.config.think,
+                    **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=(a_mode == "rag")),
                 ):
                     if chunk.kind == "thinking":
                         step_thinking.append(chunk.text)
                         yield {"type": "thinking", "text": chunk.text}
                     elif chunk.kind == "token":
                         step_tokens.append(chunk.text)
+                        if getattr(chunk, "logprob", None):
+                            step_logprobs.append(chunk.logprob)
                         yield {"type": "token", "text": chunk.text}
                 if step_thinking:
                     thinking_parts.append("".join(step_thinking).strip())
                 final_answer = "".join(step_tokens).strip()
+                final_logprobs = step_logprobs
 
             result = AgentResult(
                 answer=final_answer,
@@ -1247,6 +1451,7 @@ class RagAgent:
                 latency_s=time.perf_counter() - t0,
                 mode=a_mode if a_mode != "rag" else "agent",
                 provider=self.provider.name,
+                logprobs=final_logprobs,
             )
             if log_trace:
                 self._append_trace(question, result)

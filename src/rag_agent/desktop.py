@@ -177,7 +177,13 @@ def ensure_windowless_stdio() -> None:
 
         log_dir = default_data_root() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        stream = open(log_dir / "desktop.log", "a", encoding="utf-8", errors="replace")
+        stream = open(
+            log_dir / "desktop.log",
+            "a",
+            buffering=1,
+            encoding="utf-8",
+            errors="replace",
+        )
     except Exception:
         stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
     if sys.stdout is None:

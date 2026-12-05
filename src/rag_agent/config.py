@@ -134,7 +134,7 @@ class RagConfig:
         default_factory=lambda: os.getenv("RAG_EMBED_DEVICE", "cpu")
     )
     reranker_model: str = field(
-        default_factory=lambda: os.getenv("RAG_RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
+        default_factory=lambda: os.getenv("RAG_RERANKER_MODEL", "cross-encoder/ettin-reranker-32m-v1")
     )
     reranker_device: str = field(
         default_factory=lambda: os.getenv("RAG_RERANKER_DEVICE", "cpu")
@@ -283,3 +283,21 @@ def bundled_hf_runtime_dir() -> Path | None:
         if cand.is_dir():
             return cand
     return None
+
+
+def resolve_bundled_eval_dir() -> Path:
+    """Locate the bundled or local `eval/` directory (frozen `_MEIPASS`, `_internal`, or repo)."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(str(meipass)) / "eval")
+    exe_dir = Path(sys.executable).resolve().parent if sys.executable else None
+    if exe_dir is not None:
+        candidates.append(exe_dir / "_internal" / "eval")
+        candidates.append(exe_dir / "eval")
+    candidates.append(Path("eval"))
+    candidates.append(Path(__file__).resolve().parents[2] / "eval")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return Path("eval")

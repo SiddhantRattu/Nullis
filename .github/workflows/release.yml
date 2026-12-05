@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.2.2)"
         required: false
-        default: "0.1.0"
+        default: "0.2.2"
       build_tauri:
         description: "Also build optional Tauri v2 installer bundle"
         required: false
@@ -54,7 +54,7 @@ jobs:
           } elseif ("${{ inputs.version }}" -ne "") {
             $ver = "${{ inputs.version }}".TrimStart("v")
           } else {
-            $ver = "0.1.0"
+            $ver = "0.2.2"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -70,7 +70,7 @@ jobs:
           dotnet-version: "8.0.x"
 
       # Optional Stage 1 signing via Azure Artifact Signing (runs when AZURE_SIGNING_ACCOUNT is set)
-      - name: Sign standalone Nullis.exe via Azure Trusted Signing
+      - name: Sign standalone Nullis.exe via Azure Artifact Signing
         if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:
@@ -99,8 +99,8 @@ jobs:
         run: |
           iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\windows\nullis.iss
 
-      # Optional Stage 2 signing via Azure Trusted Signing (runs when AZURE_SIGNING_ACCOUNT is set)
-      - name: Sign Inno Setup installer via Azure Trusted Signing
+      # Optional Stage 2 signing via Azure Artifact Signing (runs when AZURE_SIGNING_ACCOUNT is set)
+      - name: Sign Inno Setup installer via Azure Artifact Signing
         if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:
@@ -202,7 +202,7 @@ jobs:
           npm install
           npx tauri build
 
-      - name: Sign Tauri installers via Azure Trusted Signing
+      - name: Sign Tauri installers via Azure Artifact Signing
         if: vars.AZURE_SIGNING_ACCOUNT != ''
         uses: azure/trusted-signing-action@v0.5.9
         with:

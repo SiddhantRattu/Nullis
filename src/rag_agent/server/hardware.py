@@ -413,7 +413,7 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
     for g in gpus:
         g.setdefault("vendor", "nvidia")
         g.setdefault("is_discrete", True)
-    if not gpus and os.name == "nt":
+    if not gpus:
         gpus = _query_non_nvidia_gpus_windows()
     max_vram_gb = sum((float(g.get("vram_total_gb") or 0.0) for g in gpus)) if len(gpus) > 1 else max(
         (float(g.get("vram_total_gb") or 0.0) for g in gpus),

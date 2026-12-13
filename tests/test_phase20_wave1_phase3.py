@@ -119,7 +119,8 @@ class Wave1Phase3Tests(unittest.TestCase):
             self.assertEqual([m["filename"] for m in installed], ["gemma-3-4b-it-Q4_K_M.gguf"])
 
             resolved = resolve_mmproj_path(model_file)
-            self.assertEqual(resolved, mmproj_file)
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved.resolve(), mmproj_file.resolve())
 
             seen_cmds: list[list[str]] = []
 
@@ -152,7 +153,7 @@ class Wave1Phase3Tests(unittest.TestCase):
                 self.assertEqual(len(seen_cmds), 1)
                 self.assertIn("--mmproj", seen_cmds[0])
                 idx = seen_cmds[0].index("--mmproj")
-                self.assertEqual(Path(seen_cmds[0][idx + 1]), mmproj_file)
+                self.assertEqual(Path(seen_cmds[0][idx + 1]).resolve(), mmproj_file.resolve())
                 self.assertTrue(mgr.status(rt_dir)["mmproj_loaded"])
             finally:
                 mgr.stop()

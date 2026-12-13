@@ -24,6 +24,15 @@ def _parse_row_msg(row: sqlite3.Row) -> dict[str, Any]:
         d["sources"] = json.loads(d.pop("sources_json", "[]") or "[]")
     except json.JSONDecodeError:
         d["sources"] = []
+    try:
+        d["web_sources"] = json.loads(d.pop("web_sources_json", "[]") or "[]")
+    except json.JSONDecodeError:
+        d["web_sources"] = []
+    try:
+        rm = json.loads(d.pop("research_meta_json", "{}") or "{}")
+        d["research_meta"] = rm if isinstance(rm, dict) else {}
+    except json.JSONDecodeError:
+        d["research_meta"] = {}
     d["bookmarked"] = bool(d.get("bookmarked", 0))
     return d
 
@@ -64,6 +73,8 @@ class ChatStore:
                 model TEXT NOT NULL DEFAULT '',
                 tool_calls_json TEXT NOT NULL DEFAULT '[]',
                 sources_json TEXT NOT NULL DEFAULT '[]',
+                web_sources_json TEXT NOT NULL DEFAULT '[]',
+                research_meta_json TEXT NOT NULL DEFAULT '{}',
                 top_rerank_score REAL NOT NULL DEFAULT 0.0,
                 latency_s REAL NOT NULL DEFAULT 0.0,
                 bookmarked INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +89,18 @@ class ChatStore:
             ON messages (thread_id, created_at);
             """
         )
+        cols = {
+            str(r[1])
+            for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "web_sources_json" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN web_sources_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "research_meta_json" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN research_meta_json TEXT NOT NULL DEFAULT '{}'"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -199,6 +222,8 @@ class ChatStore:
         model: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         sources: list[dict[str, Any]] | None = None,
+        web_sources: list[dict[str, Any]] | None = None,
+        research_meta: dict[str, Any] | None = None,
         top_rerank_score: float = 0.0,
         latency_s: float = 0.0,
     ) -> dict[str, Any]:
@@ -206,14 +231,16 @@ class ChatStore:
         now = _utc_now()
         tc_json = json.dumps(tool_calls or [], ensure_ascii=False)
         src_json = json.dumps(sources or [], ensure_ascii=False)
+        ws_json = json.dumps(web_sources or [], ensure_ascii=False)
+        rm_json = json.dumps(research_meta or {}, ensure_ascii=False)
 
         with self.conn:
             self.conn.execute(
                 """
                 INSERT INTO messages (
                     msg_id, thread_id, role, content, thinking, mode, provider, model,
-                    tool_calls_json, sources_json, top_rerank_score, latency_s, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_calls_json, sources_json, web_sources_json, research_meta_json, top_rerank_score, latency_s, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
@@ -226,6 +253,8 @@ class ChatStore:
                     model,
                     tc_json,
                     src_json,
+                    ws_json,
+                    rm_json,
                     float(top_rerank_score),
                     float(latency_s),
                     now,

@@ -10,13 +10,271 @@ from typing import Any
 
 # Matches [filename.ext, p.3] or [filename.ext, pp.3-4] or multiple comma/semicolon citations
 _CITE_TAG_RE = re.compile(r"\[([^\[\],;]+?\.[A-Za-z0-9]{2,6})\s*,\s*p{1,2}\.?\s*(\d+)(?:\s*[-–]\s*\d+)?\]")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?<!\sp\.)(?<!\spp\.)\s+|\n+")
+_PROSE_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])(?<!\sp\.)(?<!\spp\.)\s+(?=[A-Z0-9\"'(])")
+_CODE_FENCE_RE = re.compile(r"(```[\s\S]*?```)")
+_LIST_PREFIX_RE = re.compile(r"^(\s*(?:[-*•]|\d+[.)])\s+)(.+)$")
 _CODE_TOKEN_RE = re.compile(r"\b[A-Z]{2,}(?:-[A-Z0-9]+){1,}\b")
 _NUMBER_RE = re.compile(r"\$?\d+(?:,\d{3})*(?:\.\d+)?%?")
+_REFUSAL_RE = re.compile(
+    r"\b(?:not found in|cannot find|can't find|not mentioned|no information|"
+    r"insufficient information|does not state|doesn't state|does not mention|"
+    r"doesn't mention|do not have|i don't know|not in the provided|"
+    r"not covered in|no evidence)\b",
+    re.IGNORECASE,
+)
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "been", "have", "has", "had", "into", "over", "under", "about", "there",
+        "their", "they", "them", "which", "when", "where", "while", "also", "only",
+        "such", "than", "then", "will", "would", "could", "should", "what", "who",
+        "whom", "whose", "your", "our", "its", "not", "can", "may", "but", "all",
+    }
+)
 
 
 def _norm_num(token: str) -> str:
     return token.strip().lstrip("$").rstrip("%").replace(",", "")
+
+
+_GENERIC_WORDS = frozenset(
+    {
+        "data", "search", "model", "models", "system", "systems", "file", "files",
+        "document", "documents", "security", "management", "analysis", "analytics",
+        "report", "reports", "summary", "overview", "section", "table", "chart",
+        "example", "examples", "using", "based", "information", "process", "processing",
+        "application", "applications", "finance", "healthcare", "industry", "research",
+        "approach", "approaches", "method", "methods", "feature", "features", "support",
+        "local", "users", "user", "work", "workspace", "workspaces", "result", "results",
+    }
+)
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        w.lower()
+        for w in re.findall(r"[A-Za-z0-9]{3,}", text)
+        if w.lower() not in _STOPWORDS
+    }
+
+
+def _count_uncited_factual_sentences(answer: str) -> int:
+    """Count non-code, non-heading, non-table, non-refusal factual sentences missing citations."""
+    count = 0
+    for seg_idx, segment in enumerate(_CODE_FENCE_RE.split(answer or "")):
+        if seg_idx % 2 == 1:
+            continue
+        for line in segment.splitlines():
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith("|")
+                or re.fullmatch(r"[-*_]{3,}", stripped)
+            ):
+                continue
+            m_list = _LIST_PREFIX_RE.match(stripped)
+            body = m_list.group(2) if m_list else stripped
+            for sent in _PROSE_SENT_SPLIT_RE.split(body):
+                s = sent.strip()
+                if not s or _CITE_TAG_RE.search(s) or _REFUSAL_RE.search(s):
+                    continue
+                if len(_content_words(s)) >= 4:
+                    count += 1
+    return count
+
+
+def attach_missing_citations(
+    answer: str,
+    sources: list[dict[str, Any]],
+    *,
+    reranker: Any | None = None,
+    min_rerank_score: float = 0.38,
+    min_overlap: float = 0.35,
+) -> tuple[str, dict[str, Any]]:
+    """Deterministically attach verified `[filename, p.X]` pills to uncited factual sentences.
+
+    Preserves code fences, headings, Markdown tables, refusals, and existing citations.
+    Never attaches a weak, numeric-conflicting, or code-conflicting citation.
+    """
+    text = answer or ""
+    if not text.strip() or not sources:
+        return text, {
+            "attached_count": 0,
+            "skipped_uncited_count": _count_uncited_factual_sentences(text) if text.strip() else 0,
+            "auto_attached_claims": [],
+        }
+
+    prepared_sources: list[dict[str, Any]] = []
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        fname = str(src.get("filename") or "").strip()
+        try:
+            page = int(src.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        chunk_text = str(src.get("text") or src.get("contextual_text") or "")
+        if not fname or page <= 0 or not chunk_text.strip():
+            continue
+        low = chunk_text.lower()
+        prepared_sources.append(
+            {
+                "filename": fname,
+                "page": page,
+                "text": chunk_text,
+                "contextual_text": str(src.get("contextual_text") or chunk_text),
+                "_low": low,
+                "_tokens": set(re.findall(r"[a-z0-9]{3,}", low)),
+                "_nums": {_norm_num(n) for n in _NUMBER_RE.findall(chunk_text) if _norm_num(n)},
+            }
+        )
+
+    if not prepared_sources:
+        return text, {
+            "attached_count": 0,
+            "skipped_uncited_count": _count_uncited_factual_sentences(text),
+            "auto_attached_claims": [],
+        }
+
+    attached_claims: list[dict[str, Any]] = []
+    skipped_uncited = 0
+
+    def _attribute_sentence(sent: str) -> str:
+        nonlocal skipped_uncited
+        stripped = sent.strip()
+        if not stripped or _CITE_TAG_RE.search(stripped) or _REFUSAL_RE.search(stripped):
+            return sent
+        words = _content_words(stripped)
+        if len(words) < 4:
+            return sent
+
+        claim_codes = [c.lower() for c in _CODE_TOKEN_RE.findall(stripped)]
+        claim_nums = [_norm_num(n) for n in _NUMBER_RE.findall(stripped) if _norm_num(n)]
+
+        lexical_cands: list[tuple[float, dict[str, Any], float, bool, int]] = []
+        for cand in prepared_sources:
+            c_low = cand["_low"]
+            c_tokens = cand["_tokens"]
+            if any(code not in c_low for code in claim_codes):
+                continue
+            if any(num not in cand["_nums"] for num in claim_nums):
+                continue
+            matched_words = [w for w in words if w in c_tokens]
+            matched = len(matched_words)
+            distinctive_matched = sum(1 for w in matched_words if w not in _GENERIC_WORDS)
+            overlap = matched / len(words)
+            has_exact_anchor = bool(claim_codes or claim_nums)
+            if not has_exact_anchor and distinctive_matched == 0:
+                continue
+            if overlap < min_overlap or (matched < 2 and not has_exact_anchor):
+                continue
+            lex_rank_score = (
+                overlap
+                + (0.15 * len(claim_codes))
+                + (0.10 * len(claim_nums))
+                + (0.04 * distinctive_matched)
+            )
+            lexical_cands.append((lex_rank_score, cand, overlap, has_exact_anchor, distinctive_matched))
+
+        if not lexical_cands:
+            skipped_uncited += 1
+            return sent
+
+        lexical_cands.sort(key=lambda item: item[0], reverse=True)
+        top_cands = [item[1] for item in lexical_cands[:3]]
+        overlap_by_fp: dict[tuple[str, int], tuple[float, bool, int]] = {
+            (item[1]["filename"].lower(), item[1]["page"]): (item[2], item[3], item[4])
+            for item in lexical_cands[:3]
+        }
+
+        chosen: dict[str, Any] | None = None
+        chosen_score = 0.0
+        if reranker is not None:
+            try:
+                ranked = reranker.rerank(query=stripped, candidates=top_cands, top_k=1)
+                if ranked:
+                    best = ranked[0]
+                    rr_score = float(best.get("rerank_score", 0.0))
+                    fp_key = (
+                        str(best.get("filename") or "").strip().lower(),
+                        int(best.get("page") or 0),
+                    )
+                    cand_ov, has_anchor, dist_m = overlap_by_fp.get(fp_key, (0.0, False, 0))
+                    if (
+                        rr_score >= min_rerank_score
+                        and (cand_ov >= min_overlap or has_anchor)
+                        and (dist_m >= 1 or has_anchor)
+                    ):
+                        chosen = best
+                        chosen_score = rr_score
+            except Exception:
+                chosen = None
+
+        if chosen is None and reranker is None:
+            best_lex_score, best_cand, best_ov, has_anchor, dist_m = lexical_cands[0]
+            if (
+                best_ov >= max(min_overlap, 0.45)
+                and (dist_m >= 1 or has_anchor)
+                and (sum(1 for w in words if w in best_cand["_tokens"]) >= 2 or has_anchor)
+            ):
+                chosen = best_cand
+                chosen_score = best_lex_score
+
+        if chosen is None:
+            skipped_uncited += 1
+            return sent
+
+        tag = f"[{chosen['filename']}, p.{chosen['page']}]"
+        attached_claims.append(
+            {
+                "sentence": stripped[:200],
+                "filename": chosen["filename"],
+                "page": chosen["page"],
+                "score": round(float(chosen_score), 4),
+                "auto_attached": True,
+            }
+        )
+        m_end = re.match(r"^(.*?)([.!?]+)(\s*)$", sent, re.DOTALL)
+        if m_end:
+            return f"{m_end.group(1)} {tag}{m_end.group(2)}{m_end.group(3)}"
+        return f"{sent.rstrip()} {tag}"
+
+    rebuilt_segments: list[str] = []
+    for seg_idx, segment in enumerate(_CODE_FENCE_RE.split(text)):
+        if seg_idx % 2 == 1:
+            rebuilt_segments.append(segment)
+            continue
+        out_lines: list[str] = []
+        for line in segment.splitlines(keepends=True):
+            line_no_eol = line.rstrip("\r\n")
+            eol = line[len(line_no_eol) :]
+            stripped = line_no_eol.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith("|")
+                or re.fullmatch(r"[-*_]{3,}", stripped)
+            ):
+                out_lines.append(line)
+                continue
+            lead_ws = line_no_eol[: len(line_no_eol) - len(line_no_eol.lstrip())]
+            m_list = _LIST_PREFIX_RE.match(line_no_eol)
+            if m_list:
+                prefix, body = m_list.group(1), m_list.group(2)
+            else:
+                prefix, body = lead_ws, line_no_eol.lstrip()
+            parts = _PROSE_SENT_SPLIT_RE.split(body)
+            new_body = " ".join(_attribute_sentence(p) for p in parts)
+            out_lines.append(f"{prefix}{new_body}{eol}")
+        rebuilt_segments.append("".join(out_lines))
+
+    return "".join(rebuilt_segments), {
+        "attached_count": len(attached_claims),
+        "skipped_uncited_count": skipped_uncited,
+        "auto_attached_claims": attached_claims,
+    }
 
 
 def verify_citations(
@@ -35,6 +293,13 @@ def verify_citations(
             "unsupported_count": 0,
             "support_rate": 1.0,
             "claims": [],
+            "rubric": {
+                "format_valid_count": 0,
+                "retrieval_join_count": 0,
+                "retrieval_join_rate": 1.0,
+                "entailment_support_rate": 1.0,
+                "uncited_factual_count": _count_uncited_factual_sentences(text) if text else 0,
+            },
         }
 
     # Index sources by normalized (filename_lower, page) and fallback filename_lower
@@ -172,12 +437,22 @@ def verify_citations(
 
     total = len(results)
     unsupported = total - supported_count
+    support_rate = round(supported_count / total, 4) if total else 1.0
+    join_count = sum(1 for item in results if item["status"] != "missing_source")
+    join_rate = round(join_count / total, 4) if total else 1.0
     return {
         "total_citations": total,
         "supported_count": supported_count,
         "unsupported_count": unsupported,
-        "support_rate": round(supported_count / total, 4) if total else 1.0,
+        "support_rate": support_rate,
         "claims": results,
+        "rubric": {
+            "format_valid_count": total,
+            "retrieval_join_count": join_count,
+            "retrieval_join_rate": join_rate,
+            "entailment_support_rate": support_rate,
+            "uncited_factual_count": _count_uncited_factual_sentences(text),
+        },
     }
 
 
@@ -374,31 +649,52 @@ class NeuralSpanVerifier:
 
             del np
             local_only = not bool(allow_download)
+            candidates = (
+                "onnx/model_int8.onnx",
+                "onnx/model_quantized.onnx",
+                "onnx/model_quint8_avx2.onnx",
+                "onnx/model.onnx",
+                "model_int8.onnx",
+                "model.onnx",
+            )
             onnx_file = "onnx/model_int8.onnx"
-            try:
-                files = HfApi().list_repo_files(self.model_id)
-                for cand in (
-                    "onnx/model_int8.onnx",
-                    "onnx/model_quantized.onnx",
-                    "onnx/model_quint8_avx2.onnx",
-                    "onnx/model.onnx",
-                    "model_int8.onnx",
-                    "model.onnx",
-                ):
-                    if cand in files:
+            if allow_download:
+                try:
+                    files = HfApi().list_repo_files(self.model_id)
+                    for cand in candidates:
+                        if cand in files:
+                            onnx_file = cand
+                            break
+                except Exception:
+                    pass
+                model_path = hf_hub_download(
+                    repo_id=self.model_id,
+                    filename=onnx_file,
+                    local_files_only=local_only,
+                )
+            else:
+                model_path = None
+                for cand in candidates:
+                    try:
+                        model_path = hf_hub_download(
+                            repo_id=self.model_id,
+                            filename=cand,
+                            local_files_only=True,
+                        )
                         onnx_file = cand
                         break
-            except Exception:
-                pass
+                    except Exception:
+                        continue
+                if model_path is None:
+                    model_path = hf_hub_download(
+                        repo_id=self.model_id,
+                        filename=onnx_file,
+                        local_files_only=True,
+                    )
 
             tok_path = hf_hub_download(
                 repo_id=self.model_id,
                 filename="tokenizer.json",
-                local_files_only=local_only,
-            )
-            model_path = hf_hub_download(
-                repo_id=self.model_id,
-                filename=onnx_file,
                 local_files_only=local_only,
             )
             tokenizer = Tokenizer.from_file(str(Path(tok_path)))
@@ -481,3 +777,18 @@ class NeuralSpanVerifier:
             "flagged_spans": flagged,
             "unsupported_count": len(flagged),
         }
+
+
+_SPAN_VERIFIERS_LOCK = threading.Lock()
+_SPAN_VERIFIERS: dict[str, NeuralSpanVerifier] = {}
+
+
+def get_neural_span_verifier(model_id: str | None = None) -> NeuralSpanVerifier:
+    """Return a cached thread-safe NeuralSpanVerifier instance per model_id."""
+    key = (model_id or NeuralSpanVerifier.DEFAULT_MODEL).strip() or NeuralSpanVerifier.DEFAULT_MODEL
+    with _SPAN_VERIFIERS_LOCK:
+        inst = _SPAN_VERIFIERS.get(key)
+        if inst is None:
+            inst = NeuralSpanVerifier(model_id=key)
+            _SPAN_VERIFIERS[key] = inst
+        return inst

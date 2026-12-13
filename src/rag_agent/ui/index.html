@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Nullis</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <link rel="stylesheet" href="/static/app.css">
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("nullis_theme_mode") || localStorage.getItem("localrag_theme_mode") || localStorage.getItem("localrag_theme") || "auto";
+        var eff = (m === "light" || m === "dark") ? m : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.dataset.theme = eff;
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css?v=0.2.5">
 </head>
 <body>
   <div class="app-shell">
@@ -18,7 +27,7 @@
             </svg>
           </div>
           <div class="brand-copy">
-            <div class="brand-title">Nullis</div>
+            <div class="brand-title">Nullis <span class="brand-geo-badge hidden" id="brand-geo-badge" title="Nullis Geo Active">Geo</span></div>
             <div class="brand-sub"><span class="general-only">Private Local AI</span><span class="dev-only">Local Hybrid RAG</span></div>
           </div>
         </div>
@@ -40,6 +49,11 @@
         <span id="health-text" class="truncate" style="flex:1;">Connecting...</span>
         <button type="button" class="btn btn-xs btn-ghost hidden" id="btn-sidebar-reconnect" title="Reconnect or start AI provider">Reconnect</button>
       </div>
+
+      <button type="button" class="airgap-shield" id="btn-airgap-shield" title="View Live Privacy Passport &amp; offline guarantee">
+        <span class="shield-dot"></span>
+        <span class="truncate" id="airgap-shield-label">100% Offline · 0 KB Sent</span>
+      </button>
 
       <div class="ws-badge">
         <span class="muted small"><span class="general-only">Project</span><span class="dev-only">Workspace</span></span>
@@ -84,9 +98,25 @@
     </div>
   </div>
 
+  <!-- Live Privacy Passport Dialog -->
+  <dialog id="privacy-passport-dialog" class="privacy-dialog" aria-labelledby="privacy-passport-title">
+    <div class="privacy-dialog-head">
+      <div>
+        <h3 id="privacy-passport-title">Privacy Passport · Local-First Guarantee</h3>
+        <div class="muted small">Live telemetry verifying zero background cloud calls</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs" id="btn-close-privacy-passport">✕</button>
+    </div>
+    <div class="privacy-dialog-grid" id="privacy-passport-rows"></div>
+    <div class="privacy-dialog-foot">
+      <span class="muted small">Model catalog checks and web search only run when you explicitly click them.</span>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-done-privacy-passport">Done</button>
+    </div>
+  </dialog>
+
   <!-- Toast notifications -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script type="module" src="/static/main.js"></script>
+  <script type="module" src="/static/main.js?v=0.2.5"></script>
 </body>
 </html>

@@ -17,7 +17,9 @@ from rag_agent.providers.base import (
     ModelInfo,
     StreamChunk,
     ToolCall,
+    ToolCallParseError,
     ToolUnsupportedError,
+    is_tool_parse_error,
 )
 
 
@@ -91,15 +93,26 @@ def _parse_openai_tool_calls(raw_calls: list[dict[str, Any]] | None) -> list[Too
         name = str(fn.get("name") or "")
         raw_args = fn.get("arguments") or {}
         if isinstance(raw_args, str):
-            try:
-                loaded = json.loads(raw_args) if raw_args.strip() else {}
-                args = loaded if isinstance(loaded, dict) else {}
-            except json.JSONDecodeError:
+            if raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                except json.JSONDecodeError as exc:
+                    raise ToolCallParseError(
+                        f"Malformed JSON arguments for tool '{name}': {exc}"
+                    ) from exc
+                if not isinstance(loaded, dict):
+                    raise ToolCallParseError(
+                        f"Expected JSON object arguments for tool '{name}'."
+                    )
+                args = loaded
+            else:
                 args = {}
         elif isinstance(raw_args, dict):
             args = dict(raw_args)
         else:
-            args = {}
+            raise ToolCallParseError(
+                f"Invalid tool argument type for '{name}': {type(raw_args).__name__}"
+            )
         if name:
             parsed.append(
                 ToolCall(
@@ -163,6 +176,12 @@ class OpenAICompatibleProvider(LLMProvider):
             transport=transport,
         )
         self._cap_cache: dict[str, ModelCapabilities] = {}
+
+    def close(self) -> None:
+        try:
+            self.client.close()
+        except Exception:
+            pass
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
         if model not in self._cap_cache:
@@ -229,6 +248,8 @@ class OpenAICompatibleProvider(LLMProvider):
     def _maybe_raise_tool_error(
         self, model: str, resp: httpx.Response, tools: list[dict[str, Any]] | None
     ) -> None:
+        if tools and resp.status_code >= 400 and is_tool_parse_error(resp.text):
+            raise ToolCallParseError(resp.text)
         low_text = resp.text.lower()
         if tools and (
             (resp.status_code in {400, 422} and "tool" in low_text)
@@ -331,6 +352,16 @@ class OpenAICompatibleProvider(LLMProvider):
                     event = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(event, dict) and event.get("error"):
+                    err_obj = event["error"]
+                    err_msg = (
+                        str(err_obj.get("message") or err_obj)
+                        if isinstance(err_obj, dict)
+                        else str(err_obj)
+                    )
+                    if is_tool_parse_error(err_msg):
+                        raise ToolCallParseError(err_msg)
+                    raise RuntimeError(err_msg)
                 event_usage = _extract_usage(event)
                 if event_usage:
                     final_usage = event_usage
@@ -367,10 +398,20 @@ class OpenAICompatibleProvider(LLMProvider):
             entry = accum_calls[idx]
             if not entry["name"]:
                 continue
-            try:
-                loaded = json.loads(entry["arguments"]) if entry["arguments"].strip() else {}
-                args = loaded if isinstance(loaded, dict) else {}
-            except json.JSONDecodeError:
+            raw_stream_args = entry["arguments"]
+            if raw_stream_args.strip():
+                try:
+                    loaded = json.loads(raw_stream_args)
+                except json.JSONDecodeError as exc:
+                    raise ToolCallParseError(
+                        f"Malformed JSON arguments for tool '{entry['name']}': {exc}"
+                    ) from exc
+                if not isinstance(loaded, dict):
+                    raise ToolCallParseError(
+                        f"Expected JSON object arguments for tool '{entry['name']}'."
+                    )
+                args = loaded
+            else:
                 args = {}
             yield StreamChunk(
                 kind="tool_call",

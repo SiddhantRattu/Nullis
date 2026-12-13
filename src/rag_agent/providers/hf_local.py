@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -21,7 +22,7 @@ from rag_agent.config import (
     is_packaged_windows_app,
     resolve_hf_runtime_dir,
 )
-from rag_agent.model_hub import list_installed_models, safe_model_path
+from rag_agent.model_hub import list_installed_models, load_models_catalog, safe_model_path
 from rag_agent.providers.base import (
     ChatResponse,
     LLMProvider,
@@ -77,12 +78,15 @@ def query_free_vram_mb() -> int | None:
     if not smi:
         return None
     try:
+        from rag_agent.server.hardware import _hidden_windows_subprocess_kwargs
+
         proc = subprocess.run(
             [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=1.5,
             check=False,
+            **_hidden_windows_subprocess_kwargs(),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             first_line = proc.stdout.strip().splitlines()[0].strip()
@@ -152,6 +156,33 @@ def find_llama_server_binary(runtime_dir: Path | None = None) -> Path | None:
     return None
 
 
+def resolve_mmproj_path(model_path: Path | str) -> Path | None:
+    """Locate a companion multimodal projector (.gguf) file for a local GGUF checkpoint."""
+    target = Path(model_path)
+    parent = target.parent
+    sidecar = Path(str(target) + ".mmproj")
+    if sidecar.is_file():
+        try:
+            ref_name = sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            if ref_name:
+                cand = safe_model_path(parent, ref_name)
+                if cand.is_file():
+                    return cand
+        except Exception:
+            pass
+    try:
+        for entry in load_models_catalog(parent):
+            if str(entry.get("filename") or "") == target.name:
+                mm_name = str(entry.get("mmproj_filename") or "").strip()
+                if mm_name:
+                    cand = safe_model_path(parent, mm_name)
+                    if cand.is_file():
+                        return cand
+    except Exception:
+        pass
+    return None
+
+
 def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -171,15 +202,40 @@ class LlamaServerManager:
         self._n_gpu_layers: int = -1
         self._kv_cache_type: str = "q8_0"
         self._spec_type: str | None = None
+        self._mmproj_path: Path | None = None
         self._runtime_dir: Path | None = None
         self._ready: bool = False
+        self._launch_gen: int = 0
+        self._stderr_path: Path | None = None
+
+    def _cleanup_stderr_file(self) -> None:
+        p = self._stderr_path
+        self._stderr_path = None
+        if p is not None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _read_stderr_tail(self, path: Path | None, limit: int = 400) -> str:
+        if path is None or not path.is_file():
+            return ""
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw:
+                return ""
+            return raw[-limit:].splitlines()[-1].strip()
+        except OSError:
+            return ""
 
     def _stop_locked(self) -> None:
+        self._launch_gen += 1
         proc = self._proc
         self._proc = None
         self._port = None
         self._model_path = None
         self._requested_ctx = None
+        self._mmproj_path = None
         self._ready = False
         if proc is not None and proc.poll() is None:
             try:
@@ -190,6 +246,7 @@ class LlamaServerManager:
                     proc.kill()
                 except Exception:
                     pass
+        self._cleanup_stderr_file()
 
     def stop(self) -> None:
         """Stop the running llama-server process cleanly."""
@@ -245,6 +302,7 @@ class LlamaServerManager:
                 "effective_num_ctx": self._num_ctx if running else None,
                 "kv_cache_type": self._kv_cache_type if running else None,
                 "spec_type": self._spec_type if running else None,
+                "mmproj_loaded": bool(running and self._mmproj_path is not None),
             }
 
     def ensure_running(
@@ -275,111 +333,157 @@ class LlamaServerManager:
         ngl = int(n_gpu_layers)
         eff_kv = select_kv_cache_type(target, kv_cache_type)
         eff_spec = str(spec_type).strip() if spec_type else None
+        mmproj_path = resolve_mmproj_path(target)
         try:
             model_size = target.stat().st_size
         except OSError:
             model_size = None
 
+        join_in_flight = False
         with self._lock:
             same_model = (
                 self._proc is not None
                 and self._proc.poll() is None
                 and self._model_path == target
             )
-            if (
+            same_params = (
                 same_model
-                and self._ready
                 and self._requested_ctx == req_ctx
                 and self._n_gpu_layers == ngl
                 and self._kv_cache_type == eff_kv
                 and self._spec_type == eff_spec
+                and self._mmproj_path == mmproj_path
                 and self._port is not None
-            ):
-                return f"http://127.0.0.1:{self._port}/v1"
-            eff_ctx = (
-                compute_safe_num_ctx(
-                    req_ctx,
-                    query_free_vram_mb(),
-                    model_loaded=same_model,
-                    model_size_bytes=model_size,
-                )
-                if (check_vram and req_ctx > 4096)
-                else req_ctx
             )
-
-            self._stop_locked()
-            port = _pick_free_port()
-            fa_mode = "on" if eff_kv in {"q8_0", "q4_0"} else "auto"
-            cmd = [
-                str(binary),
-                "-m",
-                str(target),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "-c",
-                str(eff_ctx),
-                "-ngl",
-                str(ngl),
-                "--jinja",
-                "--flash-attn",
-                fa_mode,
-            ]
-            if eff_kv != "f16":
-                cmd.extend(["-ctk", eff_kv, "-ctv", eff_kv])
-            if eff_spec:
-                cmd.extend(["--spec-type", eff_spec])
-            popen_kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "cwd": str(binary.parent),
-            }
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-                )
+            if same_params and self._ready:
+                return f"http://127.0.0.1:{self._port}/v1"
+            if same_params and not self._ready:
+                proc = self._proc
+                port = self._port
+                launch_gen = self._launch_gen
+                stderr_path = self._stderr_path or Path()
+                join_in_flight = True
             else:
-                popen_kwargs["start_new_session"] = True
+                eff_ctx = (
+                    compute_safe_num_ctx(
+                        req_ctx,
+                        query_free_vram_mb(),
+                        model_loaded=same_model,
+                        model_size_bytes=model_size,
+                    )
+                    if (check_vram and req_ctx > 4096)
+                    else req_ctx
+                )
 
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            self._proc = proc
-            self._port = port
-            self._model_path = target
-            self._num_ctx = eff_ctx
-            self._requested_ctx = req_ctx
-            self._n_gpu_layers = ngl
-            self._kv_cache_type = eff_kv
-            self._spec_type = eff_spec
-            self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else resolve_hf_runtime_dir()
-            self._ready = False
+                self._stop_locked()
+                port = _pick_free_port()
+                fa_mode = "on" if eff_kv in {"q8_0", "q4_0"} else "auto"
+                cmd = [
+                    str(binary),
+                    "-m",
+                    str(target),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "-c",
+                    str(eff_ctx),
+                    "-ngl",
+                    str(ngl),
+                    "--jinja",
+                    "--flash-attn",
+                    fa_mode,
+                ]
+                if eff_kv != "f16":
+                    cmd.extend(["-ctk", eff_kv, "-ctv", eff_kv])
+                if eff_spec:
+                    cmd.extend(["--spec-type", eff_spec])
+                if mmproj_path is not None:
+                    cmd.extend(["--mmproj", str(mmproj_path)])
+                stderr_fh = tempfile.NamedTemporaryFile(
+                    mode="w+",
+                    prefix="nullis_llama_stderr_",
+                    suffix=".log",
+                    delete=False,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                stderr_path = Path(stderr_fh.name)
+                popen_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": stderr_fh,
+                    "cwd": str(binary.parent),
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
 
-            health_url = f"http://127.0.0.1:{port}/health"
-            deadline = time.perf_counter() + max(1.0, float(wait_seconds))
-            last_err: str = ""
-            with httpx.Client(timeout=2.0) as client:
-                while time.perf_counter() < deadline:
-                    if proc.poll() is not None:
-                        rc = proc.returncode
+                try:
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                except Exception:
+                    stderr_fh.close()
+                    stderr_path.unlink(missing_ok=True)
+                    raise
+                stderr_fh.close()
+
+                self._launch_gen += 1
+                launch_gen = self._launch_gen
+                self._proc = proc
+                self._port = port
+                self._model_path = target
+                self._num_ctx = eff_ctx
+                self._requested_ctx = req_ctx
+                self._n_gpu_layers = ngl
+                self._kv_cache_type = eff_kv
+                self._spec_type = eff_spec
+                self._mmproj_path = mmproj_path
+                self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else resolve_hf_runtime_dir()
+                self._ready = False
+                self._stderr_path = stderr_path
+
+        # Release self._lock during the 30s poll loop so /api/hf/catalog and stop() do not stall.
+        assert proc is not None and port is not None
+        health_url = f"http://127.0.0.1:{port}/health"
+        deadline = time.perf_counter() + max(1.0, float(wait_seconds))
+        last_err: str = ""
+        with httpx.Client(timeout=2.0) as client:
+            while time.perf_counter() < deadline:
+                with self._lock:
+                    if self._launch_gen != launch_gen or self._proc is not proc:
+                        raise RuntimeError("llama-server launch was stopped or superseded.")
+                if proc.poll() is not None:
+                    rc = proc.returncode
+                    tail = self._read_stderr_tail(stderr_path)
+                    with self._lock:
                         if self._proc is proc:
                             self._stop_locked()
-                        raise RuntimeError(f"llama-server exited unexpectedly (code {rc}).")
-                    try:
-                        resp = client.get(health_url)
-                        if resp.status_code == 200:
+                    msg = f"llama-server exited unexpectedly (code {rc})."
+                    if tail:
+                        msg += f" {tail}"
+                    raise RuntimeError(msg)
+                try:
+                    resp = client.get(health_url)
+                    if resp.status_code == 200:
+                        with self._lock:
+                            if self._launch_gen != launch_gen or self._proc is not proc:
+                                raise RuntimeError("llama-server launch was stopped or superseded.")
                             self._ready = True
-                            return f"http://127.0.0.1:{port}/v1"
-                        last_err = f"HTTP {resp.status_code}"
-                    except Exception as exc:
-                        last_err = str(exc)
-                    time.sleep(0.2)
+                        return f"http://127.0.0.1:{port}/v1"
+                    last_err = f"HTTP {resp.status_code}"
+                except Exception as exc:
+                    last_err = str(exc)
+                time.sleep(0.2)
 
-            if self._proc is proc:
+        with self._lock:
+            if not join_in_flight and self._proc is proc:
                 self._stop_locked()
-            raise RuntimeError(
-                f"Timed out waiting for llama-server to load '{target.name}' ({last_err or 'no response'})."
-            )
+        raise RuntimeError(
+            f"Timed out waiting for llama-server to load '{target.name}' ({last_err or 'no response'})."
+        )
 
 
 _SERVER_MANAGER = LlamaServerManager()
@@ -418,23 +522,26 @@ class HFLocalProvider(LLMProvider):
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
         low = str(model or "").lower()
+        has_mmproj = False
+        try:
+            has_mmproj = resolve_mmproj_path(safe_model_path(self.models_dir, model)) is not None
+        except Exception:
+            has_mmproj = False
         return ModelCapabilities(
             tools=(str(model or "") not in self._tools_unsupported),
             thinking=("qwen3" in low or "r1" in low or "thinking" in low),
-            vision=False,
+            vision=bool(has_mmproj or "vl" in low or "vision" in low or "gemma-3" in low),
             context_length=self.num_ctx,
         )
 
     def list_models(self, include_capabilities: bool = False) -> list[ModelInfo]:
         if find_llama_server_binary(self.runtime_dir) is None:
             raise RuntimeError(
-                "Built-in Hugging Face engine (llama-server) is not installed yet. Install it in Models (HF)."
+                "Built-in Hugging Face engine (llama-server) is not installed yet. Install it in AI Models."
             )
         installed = list_installed_models(self.models_dir)
         if not installed:
-            raise RuntimeError(
-                "No Hugging Face GGUF models downloaded yet. Download a model in Models (HF)."
-            )
+            return []
         return [
             ModelInfo(
                 name=entry["filename"],
@@ -444,6 +551,12 @@ class HFLocalProvider(LLMProvider):
             )
             for entry in installed
         ]
+
+    def close(self) -> None:
+        if self._delegate is not None:
+            self._delegate.close()
+            self._delegate = None
+            self._delegate_url = None
 
     def _resolve_model_path(self, model: str) -> Path:
         req_name = str(model or "").strip()

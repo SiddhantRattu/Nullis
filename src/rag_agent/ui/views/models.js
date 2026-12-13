@@ -54,7 +54,7 @@ function renderActiveJobsStrip(jobs) {
     return;
   }
   strip.innerHTML = `
-    <div class="card" style="margin-bottom:12px;border-color:var(--accent,#3b82f6);">
+    <div class="card" style="margin-bottom:12px;border-color:var(--accent);">
       <div class="row-between mb-sm">
         <strong>Active Downloads (${active.length})</strong>
         <span class="muted small">Live transfer progress</span>
@@ -272,7 +272,73 @@ function renderCatalogAndInstalled(data) {
 
   const grid = $("hf-catalog-grid");
   if (grid) {
-    grid.innerHTML = (data.catalog || [])
+    const catalog = data.catalog || [];
+    const pick =
+      catalog.find((m) => m.fit === "recommended") ||
+      catalog.find((m) => m.fit === "fits") ||
+      catalog[0];
+    let bestPickEl = $("hf-best-pick");
+    if (!bestPickEl && grid.parentElement) {
+      bestPickEl = document.createElement("div");
+      bestPickEl.id = "hf-best-pick";
+      bestPickEl.className = "mb-sm";
+      grid.parentElement.insertBefore(bestPickEl, grid);
+    }
+    if (bestPickEl) {
+      const bp = data.brain_picks || {};
+      const renderBrainAction = (item, primaryLabel) => {
+        if (!item) return "";
+        const j = activeJobFor(jobs, {
+          kind: "model",
+          modelId: item.id,
+          repoId: item.repo_id,
+          filename: item.filename,
+        });
+        if (j) {
+          return `<button type="button" class="btn btn-danger btn-xs" data-hf-cancel="${esc(j.job_id)}">Cancel (${Number(j.progress_pct || 0).toFixed(0)}%)</button>`;
+        }
+        if (item.active) return '<span class="badge badge-ok">ACTIVE IN CHAT</span>';
+        if (item.installed) return `<button type="button" class="btn btn-primary btn-xs" data-hf-activate="${esc(item.filename)}">${esc(primaryLabel)}</button>`;
+        return `<button type="button" class="btn btn-primary btn-xs" data-hf-download-id="${esc(item.id)}">Download (${esc(item.size_gb)} GB)</button>`;
+      };
+      const slots = [
+        { role: "Fast & Light", sub: "Quickest replies & low memory", item: bp.fast, badgeCls: "", highlight: false },
+        { role: "Best Pick for Your PC", sub: "Balanced intelligence & speed", item: bp.balanced || pick, badgeCls: "badge-ok", highlight: true },
+        { role: "Deep Thinker", sub: "Maximum accuracy & multi-step synthesis", item: bp.deep, badgeCls: "badge-warn", highlight: false },
+      ].filter((s) => Boolean(s.item));
+
+      if (slots.length) {
+        const tierSummary = bp.tier_label
+          ? `<div class="row-between wrap mb-sm"><span class="small"><strong>Your PC Tier:</strong> ${esc(bp.tier_label)}</span><span class="muted small">${esc(bp.hardware_summary || "")}</span></div>`
+          : "";
+        bestPickEl.innerHTML = `
+          ${tierSummary}
+          <div class="brain-picker-grid" style="margin-bottom:14px;">
+            ${slots
+              .map((s) => {
+                const it = s.item;
+                const actionHtml = renderBrainAction(it, s.highlight ? "Use Recommended Model" : "Use Model");
+                return `
+                  <div class="brain-card${s.highlight ? " brain-card-recommended" : ""}">
+                    <div class="row-between">
+                      <span class="badge ${s.badgeCls}">${esc(s.role)}</span>
+                      <span class="badge">${esc(it.size_gb)} GB</span>
+                    </div>
+                    <strong>${esc(it.name)}</strong>
+                    <div class="muted small">${esc(s.sub)}${it.is_moe ? " · MoE hybrid" : ""}${it.mmproj_filename ? " · Vision ready" : ""}</div>
+                    <div class="small muted">${esc(it.fit_label || "")}</div>
+                    <div class="mt-sm">${actionHtml}</div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+      } else {
+        bestPickEl.innerHTML = "";
+      }
+    }
+    grid.innerHTML = catalog
       .map((m) => {
         const job = activeJobFor(jobs, {
           kind: "model",
@@ -428,7 +494,7 @@ export function registerModelsView() {
     generalLabel: "AI Models",
     icon: "📦",
     iconHtml: icon("download"),
-    order: 25,
+    order: 24,
     onActivate: () => loadHfModelsView(),
     render: (panel) => {
       panel.innerHTML = `
@@ -453,8 +519,8 @@ export function registerModelsView() {
 
           <div class="card">
             <div class="row-between mb-sm">
-              <h3><span class="general-only">AI Engine Status</span><span class="dev-only">Local Engine &amp; Active Provider</span></h3>
-              <span class="muted small"><span class="general-only">Runs offline on your computer</span><span class="dev-only">Runs locally alongside Ollama or as a full offline fallback</span></span>
+              <h3><span class="general-only">AI Engine</span><span class="dev-only">Local Engine &amp; Active Provider</span></h3>
+              <span class="muted small"><span class="general-only">Offline on your PC</span><span class="dev-only">Local llama-server or Ollama</span></span>
             </div>
             <div id="hf-runtime-summary" class="hw-grid">Loading runtime status...</div>
             <div id="hf-runtime-progress" class="hidden mt-sm"></div>
@@ -476,9 +542,12 @@ export function registerModelsView() {
           </div>
 
           <div class="card mt-md">
-            <div class="row-between mb-sm">
-              <h3>Recommended Models for Your PC</h3>
-              <span class="muted small"><span class="general-only">Pick a private model that fits your computer — no account or internet required after download.</span><span class="dev-only">Open-weight Apache-2.0 / MIT GGUF checkpoints scored against your GPU &amp; RAM</span></span>
+            <div class="row-between mb-sm wrap">
+              <div>
+                <h3>Recommended Models for Your PC</h3>
+                <span class="muted small"><span class="general-only">Matched to your RAM/VRAM — offline after download.</span><span class="dev-only">Auto-fit 8-tier GGUF catalog (multi-GPU &amp; MoE offload)</span></span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-hf-check-catalog">${icon("refresh")} Check Catalog Updates</button>
             </div>
             <div id="hf-catalog-grid" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;"></div>
             <div class="row-between mt-sm general-only">
@@ -599,6 +668,22 @@ export function registerModelsView() {
       });
 
       $("btn-hf-refresh")?.addEventListener("click", () => loadHfModelsView());
+      $("btn-hf-check-catalog")?.addEventListener("click", async () => {
+        try {
+          const res = await apiJson("/api/hf/catalog/refresh", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          showToast(
+            `Catalog up to date (${res.count || 0} models · ${res.updated_at || "built-in"})`,
+            "ok"
+          );
+          await loadHfModelsView();
+        } catch (err) {
+          showToast(err.message || "Catalog check failed", "err");
+        }
+      });
       $("btn-models-open-dev")?.addEventListener("click", () => navigate("settings"));
 
       $("btn-hf-install-runtime")?.addEventListener("click", async () => {

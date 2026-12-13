@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.2.2",
+    [string]$Version = "0.2.5",
     [string]$PackageName = "SiddhantRattu.Nullis",
     [string]$Publisher = "CN=6CA32797-9A21-4EC8-9A77-D5F56AC30D88",
     [string]$PublisherDisplayName = "Siddhant Rattu",
@@ -17,7 +17,7 @@ Set-Location $RepoRoot
 $DistDir = Join-Path $RepoRoot "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-# Normalize 3-part SemVer (0.2.2 -> 0.2.2.0) required by MSIX AppxManifest
+# Normalize 3-part SemVer (0.2.5 -> 0.2.5.0) required by MSIX AppxManifest
 $cleanVer = $Version.TrimStart("v").Split("-")[0]
 $parts = $cleanVer.Split(".")
 while ($parts.Count -lt 4) { $parts += "0" }
@@ -89,7 +89,7 @@ try {
     }
 
     # Validate critical staged payloads before packing
-    foreach ($reqRel in @("Nullis.exe", "_internal\rag_agent\ui\index.html", "Assets\StoreLogo.png")) {
+    foreach ($reqRel in @("Nullis.exe", "_internal\rag_agent\ui\index.html", "_internal\rag_agent\models_catalog.json", "Assets\StoreLogo.png")) {
         $reqFull = Join-Path $StageDir $reqRel
         if (-not (Test-Path $reqFull)) {
             throw "Required MSIX payload missing from stage directory: $reqRel"

@@ -121,6 +121,9 @@ def _provider_supported_chat_kwargs(provider: LLMProvider) -> set[str]:
         return set()
 
 
+_RESERVED_EXTRACT_FIELDS = {"doc_id", "filename", "evidence_pages", "_rationale", "_pages"}
+
+
 def batch_extract(
     store: HybridStore,
     embedder: Any,
@@ -131,16 +134,42 @@ def batch_extract(
     fields: list[str],
     instructions: str = "",
     doc_ids: list[str] | None = None,
+    max_docs: int | None = None,
 ) -> dict[str, Any]:
     """Extract structured fields across indexed documents into rows and CSV."""
-    clean_fields = [f.strip() for f in fields if f.strip()]
+    clean_fields: list[str] = []
+    seen_fields_lower: set[str] = set()
+    reserved_hits: list[str] = []
+    for raw_field in fields:
+        f = str(raw_field).strip()
+        if not f:
+            continue
+        low = f.lower()
+        if low in _RESERVED_EXTRACT_FIELDS:
+            if f not in reserved_hits:
+                reserved_hits.append(f)
+            continue
+        if low in seen_fields_lower:
+            continue
+        seen_fields_lower.add(low)
+        clean_fields.append(f)
+    if reserved_hits:
+        raise ValueError(
+            f"Reserved extraction field name(s) not allowed: {', '.join(sorted(reserved_hits))}"
+        )
     if not clean_fields:
         raise ValueError("At least one field must be specified for extraction.")
 
+    store.validate_embed_compatibility(config.embed_model)
     docs = store.list_documents()
-    if doc_ids:
-        wanted = set(doc_ids)
+    if doc_ids is not None:
+        wanted = {str(d).strip() for d in doc_ids if str(d).strip()}
         docs = [d for d in docs if d["doc_id"] in wanted]
+    total_docs = len(docs)
+    limit_applied = False
+    if max_docs is not None and max_docs > 0 and len(docs) > max_docs:
+        docs = docs[:max_docs]
+        limit_applied = True
 
     query = f"Extract {', '.join(clean_fields)}. {instructions}".strip()
     response_format = _build_extract_response_format(clean_fields)
@@ -170,7 +199,7 @@ def batch_extract(
             + 'those exact field names, and "_pages" (integer page numbers). Use "Not found" if absent.\n\n'
             f"Excerpts:\n{excerpts}"
         )
-        safe_msgs, _ = run_before_llm_request(
+        safe_msgs, hook_meta = run_before_llm_request(
             [
                 {
                     "role": "system",
@@ -195,7 +224,14 @@ def batch_extract(
             think=False,
             **extra_chat_kwargs,
         )
-        parsed = _parse_json_object(resp.content, clean_fields)
+        raw_content = resp.content
+        vault = hook_meta.get("vault") if isinstance(hook_meta, dict) else None
+        restore_fn = getattr(vault, "restore", None)
+        if callable(restore_fn) and raw_content:
+            restored = restore_fn(raw_content)
+            if isinstance(restored, dict) and restored.get("ok") and "text" in restored:
+                raw_content = str(restored["text"])
+        parsed = _parse_json_object(raw_content, clean_fields)
         row: dict[str, Any] = {
             "doc_id": d["doc_id"],
             "filename": d["filename"],
@@ -221,6 +257,8 @@ def batch_extract(
         "fields": clean_fields,
         "rows": rows,
         "csv_text": csv_buf.getvalue(),
-        "total_docs": len(docs),
+        "total_docs": total_docs,
         "extracted_docs": len(rows),
+        "community_limit_applied": limit_applied,
+        "max_docs_limit": max_docs,
     }

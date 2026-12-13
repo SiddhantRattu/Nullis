@@ -296,6 +296,9 @@ def build_unsloth_notebook(
     mode: str = "grpo",
 ) -> dict[str, Any]:
     """Generate a ready-to-run Colab/Kaggle Unsloth QLoRA GRPO + SEAL + DPO notebook."""
+    norm_mode = mode if mode in {"grpo", "sft", "dpo", "all"} else "grpo"
+    base_model_lit = json.dumps(str(base_model or "unsloth/Qwen3-4B-unsloth-bnb-4bit"))
+    mode_lit = json.dumps(norm_mode)
     cells = [
         _md_cell(
             [
@@ -315,8 +318,8 @@ def build_unsloth_notebook(
                 "from unsloth import FastLanguageModel",
                 "import torch",
                 "",
-                f'BASE_MODEL = "{base_model}"',
-                f'TRAINING_MODE = "{mode}"  # Recommended default: "grpo" (or "sft", "dpo", "all")',
+                f"BASE_MODEL = {base_model_lit}",
+                f'TRAINING_MODE = {mode_lit}  # Recommended default: "grpo" (or "sft", "dpo", "all")',
                 "MAX_SEQ_LENGTH = 4096",
                 "",
                 "model, tokenizer = FastLanguageModel.from_pretrained(",
@@ -339,7 +342,7 @@ def build_unsloth_notebook(
         ),
         _code_cell(
             [
-                "import json, re",
+                "import json, os, re",
                 "from datasets import load_dataset",
                 "from trl import GRPOTrainer, GRPOConfig",
                 "",

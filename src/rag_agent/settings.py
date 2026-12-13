@@ -82,6 +82,32 @@ def _coerce_ui_mode(value: Any) -> str:
     raise ValueError("ui_mode must be 'general' or 'developer'")
 
 
+def _coerce_workspace(value: Any) -> str:
+    from rag_agent.workspaces import normalize_workspace_name
+
+    return normalize_workspace_name(str(value or ""))
+
+
+def _bounded_int(min_val: int, max_val: int) -> Callable[[Any], int]:
+    def _coerce(value: Any) -> int:
+        v = int(value)
+        if v < min_val or v > max_val:
+            raise ValueError(f"Expected integer between {min_val} and {max_val}, got {v}")
+        return v
+
+    return _coerce
+
+
+def _bounded_float(min_val: float, max_val: float) -> Callable[[Any], float]:
+    def _coerce(value: Any) -> float:
+        v = float(value)
+        if v < min_val or v > max_val:
+            raise ValueError(f"Expected number between {min_val} and {max_val}, got {v}")
+        return v
+
+    return _coerce
+
+
 def _coerce_watched_folders(value: Any) -> dict[str, list[str]]:
     if isinstance(value, str):
         value = json.loads(value)
@@ -109,8 +135,8 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "embed_device": _coerce_str,
     "reranker_model": _coerce_str,
     "reranker_device": _coerce_str,
-    "num_ctx": int,
-    "temperature": float,
+    "num_ctx": _bounded_int(1024, 262144),
+    "temperature": _bounded_float(0.0, 2.0),
     "think": _coerce_bool,
     "rag_mode": _coerce_rag_mode,
     "enable_ocr": _coerce_bool,
@@ -121,17 +147,18 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "enable_late_chunking": _coerce_bool,
     "enable_python_tool": _coerce_bool,
     "enable_web_search": _coerce_bool,
+    "enable_nullis_geo": _coerce_bool,
     "github_repo": _coerce_str,
     "active_template": _coerce_str,
     "license_key": _coerce_str,
     "ui_mode": _coerce_ui_mode,
-    "active_workspace": _coerce_str,
+    "active_workspace": _coerce_workspace,
     "watched_folders": _coerce_watched_folders,
-    "chunk_size_chars": int,
-    "chunk_overlap_chars": int,
-    "final_top_k": int,
-    "min_rerank_score": float,
-    "max_agent_steps": int,
+    "chunk_size_chars": _bounded_int(200, 32000),
+    "chunk_overlap_chars": _bounded_int(0, 16000),
+    "final_top_k": _bounded_int(1, 50),
+    "min_rerank_score": _bounded_float(-10.0, 10.0),
+    "max_agent_steps": _bounded_int(1, 20),
 }
 
 SETTINGS_KEYS: tuple[str, ...] = tuple(SETTINGS_COERCERS.keys())
@@ -192,8 +219,15 @@ def update_user_settings(
         coerced_updates[key] = SETTINGS_COERCERS[key](raw_value)
     with _SETTINGS_LOCK:
         current = load_user_settings(path)
-        current.update(coerced_updates)
-        saved_path = save_user_settings(current, path)
+        merged = dict(current)
+        merged.update(coerced_updates)
+        if (
+            "chunk_size_chars" in merged
+            and "chunk_overlap_chars" in merged
+            and int(merged["chunk_overlap_chars"]) >= int(merged["chunk_size_chars"])
+        ):
+            raise ValueError("chunk_overlap_chars must be smaller than chunk_size_chars.")
+        saved_path = save_user_settings(merged, path)
     return saved_path, coerced_updates
 
 

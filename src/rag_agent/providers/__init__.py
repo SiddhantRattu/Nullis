@@ -7,6 +7,7 @@ from rag_agent.providers.base import (
     ModelInfo,
     StreamChunk,
     ToolCall,
+    ToolCallParseError,
     ToolUnsupportedError,
 )
 from rag_agent.providers.factory import create_provider
@@ -24,6 +25,7 @@ __all__ = [
     "OpenAICompatibleProvider",
     "StreamChunk",
     "ToolCall",
+    "ToolCallParseError",
     "ToolUnsupportedError",
     "create_provider",
 ]

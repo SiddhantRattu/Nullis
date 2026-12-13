@@ -14,19 +14,54 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+import httpx
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+try:
+    import ollama as _ollama_mod
+    _OLLAMA_EXC: tuple[type[BaseException], ...] = (_ollama_mod.ResponseError,)
+except Exception:  # pragma: no cover
+    _OLLAMA_EXC = ()
+
+_PROVIDER_EXC: tuple[type[BaseException], ...] = (
+    ConnectionError,
+    TimeoutError,
+    RuntimeError,
+    OSError,
+    httpx.HTTPError,
+    *_OLLAMA_EXC,
+)
+
+
+def _restore_hook_text(text: str, hook_meta: Any) -> str:
+    vault = hook_meta.get("vault") if isinstance(hook_meta, dict) else None
+    restore_fn = getattr(vault, "restore", None)
+    if callable(restore_fn) and text:
+        res = restore_fn(text)
+        if isinstance(res, dict):
+            if res.get("ok") and "text" in res:
+                return str(res["text"])
+            if "restored_text" in res:
+                return str(res["restored_text"])
+    return text
+
 from rag_agent import __version__, win_integration
-from rag_agent.agent import serialize_sources
-from rag_agent.citefix import NeuralSpanVerifier, calibrate_trust_score, verify_citations
+from rag_agent.agent import serialize_sources, strip_decorative_emojis
+from rag_agent.citefix import (
+    NeuralSpanVerifier,
+    calibrate_trust_score,
+    get_neural_span_verifier,
+    verify_citations,
+)
 from rag_agent.config import (
     is_packaged_windows_app,
     resolve_bundled_eval_dir,
@@ -50,18 +85,31 @@ from rag_agent.export import export_thread_docx, export_thread_markdown, export_
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
 from rag_agent.ingestion import SUPPORTED_EXTENSIONS, extract_pages, sync_paths
+from rag_agent.duckdb_tool import list_workspace_tables
+from rag_agent.research import (
+    ResearchPlan,
+    cancel_research_run,
+    clear_research_run,
+    generate_research_plan,
+    register_research_run,
+    run_research_stream,
+)
 from rag_agent.model_hub import (
     CURATED_HF_MODELS,
     build_catalog,
     get_hf_download_manager,
     list_installed_models,
     list_repo_gguf_files,
+    load_models_catalog,
+    load_models_catalog_payload,
     recommended_llama_backend,
+    refresh_catalog_from_url,
     safe_model_path,
     search_hf_gguf_models,
+    select_brain_picks,
     verify_hf_token,
 )
-from rag_agent.pdf_inspector import render_pdf_page_with_highlights
+from rag_agent.pdf_inspector import get_rapidocr_engine, render_pdf_page_with_highlights
 from rag_agent.provenance import build_output_path_map
 from rag_agent.plugins import (
     ProFeatureRequiredError,
@@ -161,7 +209,40 @@ class ChatRequest(BaseModel):
     rag_mode: str | None = None
     assistant_mode: str = "rag"
     think: bool | None = None
+    web_search: bool | None = None
     attachments: list[dict[str, Any]] | None = None
+    doc_ids: list[str] | None = None
+
+
+class ResearchPlanRequest(BaseModel):
+    question: str = ""
+    thread_id: str | None = None
+    workspace: str | None = None
+    history: list[dict[str, str]] | None = None
+    provider: str | None = None
+    model: str | None = None
+    depth: str = "standard"
+    web_search: bool | None = None
+    attachments: list[dict[str, Any]] | None = None
+    doc_ids: list[str] | None = None
+
+
+class ResearchStreamRequest(BaseModel):
+    question: str = ""
+    plan: dict[str, Any] = Field(default_factory=dict)
+    run_id: str | None = None
+    thread_id: str | None = None
+    workspace: str | None = None
+    history: list[dict[str, str]] | None = None
+    provider: str | None = None
+    model: str | None = None
+    depth: str = "standard"
+    think: bool | None = None
+    web_search: bool | None = None
+    attachments: list[dict[str, Any]] | None = None
+    doc_ids: list[str] | None = None
+    findings: list[dict[str, Any]] | None = None
+    custom_instruction: str = ""
 
 
 class MemoryCreateRequest(BaseModel):
@@ -263,6 +344,10 @@ class PillarEvalRequest(BaseModel):
     compare_baseline: bool = False
 
 
+class HFCatalogRefreshRequest(BaseModel):
+    url: str | None = None
+
+
 def _model_present(target: str, available: list[str]) -> bool:
     if target in available:
         return True
@@ -317,6 +402,7 @@ def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
 _VAULT_LOCKED_PREFIXES: tuple[str, ...] = (
     "/api/workspaces",
     "/api/onboarding/init-samples",
+    "/api/onboarding/proof-tour",
     "/api/threads",
     "/api/bookmarks",
     "/api/messages",
@@ -332,7 +418,8 @@ _VAULT_LOCKED_PREFIXES: tuple[str, ...] = (
 
 CHAT_ATTACHMENT_IMG_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 CHAT_ATTACHMENT_TEXT_EXTS: set[str] = {
-    ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".log", ".py", ".js", ".ts", ".html", ".css", ".sql",
+    ".md", ".txt", ".csv", ".tsv", ".geojson", ".json", ".yaml", ".yml", ".xml", ".cdl", ".log",
+    ".py", ".r", ".rmd", ".qml", ".prj", ".wkt", ".js", ".ts", ".html", ".css", ".sql",
 }
 CHAT_ATTACHMENT_DOC_EXTS: set[str] = set(SUPPORTED_EXTENSIONS) | CHAT_ATTACHMENT_TEXT_EXTS
 _MAX_CHAT_ATT_FILES: int = 10
@@ -437,11 +524,14 @@ def _build_locked_general_messages(
     images: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build chat messages for General Nullis conversation while documents remain sealed."""
+    today_str = datetime.now().strftime("%Y-%m-%d")
     msgs: list[dict[str, Any]] = [
         {
             "role": "system",
             "content": (
-                "You are Nullis, a helpful local AI assistant. "
+                "You are Nullis, a helpful local-first AI assistant. "
+                f"Current date: {today_str}. "
+                "Do not use emojis or decorative unicode icons in headings, lists, or prose (unless explicitly requested). "
                 "Note: the user's Encrypted Local Vault is currently locked, so if they ask "
                 "you to read or search indexed workspace documents, politely inform them that you cannot "
                 "access their vault until it is unlocked."
@@ -463,15 +553,18 @@ def _build_locked_general_messages(
 
 
 def _is_vault_locked(index_dir: Path) -> bool:
-    """Return True if an encrypted Nullis Pro vault currently holds sealed files."""
-    meta_file = Path(index_dir) / "vault_meta.json"
+    """Return True if an encrypted Nullis Pro vault currently holds sealed files (fail closed)."""
+    root = Path(index_dir)
+    meta_file = root / "vault_meta.json"
+    if any(root.rglob("*.db.nlsv")):
+        return True
     if not meta_file.exists():
         return False
     try:
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
         return bool(meta.get("sealed_files"))
     except Exception:
-        return False
+        return True
 
 
 def create_app(
@@ -524,6 +617,17 @@ def create_app(
                 get_llama_server_manager().stop()
             except Exception:
                 pass
+            if enable_watcher:
+                try:
+                    cfg_shutdown = rt.load_config()
+                    if (Path(cfg_shutdown.index_dir) / "vault_meta.json").exists() and not _is_vault_locked(cfg_shutdown.index_dir):
+                        from nullis_pro.vault import VaultManager
+
+                        vst_shutdown = VaultManager.vault_status(cfg_shutdown.index_dir)
+                        if vst_shutdown.get("initialized") and vst_shutdown.get("unlocked"):
+                            VaultManager.lock_vault(cfg_shutdown.index_dir)
+                except Exception:
+                    pass
 
     app = FastAPI(
         title="Nullis API",
@@ -551,7 +655,13 @@ def create_app(
                     status_code=403,
                     content={"detail": "Cross-site mutating request blocked."},
                 )
-        return await call_next(request)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
 
     @app.middleware("http")
     async def vault_lock_guard(request: Request, call_next):
@@ -578,6 +688,7 @@ def create_app(
             "http://localhost:3000",
             "tauri://localhost",
             "http://tauri.localhost",
+            "https://tauri.localhost",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -606,6 +717,8 @@ def create_app(
     def health() -> dict[str, Any]:
         cfg = rt.load_config()
         locked = _is_vault_locked(cfg.index_dir)
+        policy = get_active_policy_overrides(cfg)
+        ws_locked = "enable_web_search" in set(policy.get("locked_settings", {}).keys())
         if locked:
             return {
                 "status": "ok",
@@ -627,6 +740,9 @@ def create_app(
                 "ui_mode": cfg.ui_mode,
                 "rag_mode": cfg.rag_mode,
                 "think": cfg.think,
+                "enable_web_search": bool(cfg.enable_web_search),
+                "enable_nullis_geo": bool(cfg.enable_nullis_geo),
+                "web_search_locked": ws_locked,
                 "vault_locked": True,
             }
 
@@ -659,6 +775,9 @@ def create_app(
             "ui_mode": cfg.ui_mode,
             "rag_mode": cfg.rag_mode,
             "think": cfg.think,
+            "enable_web_search": bool(cfg.enable_web_search),
+            "enable_nullis_geo": bool(cfg.enable_nullis_geo),
+            "web_search_locked": ws_locked,
             "vault_locked": False,
         }
 
@@ -685,6 +804,7 @@ def create_app(
             "pro_active": bool(lic.get("valid")) and tier in {"pro", "team", "enterprise"},
             "license_tier": tier,
             "ui_mode": cfg.ui_mode,
+            "enable_nullis_geo": bool(cfg.enable_nullis_geo),
             "ui_modules": get_plugin_ui_modules(),
             "policy": get_active_policy_overrides(cfg),
         }
@@ -754,17 +874,26 @@ def create_app(
     def onboarding_pull_model(req: PullModelRequest) -> dict[str, Any]:
         import ollama
 
+        model_name = str(req.model or "").strip()
+        if not model_name:
+            raise HTTPException(status_code=400, detail="Model name is required.")
         cfg = rt.load_config()
+        allowed_models = get_active_policy_overrides(cfg).get("allowed_models") or []
+        if allowed_models and model_name not in allowed_models:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{model_name}' is not permitted by IT policy allowed_models.",
+            )
         if cfg.provider != "ollama":
             raise HTTPException(
                 status_code=400,
                 detail="Pulling models is only supported when provider is 'ollama'.",
             )
         try:
-            ollama.Client(host=cfg.ollama_host).pull(req.model, stream=False)
+            ollama.Client(host=cfg.ollama_host).pull(model_name, stream=False)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Failed to pull '{req.model}': {exc}") from exc
-        return {"ok": True, "model": req.model}
+            raise HTTPException(status_code=502, detail=f"Failed to pull '{model_name}': {exc}") from exc
+        return {"ok": True, "model": model_name}
 
     @app.post("/api/onboarding/init-samples")
     def onboarding_init_samples() -> dict[str, Any]:
@@ -784,6 +913,54 @@ def create_app(
             "workspace": cfg.active_workspace,
             "files": [str(p) for p in created],
             "sync": asdict(res),
+        }
+
+    @app.post("/api/onboarding/proof-tour")
+    def onboarding_proof_tour() -> dict[str, Any]:
+        from rag_agent.sample_data import generate_proof_tour_samples
+
+        cfg = rt.load_config()
+        samples_dir = cfg.index_dir.parent / "data" / "samples" / "proof_tour"
+        created = generate_proof_tour_samples(samples_dir)
+        try:
+            res = rt.sync_workspace(
+                cfg.active_workspace, created, force=False, prune=False
+            )
+        except EmbeddingMismatchError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "workspace": cfg.active_workspace,
+            "files": [str(p) for p in created],
+            "sync": asdict(res),
+            "suggested_questions": [
+                "What are the monthly rent, security deposit, pet fee, and notice period in sample_apartment_lease.pdf?",
+                "How much total actual spending appears in sample_household_budget.csv by category?",
+            ],
+        }
+
+    @app.post("/api/onboarding/geo-samples")
+    def onboarding_geo_samples() -> dict[str, Any]:
+        from rag_agent.sample_data import generate_geo_sample_workspace
+
+        cfg = rt.load_config()
+        samples_dir = cfg.index_dir.parent / "data" / "samples" / "geo_lab"
+        created = generate_geo_sample_workspace(samples_dir)
+        try:
+            res = rt.sync_workspace(
+                cfg.active_workspace, created, force=False, prune=False
+            )
+        except EmbeddingMismatchError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "workspace": cfg.active_workspace,
+            "files": [str(p) for p in created],
+            "sync": asdict(res),
+            "suggested_questions": [
+                "What CRS/EPSG codes, CF-1.8 rules, and -9999 sentinel policies are defined in watershed_field_report.pdf?",
+                "Compute mean discharge_m3s per station_id in usgs_sensor_stream.csv ignoring -9999 sentinels.",
+            ],
         }
 
     @app.get("/api/traces")
@@ -858,11 +1035,30 @@ def create_app(
 
     @app.post("/api/providers/test")
     def test_provider(req: ProviderTestRequest) -> dict[str, Any]:
+        for raw_url_label, raw_url_val in (
+            ("openai_base_url", req.openai_base_url),
+            ("ollama_host", req.ollama_host),
+        ):
+            if raw_url_val is not None and str(raw_url_val).strip():
+                p_url = urlparse(str(raw_url_val).strip())
+                if p_url.scheme.lower() not in {"http", "https"} or not p_url.hostname:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid {raw_url_label}: must use http:// or https:// with a valid host.",
+                    )
+        base_cfg = rt.load_config()
+        effective_api_key = req.openai_api_key
+        if (
+            req.openai_base_url is not None
+            and req.openai_api_key is None
+            and req.openai_base_url.strip().rstrip("/") != base_cfg.openai_base_url.strip().rstrip("/")
+        ):
+            effective_api_key = ""
         cfg = rt.load_config(
             provider=req.provider,
             ollama_host=req.ollama_host,
             openai_base_url=req.openai_base_url,
-            openai_api_key=req.openai_api_key,
+            openai_api_key=effective_api_key,
         )
         t0 = time.perf_counter()
         try:
@@ -918,8 +1114,18 @@ def create_app(
                                 target_path = cand
                         except ValueError:
                             target_path = None
-                    if target_path is None:
+                    if target_path is None and models:
                         target_path = models_dir / models[0].name
+                    if target_path is None:
+                        return {
+                            "ok": False,
+                            "provider": cfg.provider,
+                            "started_ollama": False,
+                            "model_count": 0,
+                            "models": [],
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "error": "No Hugging Face .gguf models are installed yet.",
+                        }
                     mgr.ensure_running(
                         target_path,
                         num_ctx=cfg.num_ctx,
@@ -1011,13 +1217,23 @@ def create_app(
         runtime_dir = resolve_hf_runtime_dir()
         hw = inspect_hardware()
         installed = list_installed_models(models_dir)
+        catalog_payload = load_models_catalog_payload(models_dir)
+        catalog = build_catalog(
+            models_dir,
+            hw,
+            active_provider=cfg.provider,
+            active_model=cfg.llm_model,
+        )
         return {
-            "catalog": build_catalog(
-                models_dir,
-                hw,
-                active_provider=cfg.provider,
-                active_model=cfg.llm_model,
-            ),
+            "catalog": catalog,
+            "apex_presets": catalog_payload.get("apex_presets") or [],
+            "brain_picks": select_brain_picks(catalog, hw),
+            "hardware_profile": (hw.get("guidance") or {}).get("hardware_profile"),
+            "catalog_meta": {
+                "schema_version": catalog_payload.get("schema_version", 1),
+                "updated_at": catalog_payload.get("updated_at", ""),
+                "source": catalog_payload.get("source", ""),
+            },
             "installed_models": installed,
             "models_dir": str(models_dir),
             "runtime": get_llama_server_manager().status(runtime_dir),
@@ -1026,6 +1242,28 @@ def create_app(
             "active_provider": cfg.provider,
             "active_model": cfg.llm_model,
             "jobs": get_hf_download_manager().list_jobs(),
+        }
+
+    @app.post("/api/hf/catalog/refresh")
+    def hf_catalog_refresh(req: HFCatalogRefreshRequest | None = None) -> dict[str, Any]:
+        cfg = rt.load_config()
+        models_dir = resolve_hf_models_dir(cfg)
+        url = (req.url or "").strip() if req else ""
+        if url:
+            try:
+                res = refresh_catalog_from_url(models_dir, url)
+                return {**res, "refreshed": True}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Catalog update failed: {exc}") from exc
+        payload = load_models_catalog_payload(models_dir)
+        return {
+            "ok": True,
+            "refreshed": False,
+            "count": len(payload.get("models") or []),
+            "updated_at": payload.get("updated_at", ""),
+            "source": payload.get("source", ""),
         }
 
     @app.get("/api/hf/search")
@@ -1142,11 +1380,14 @@ def create_app(
         if opts.force:
             mgr.stop()
         hw = inspect_hardware()
+        gpus = hw.get("gpus") or []
+        has_nvidia = any(str(g.get("vendor") or "nvidia").lower() == "nvidia" for g in gpus)
+        eff_backend = recommended_llama_backend(hw) if norm_backend == "auto" else norm_backend
         try:
             job = get_hf_download_manager().start_runtime_install(
                 runtime_dir,
-                has_gpu=bool(hw.get("gpus")),
-                backend=norm_backend,
+                has_gpu=has_nvidia,
+                backend=eff_backend,
                 force=opts.force,
             )
         except ValueError as exc:
@@ -1167,12 +1408,15 @@ def create_app(
         repo_id = (req.repo_id or "").strip()
         filename = (req.filename or "").strip() or None
         model_id = (req.model_id or "").strip() or None
+        mmproj_filename: str | None = None
         if model_id:
-            match = next((m for m in CURATED_HF_MODELS if m["id"] == model_id), None)
+            catalog_items = load_models_catalog(models_dir)
+            match = next((m for m in catalog_items if m["id"] == model_id), None)
             if match is None:
                 raise HTTPException(status_code=404, detail=f"Unknown curated model id '{model_id}'.")
             repo_id = match["repo_id"]
             filename = match["filename"]
+            mmproj_filename = (match.get("mmproj_filename") or "").strip() or None
         if not repo_id:
             raise HTTPException(status_code=400, detail="Specify model_id or repo_id.")
         try:
@@ -1181,6 +1425,7 @@ def create_app(
                 repo_id=repo_id,
                 filename=filename,
                 model_id=model_id,
+                mmproj_filename=mmproj_filename,
                 token=cfg.hf_token,
             )
         except ValueError as exc:
@@ -1427,7 +1672,13 @@ def create_app(
         ws_mgr = WorkspaceManager(cfg.index_dir)
         lock = rt.get_workspace_lock(norm)
         with lock:
-            deleted = ws_mgr.delete_workspace(norm)
+            try:
+                deleted = ws_mgr.delete_workspace(norm)
+            except PermissionError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Workspace files are currently in use. Please close open handles and try again.",
+                ) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Workspace '{norm}' not found.")
         current = load_user_settings(cfg.config_file)
@@ -1516,9 +1767,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="No valid files uploaded.")
 
         saved_paths: list[Path] = []
+        current_dest: Path | None = None
         try:
             for uf, raw_name in validated_files:
                 dest = upload_dir / raw_name
+                current_dest = dest
                 total_read = 0
                 with dest.open("wb") as out_fh:
                     while True:
@@ -1533,7 +1786,10 @@ def create_app(
                             )
                         out_fh.write(chunk)
                 saved_paths.append(dest)
+                current_dest = None
         except Exception:
+            if current_dest is not None:
+                current_dest.unlink(missing_ok=True)
             for p in saved_paths:
                 p.unlink(missing_ok=True)
             raise
@@ -1754,6 +2010,31 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"workspace": norm, "sync": asdict(res)}
 
+    @app.post("/api/workspaces/{name}/reindex")
+    def reindex_workspace_endpoint(name: str) -> dict[str, Any]:
+        try:
+            norm = normalize_workspace_name(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            res = rt.reindex_workspace(norm)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to re-index workspace '{norm}': {exc}",
+            ) from exc
+        _record_audit(
+            "reindex",
+            workspace=norm,
+            details={
+                "documents": res.get("documents", 0),
+                "chunks": res.get("chunks", 0),
+                "embed_model": res.get("embed_model", ""),
+                "embed_dim": res.get("embed_dim", 0),
+            },
+        )
+        return {"ok": True, "workspace": norm, **res}
+
     # ---- Retrieval Diagnostics ----
 
     @app.post("/api/search")
@@ -1903,12 +2184,20 @@ def create_app(
                     status_code=400,
                     detail=f"Unsupported chat attachment type '{suffix or raw_name}'.",
                 )
-            data = await uf.read()
-            if len(data) > _MAX_CHAT_ATT_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Attachment '{raw_name}' exceeds the 20 MB direct-chat limit.",
-                )
+            chunks: list[bytes] = []
+            total_att_bytes = 0
+            while True:
+                chunk = await uf.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_att_bytes += len(chunk)
+                if total_att_bytes > _MAX_CHAT_ATT_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Attachment '{raw_name}' exceeds the 20 MB direct-chat limit.",
+                    )
+                chunks.append(chunk)
+            data = b"".join(chunks)
             if not data:
                 raise HTTPException(status_code=400, detail=f"Attachment '{raw_name}' is empty.")
             staged.append((raw_name, suffix, data))
@@ -1936,14 +2225,13 @@ def create_app(
 
                         ocr_text = ""
                         try:
-                            from rapidocr_onnxruntime import RapidOCR
-
-                            ocr_engine = RapidOCR()
-                            res, _ = ocr_engine(png_bytes)
-                            if res:
-                                ocr_text = "\n".join(
-                                    str(line[1]).strip() for line in res if len(line) >= 2 and str(line[1]).strip()
-                                )
+                            ocr_engine = get_rapidocr_engine()
+                            if ocr_engine is not None:
+                                res, _ = ocr_engine(png_bytes)
+                                if res:
+                                    ocr_text = "\n".join(
+                                        str(line[1]).strip() for line in res if len(line) >= 2 and str(line[1]).strip()
+                                    )
                         except Exception:
                             ocr_text = ""
 
@@ -1968,7 +2256,13 @@ def create_app(
                         tmp_path.write_bytes(raw_bytes)
                         page_count = 1
                         if suffix in SUPPORTED_EXTENSIONS:
-                            pages = extract_pages(tmp_path, enable_ocr=True, ocr_engine="rapidocr")
+                            try:
+                                pages = extract_pages(tmp_path, enable_ocr=True, ocr_engine="rapidocr")
+                            except Exception as exc:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"Could not read document '{fname}': {exc}",
+                                ) from exc
                             page_count = max(1, len(pages))
                             combined = "\n\n".join(f"[{fname}, p.{p}]\n{txt}" for p, txt in pages if txt.strip())
                         else:
@@ -2010,6 +2304,10 @@ def create_app(
             a_mode = "rag"
 
         policy = get_active_policy_overrides(cfg)
+        web_locked = "enable_web_search" in set(policy.get("locked_settings", {}).keys())
+        if req.web_search is not None and not web_locked:
+            cfg.enable_web_search = bool(req.web_search)
+        force_ws = bool(req.web_search is True and cfg.enable_web_search)
         allowed_models = policy["allowed_models"]
         requested_model = (req.model or "").strip()
         if allowed_models and (
@@ -2023,77 +2321,99 @@ def create_app(
             )
 
         llm_provider = rt.create_provider(cfg)
-        vision_ok = False
-        if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
-            try:
-                vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
-            except Exception:
-                vision_ok = False
-        att_ctx, att_images, att_names = _format_chat_attachments(
-            req.attachments, vision_supported=vision_ok
-        )
-        effective_q = (req.question or "").strip() or (
-            "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
-        )
-        if not effective_q:
-            raise HTTPException(status_code=400, detail="Question or attachment is required.")
-        stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
+        try:
+            vision_ok = False
+            if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
+                try:
+                    vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
+                except Exception:
+                    vision_ok = False
+            att_ctx, att_images, att_names = _format_chat_attachments(
+                req.attachments, vision_supported=vision_ok
+            )
+            effective_q = (req.question or "").strip() or (
+                "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
+            )
+            if not effective_q:
+                raise HTTPException(status_code=400, detail="Question or attachment is required.")
+            stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
 
-        if _is_vault_locked(cfg.index_dir):
-            if a_mode != "general":
+            if _is_vault_locked(cfg.index_dir):
+                if a_mode != "general":
+                    return {
+                        "thread_id": req.thread_id or "",
+                        "msg_id": "",
+                        "answer": _VAULT_LOCKED_DOC_REPLY,
+                        "thinking": "",
+                        "mode": "vault_locked",
+                        "provider": cfg.provider,
+                        "model": cfg.llm_model,
+                        "workspace": cfg.active_workspace,
+                        "tool_calls": [],
+                        "top_rerank_score": 0.0,
+                        "latency_s": 0.0,
+                        "sources": [],
+                        "citation_verification": None,
+                        "trust_calibration": None,
+                    }
+                t0 = time.perf_counter()
+                safe_msgs, hook_meta = run_before_llm_request(
+                    _build_locked_general_messages(
+                        effective_q,
+                        req.history,
+                        attachment_context=att_ctx,
+                        images=att_images,
+                    ),
+                    {
+                        "license_key": cfg.license_key,
+                        "config_file": str(cfg.config_file),
+                        "provider": cfg.provider,
+                        "model": cfg.llm_model,
+                        "workspace": cfg.active_workspace,
+                    },
+                )
+                try:
+                    resp = llm_provider.chat(
+                        cfg.llm_model,
+                        safe_msgs,
+                        temperature=cfg.temperature,
+                        num_ctx=cfg.num_ctx,
+                        think=cfg.think,
+                    )
+                except _PROVIDER_EXC as exc:
+                    low_msg = str(exc).lower()
+                    code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+                    raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
+                restored_content = _restore_hook_text(resp.content, hook_meta)
+                ans_clean = (
+                    restored_content
+                    if ("emoji" in effective_q.lower())
+                    else strip_decorative_emojis(restored_content)
+                )
                 return {
                     "thread_id": req.thread_id or "",
                     "msg_id": "",
-                    "answer": _VAULT_LOCKED_DOC_REPLY,
-                    "thinking": "",
-                    "mode": "vault_locked",
-                    "provider": cfg.provider,
+                    "answer": ans_clean,
+                    "thinking": resp.thinking,
+                    "mode": "general_ephemeral",
+                    "provider": llm_provider.name,
                     "model": cfg.llm_model,
                     "workspace": cfg.active_workspace,
                     "tool_calls": [],
                     "top_rerank_score": 0.0,
-                    "latency_s": 0.0,
+                    "latency_s": round(time.perf_counter() - t0, 3),
                     "sources": [],
                     "citation_verification": None,
+                    "trust_calibration": None,
+                    "progress_steps": [],
+                    "auto_scoped": False,
+                    "auto_attributed_count": 0,
+                    "web_sources": [],
                 }
-            t0 = time.perf_counter()
-            safe_msgs, _ = run_before_llm_request(
-                _build_locked_general_messages(
-                    effective_q,
-                    req.history,
-                    attachment_context=att_ctx,
-                    images=att_images,
-                ),
-                {
-                    "license_key": cfg.license_key,
-                    "config_file": str(cfg.config_file),
-                    "provider": cfg.provider,
-                    "model": cfg.llm_model,
-                    "workspace": cfg.active_workspace,
-                },
-            )
-            resp = llm_provider.chat(
-                cfg.llm_model,
-                safe_msgs,
-                temperature=cfg.temperature,
-                num_ctx=cfg.num_ctx,
-                think=cfg.think,
-            )
-            return {
-                "thread_id": req.thread_id or "",
-                "msg_id": "",
-                "answer": resp.content,
-                "thinking": resp.thinking,
-                "mode": "general_ephemeral",
-                "provider": llm_provider.name,
-                "model": cfg.llm_model,
-                "workspace": cfg.active_workspace,
-                "tool_calls": [],
-                "top_rerank_score": 0.0,
-                "latency_s": round(time.perf_counter() - t0, 3),
-                "sources": [],
-                "citation_verification": None,
-            }
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         store = rt.open_store(cfg, cfg.active_workspace)
         chat_store = rt.open_chat_store(cfg)
@@ -2106,7 +2426,15 @@ def create_app(
                     detail=f"Workspace '{cfg.active_workspace}' has no indexed chunks.",
                 )
             thread_id = req.thread_id
-            if not thread_id or not chat_store.get_thread(thread_id):
+            existing_thread = chat_store.get_thread(thread_id) if thread_id else None
+            effective_history = list(req.history or [])
+            if not effective_history and existing_thread:
+                effective_history = [
+                    {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+                    for m in (existing_thread.get("messages") or [])[-24:]
+                    if m.get("role") in {"user", "assistant"} and str(m.get("content") or "").strip()
+                ]
+            if not thread_id or not existing_thread:
                 thread_id = chat_store.create_thread(
                     workspace=cfg.active_workspace, model=cfg.llm_model
                 )["thread_id"]
@@ -2115,10 +2443,12 @@ def create_app(
             agent = rt.create_agent(cfg, store, memory_store=mem_store)
             res = agent.ask(
                 effective_q,
-                history=req.history,
+                history=effective_history,
                 assistant_mode=a_mode,
                 attachment_context=att_ctx,
                 images=att_images,
+                doc_ids=req.doc_ids,
+                force_web_search=force_ws,
             )
             sources = serialize_sources(res.retrieved_chunks)
             cite_check = (
@@ -2146,6 +2476,7 @@ def create_app(
                 model=cfg.llm_model,
                 tool_calls=res.tool_calls,
                 sources=sources,
+                web_sources=list(getattr(res, "web_sources", None) or []),
                 top_rerank_score=res.top_rerank_score,
                 latency_s=res.latency_s,
             )
@@ -2175,10 +2506,21 @@ def create_app(
                 "sources": sources,
                 "citation_verification": cite_check,
                 "trust_calibration": trust_cal,
+                "progress_steps": list(getattr(res, "progress_steps", None) or []),
+                "auto_scoped": bool(getattr(res, "auto_scoped", False)),
+                "auto_attributed_count": int(getattr(res, "auto_attributed_count", 0)),
+                "web_sources": list(getattr(res, "web_sources", None) or []),
             }
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except _PROVIDER_EXC as exc:
+            low_msg = str(exc).lower()
+            code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+            raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
         finally:
+            agent_close = getattr(getattr(locals().get("agent"), "provider", None), "close", None)
+            if callable(agent_close):
+                agent_close()
             mem_store.close()
             chat_store.close()
             store.close()
@@ -2197,6 +2539,10 @@ def create_app(
             a_mode = "rag"
 
         policy = get_active_policy_overrides(cfg)
+        web_locked = "enable_web_search" in set(policy.get("locked_settings", {}).keys())
+        if req.web_search is not None and not web_locked:
+            cfg.enable_web_search = bool(req.web_search)
+        force_ws = bool(req.web_search is True and cfg.enable_web_search)
         allowed_models = policy["allowed_models"]
         requested_model = (req.model or "").strip()
         if allowed_models and (
@@ -2211,199 +2557,720 @@ def create_app(
 
         def event_generator():
             llm_provider = rt.create_provider(cfg)
-            vision_ok = False
-            if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
-                try:
-                    vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
-                except Exception:
-                    vision_ok = False
-            att_ctx, att_images, att_names = _format_chat_attachments(
-                req.attachments, vision_supported=vision_ok
-            )
-            effective_q = (req.question or "").strip() or (
-                "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
-            )
-            if not effective_q:
-                yield _sse_frame("error", {"detail": "Question or attachment is required."})
-                return
-            stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
-
-            if _is_vault_locked(cfg.index_dir):
-                if a_mode != "general":
-                    yield _sse_frame("token", {"text": _VAULT_LOCKED_DOC_REPLY})
-                    yield _sse_frame(
-                        "done",
-                        {
-                            "thread_id": req.thread_id or "",
-                            "msg_id": "",
-                            "answer": _VAULT_LOCKED_DOC_REPLY,
-                            "thinking": "",
-                            "mode": "vault_locked",
-                            "provider": cfg.provider,
-                            "model": cfg.llm_model,
-                            "workspace": cfg.active_workspace,
-                            "tool_calls": [],
-                            "top_rerank_score": 0.0,
-                            "latency_s": 0.0,
-                            "citation_verification": None,
-                        },
-                    )
-                    return
-                try:
-                    t0 = time.perf_counter()
-                    safe_msgs, _ = run_before_llm_request(
-                        _build_locked_general_messages(
-                            effective_q,
-                            req.history,
-                            attachment_context=att_ctx,
-                            images=att_images,
-                        ),
-                        {
-                            "license_key": cfg.license_key,
-                            "config_file": str(cfg.config_file),
-                            "provider": cfg.provider,
-                            "model": cfg.llm_model,
-                            "workspace": cfg.active_workspace,
-                        },
-                    )
-                    thinking_parts: list[str] = []
-                    answer_parts: list[str] = []
-                    for chunk in llm_provider.stream_chat(
-                        cfg.llm_model,
-                        safe_msgs,
-                        temperature=cfg.temperature,
-                        num_ctx=cfg.num_ctx,
-                        think=cfg.think,
-                    ):
-                        if chunk.kind == "thinking" and chunk.text:
-                            thinking_parts.append(chunk.text)
-                            yield _sse_frame("thinking", {"text": chunk.text})
-                        elif chunk.kind == "token" and chunk.text:
-                            answer_parts.append(chunk.text)
-                            yield _sse_frame("token", {"text": chunk.text})
-                    yield _sse_frame(
-                        "done",
-                        {
-                            "thread_id": req.thread_id or "",
-                            "msg_id": "",
-                            "answer": "".join(answer_parts),
-                            "thinking": "".join(thinking_parts),
-                            "mode": "general_ephemeral",
-                            "provider": llm_provider.name,
-                            "model": cfg.llm_model,
-                            "workspace": cfg.active_workspace,
-                            "tool_calls": [],
-                            "top_rerank_score": 0.0,
-                            "latency_s": round(time.perf_counter() - t0, 3),
-                            "citation_verification": None,
-                        },
-                    )
-                except Exception as exc:
-                    yield _sse_frame("error", {"detail": str(exc)})
-                return
-
-            store = rt.open_store(cfg, cfg.active_workspace)
-            chat_store = rt.open_chat_store(cfg)
-            mem_store = rt.open_memory_store(cfg)
             try:
-                has_direct_atts = bool(att_ctx or att_images)
-                if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
-                    yield _sse_frame(
-                        "error",
-                        {
-                            "detail": f"Workspace '{cfg.active_workspace}' has no indexed chunks."
-                        },
-                    )
+                vision_ok = False
+                if any(str(a.get("kind") or "").lower() == "image" for a in (req.attachments or []) if isinstance(a, dict)):
+                    try:
+                        vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
+                    except Exception:
+                        vision_ok = False
+                att_ctx, att_images, att_names = _format_chat_attachments(
+                    req.attachments, vision_supported=vision_ok
+                )
+                effective_q = (req.question or "").strip() or (
+                    "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
+                )
+                if not effective_q:
+                    yield _sse_frame("error", {"detail": "Question or attachment is required."})
                     return
+                stored_q = effective_q if not att_names else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
 
-                thread_id = req.thread_id
-                if not thread_id or not chat_store.get_thread(thread_id):
-                    thread_id = chat_store.create_thread(
-                        workspace=cfg.active_workspace, model=cfg.llm_model
-                    )["thread_id"]
-                chat_store.add_message(thread_id, "user", stored_q)
-
-                agent = rt.create_agent(cfg, store, memory_store=mem_store)
-                for ev in agent.ask_stream(
-                    effective_q,
-                    history=req.history,
-                    assistant_mode=a_mode,
-                    attachment_context=att_ctx,
-                    images=att_images,
-                ):
-                    ev_type = ev["type"]
-                    if ev_type == "done":
-                        res = ev["result"]
-                        sources = serialize_sources(res.retrieved_chunks)
-                        cite_check = (
-                            verify_citations(
-                                res.answer, sources, reranker=rt.get_reranker(cfg)
-                            )
-                            if sources
-                            else None
-                        )
-                        trust_cal = (
-                            calibrate_trust_score(
-                                sources,
-                                cite_check,
-                                logprobs=getattr(res, "logprobs", None),
-                                min_rerank_score=cfg.min_rerank_score,
-                            )
-                            if sources
-                            else None
-                        )
-                        saved_msg = chat_store.add_message(
-                            thread_id,
-                            "assistant",
-                            res.answer,
-                            thinking=res.thinking,
-                            mode=res.mode,
-                            provider=res.provider,
-                            model=cfg.llm_model,
-                            tool_calls=res.tool_calls,
-                            sources=sources,
-                            top_rerank_score=res.top_rerank_score,
-                            latency_s=res.latency_s,
-                        )
-                        payload = {
-                            "thread_id": thread_id,
-                            "msg_id": saved_msg["msg_id"],
-                            "answer": res.answer,
-                            "thinking": res.thinking,
-                            "mode": res.mode,
-                            "provider": res.provider,
-                            "model": cfg.llm_model,
-                            "workspace": cfg.active_workspace,
-                            "tool_calls": res.tool_calls,
-                            "top_rerank_score": round(res.top_rerank_score, 4),
-                            "latency_s": round(res.latency_s, 3),
-                            "citation_verification": cite_check,
-                            "trust_calibration": trust_cal,
-                        }
-                        yield _sse_frame("done", payload)
-                        _record_audit(
-                            "chat",
-                            workspace=cfg.active_workspace,
-                            details={
-                                "thread_id": thread_id,
+                if _is_vault_locked(cfg.index_dir):
+                    if a_mode != "general":
+                        yield _sse_frame("token", {"text": _VAULT_LOCKED_DOC_REPLY})
+                        yield _sse_frame(
+                            "done",
+                            {
+                                "thread_id": req.thread_id or "",
+                                "msg_id": "",
+                                "answer": _VAULT_LOCKED_DOC_REPLY,
+                                "thinking": "",
+                                "mode": "vault_locked",
+                                "provider": cfg.provider,
                                 "model": cfg.llm_model,
-                                "mode": res.mode,
-                                "assistant_mode": a_mode,
-                                "source_count": len(sources),
+                                "workspace": cfg.active_workspace,
+                                "tool_calls": [],
+                                "top_rerank_score": 0.0,
+                                "latency_s": 0.0,
+                                "citation_verification": None,
+                                "trust_calibration": None,
                             },
                         )
-                    else:
-                        yield _sse_frame(
-                            ev_type, {k: v for k, v in ev.items() if k != "type"}
+                        return
+                    try:
+                        t0 = time.perf_counter()
+                        safe_msgs, hook_meta = run_before_llm_request(
+                            _build_locked_general_messages(
+                                effective_q,
+                                req.history,
+                                attachment_context=att_ctx,
+                                images=att_images,
+                            ),
+                            {
+                                "license_key": cfg.license_key,
+                                "config_file": str(cfg.config_file),
+                                "provider": cfg.provider,
+                                "model": cfg.llm_model,
+                                "workspace": cfg.active_workspace,
+                            },
                         )
-            except EmbeddingMismatchError as exc:
-                yield _sse_frame("error", {"detail": str(exc)})
-            except Exception as exc:
-                yield _sse_frame("error", {"detail": str(exc)})
+                        thinking_parts: list[str] = []
+                        answer_parts: list[str] = []
+                        for chunk in llm_provider.stream_chat(
+                            cfg.llm_model,
+                            safe_msgs,
+                            temperature=cfg.temperature,
+                            num_ctx=cfg.num_ctx,
+                            think=cfg.think,
+                        ):
+                            if chunk.kind == "thinking" and chunk.text:
+                                thinking_parts.append(chunk.text)
+                                yield _sse_frame("thinking", {"text": chunk.text})
+                            elif chunk.kind == "token" and chunk.text:
+                                answer_parts.append(chunk.text)
+                                yield _sse_frame("token", {"text": chunk.text})
+                        ans_clean = _restore_hook_text("".join(answer_parts), hook_meta)
+                        if "emoji" not in effective_q.lower():
+                            ans_clean = strip_decorative_emojis(ans_clean)
+                        yield _sse_frame(
+                            "done",
+                            {
+                                "thread_id": req.thread_id or "",
+                                "msg_id": "",
+                                "answer": ans_clean,
+                                "thinking": "".join(thinking_parts),
+                                "mode": "general_ephemeral",
+                                "provider": llm_provider.name,
+                                "model": cfg.llm_model,
+                                "workspace": cfg.active_workspace,
+                                "tool_calls": [],
+                                "top_rerank_score": 0.0,
+                                "latency_s": round(time.perf_counter() - t0, 3),
+                                "citation_verification": None,
+                                "trust_calibration": None,
+                                "progress_steps": [],
+                                "auto_scoped": False,
+                                "auto_attributed_count": 0,
+                                "web_sources": [],
+                            },
+                        )
+                    except Exception as exc:
+                        yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
+                    return
+
+                store = rt.open_store(cfg, cfg.active_workspace)
+                chat_store = rt.open_chat_store(cfg)
+                mem_store = rt.open_memory_store(cfg)
+                try:
+                    has_direct_atts = bool(att_ctx or att_images)
+                    if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
+                        yield _sse_frame(
+                            "error",
+                            {
+                                "detail": f"Workspace '{cfg.active_workspace}' has no indexed chunks."
+                            },
+                        )
+                        return
+
+                    thread_id = req.thread_id
+                    existing_thread = chat_store.get_thread(thread_id) if thread_id else None
+                    effective_history = list(req.history or [])
+                    if not effective_history and existing_thread:
+                        effective_history = [
+                            {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+                            for m in (existing_thread.get("messages") or [])[-24:]
+                            if m.get("role") in {"user", "assistant"} and str(m.get("content") or "").strip()
+                        ]
+                    if not thread_id or not existing_thread:
+                        thread_id = chat_store.create_thread(
+                            workspace=cfg.active_workspace, model=cfg.llm_model
+                        )["thread_id"]
+                    chat_store.add_message(thread_id, "user", stored_q)
+
+                    agent = rt.create_agent(cfg, store, memory_store=mem_store)
+                    thread_event_sent = False
+                    for ev in agent.ask_stream(
+                        effective_q,
+                        history=effective_history,
+                        assistant_mode=a_mode,
+                        attachment_context=att_ctx,
+                        images=att_images,
+                        doc_ids=req.doc_ids,
+                        force_web_search=force_ws,
+                    ):
+                        ev_type = ev["type"]
+                        if ev_type == "done":
+                            if not thread_event_sent:
+                                thread_event_sent = True
+                                yield _sse_frame("thread", {"thread_id": thread_id})
+                            res = ev["result"]
+                            sources = serialize_sources(res.retrieved_chunks)
+                            cite_check = (
+                                verify_citations(
+                                    res.answer, sources, reranker=rt.get_reranker(cfg)
+                                )
+                                if sources
+                                else None
+                            )
+                            trust_cal = (
+                                calibrate_trust_score(
+                                    sources,
+                                    cite_check,
+                                    logprobs=getattr(res, "logprobs", None),
+                                    min_rerank_score=cfg.min_rerank_score,
+                                )
+                                if sources
+                                else None
+                            )
+                            saved_msg = chat_store.add_message(
+                                thread_id,
+                                "assistant",
+                                res.answer,
+                                thinking=res.thinking,
+                                mode=res.mode,
+                                provider=res.provider,
+                                model=cfg.llm_model,
+                                tool_calls=res.tool_calls,
+                                sources=sources,
+                                web_sources=list(getattr(res, "web_sources", None) or []),
+                                top_rerank_score=res.top_rerank_score,
+                                latency_s=res.latency_s,
+                            )
+                            payload = {
+                                "thread_id": thread_id,
+                                "msg_id": saved_msg["msg_id"],
+                                "answer": res.answer,
+                                "thinking": res.thinking,
+                                "mode": res.mode,
+                                "provider": res.provider,
+                                "model": cfg.llm_model,
+                                "workspace": cfg.active_workspace,
+                                "tool_calls": res.tool_calls,
+                                "top_rerank_score": round(res.top_rerank_score, 4),
+                                "latency_s": round(res.latency_s, 3),
+                                "citation_verification": cite_check,
+                                "trust_calibration": trust_cal,
+                                "progress_steps": list(getattr(res, "progress_steps", None) or []),
+                                "auto_scoped": bool(getattr(res, "auto_scoped", False)),
+                                "auto_attributed_count": int(getattr(res, "auto_attributed_count", 0)),
+                                "web_sources": list(getattr(res, "web_sources", None) or []),
+                            }
+                            yield _sse_frame("done", payload)
+                            _record_audit(
+                                "chat",
+                                workspace=cfg.active_workspace,
+                                details={
+                                    "thread_id": thread_id,
+                                    "model": cfg.llm_model,
+                                    "mode": res.mode,
+                                    "assistant_mode": a_mode,
+                                    "source_count": len(sources),
+                                },
+                            )
+                        else:
+                            yield _sse_frame(
+                                ev_type, {k: v for k, v in ev.items() if k != "type"}
+                            )
+                            if not thread_event_sent:
+                                thread_event_sent = True
+                                yield _sse_frame("thread", {"thread_id": thread_id})
+                except EmbeddingMismatchError as exc:
+                    yield _sse_frame("error", {"detail": str(exc)})
+                except Exception as exc:
+                    yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
+                finally:
+                    agent_close = getattr(getattr(locals().get("agent"), "provider", None), "close", None)
+                    if callable(agent_close):
+                        agent_close()
+                    mem_store.close()
+                    chat_store.close()
+                    store.close()
             finally:
-                mem_store.close()
+                close_fn = getattr(llm_provider, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    class _LockedNullStore:
+        """Read-only empty store placeholder when Encrypted Vault is locked."""
+
+        def total_chunks(self) -> int:
+            return 0
+
+        def list_documents(self) -> list[dict[str, Any]]:
+            return []
+
+        def close(self) -> None:
+            return None
+
+    @app.post("/api/research/plan")
+    def research_plan_endpoint(req: ResearchPlanRequest) -> dict[str, Any]:
+        cfg = rt.load_config(
+            active_workspace=_normalize_ws_or_400(req.workspace),
+            provider=req.provider,
+            llm_model=req.model,
+        )
+        policy = get_active_policy_overrides(cfg)
+        web_locked = "enable_web_search" in set(policy.get("locked_settings", {}).keys())
+        if req.web_search is not None and not web_locked:
+            cfg.enable_web_search = bool(req.web_search)
+        allowed_models = policy["allowed_models"]
+        requested_model = (req.model or "").strip()
+        if allowed_models and (
+            (requested_model and requested_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = requested_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
+
+        att_names = [
+            str(a.get("filename") or "attachment").strip()
+            for a in (req.attachments or [])
+            if isinstance(a, dict)
+        ]
+        effective_q = (req.question or "").strip() or (
+            "Research and analyze the attached files." if att_names else ""
+        )
+        if not effective_q:
+            raise HTTPException(status_code=400, detail="Research topic or attachment is required.")
+
+        vault_locked = _is_vault_locked(cfg.index_dir)
+        doc_names: list[str] = []
+        has_tables = False
+        effective_history = list(req.history or [])
+
+        store = _LockedNullStore() if vault_locked else rt.open_store(cfg, cfg.active_workspace)
+        chat_store = rt.open_chat_store(cfg) if not vault_locked else None
+        try:
+            if not effective_history and chat_store is not None and req.thread_id:
+                existing = chat_store.get_thread(req.thread_id)
+                if existing:
+                    effective_history = [
+                        {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+                        for m in (existing.get("messages") or [])[-24:]
+                        if m.get("role") in {"user", "assistant"} and str(m.get("content") or "").strip()
+                    ]
+            if not vault_locked:
+                empty_scope = req.doc_ids is not None and not any(str(d).strip() for d in req.doc_ids)
+                if not empty_scope:
+                    allowed_ids = (
+                        {str(d).strip() for d in req.doc_ids if str(d).strip()}
+                        if req.doc_ids is not None
+                        else None
+                    )
+                    allowed_paths: set[str] = set()
+                    for doc in store.list_documents():
+                        if allowed_ids is None or doc.get("doc_id") in allowed_ids:
+                            fname = str(doc.get("filename") or "").strip()
+                            if fname:
+                                doc_names.append(fname)
+                            fpath = str(doc.get("path") or doc.get("filepath") or "")
+                            if fpath:
+                                allowed_paths.add(fpath)
+                    all_tbls = list_workspace_tables(store)
+                    has_tables = bool(
+                        [t for t in all_tbls if str(t.get("filepath") or "") in allowed_paths]
+                        if allowed_ids is not None
+                        else all_tbls
+                    )
+
+            agent = rt.create_agent(cfg, store)
+            plan = generate_research_plan(
+                agent,
+                effective_q,
+                history=effective_history,
+                depth=req.depth,
+                uses_web=bool(cfg.enable_web_search),
+                doc_names=doc_names,
+                attached_names=att_names,
+                has_tables=has_tables,
+            )
+            return {
+                "ok": True,
+                "plan": plan.to_dict(),
+                "web_locked": bool(web_locked),
+                "vault_locked": bool(vault_locked),
+            }
+        except _PROVIDER_EXC as exc:
+            low_msg = str(exc).lower()
+            code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+            raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
+        finally:
+            if chat_store is not None:
                 chat_store.close()
-                store.close()
+            store.close()
+            close_fn = getattr(agent.provider, "close", None) if "agent" in locals() else None
+            if callable(close_fn):
+                close_fn()
+
+    def _compact_research_meta(
+        topic: str,
+        plan_obj: dict[str, Any],
+        raw_findings: list[dict[str, Any]],
+        raw_followups: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        compact_findings: list[dict[str, Any]] = []
+        for f in raw_findings or []:
+            if not isinstance(f, dict):
+                continue
+            w_list: list[dict[str, Any]] = []
+            for w in (f.get("web_hits") or [])[:6]:
+                if not isinstance(w, dict):
+                    continue
+                item: dict[str, Any] = {
+                    "title": str(w.get("title") or "")[:240],
+                    "url": str(w.get("url") or ""),
+                    "domain": str(w.get("domain") or "")[:120],
+                    "snippet": str(w.get("snippet") or "")[:400],
+                    "excerpt": str(w.get("excerpt") or "")[:1600],
+                }
+                if w.get("published_at"):
+                    item["published_at"] = str(w["published_at"])[:20]
+                if w.get("rerank_score") is not None:
+                    try:
+                        item["rerank_score"] = round(float(w["rerank_score"]), 4)
+                    except (TypeError, ValueError):
+                        pass
+                w_list.append(item)
+
+            d_list: list[dict[str, Any]] = []
+            for d in (f.get("doc_hits") or [])[:6]:
+                if not isinstance(d, dict):
+                    continue
+                d_item = {
+                    "doc_id": str(d.get("doc_id") or ""),
+                    "filename": str(d.get("filename") or ""),
+                    "page": d.get("page", 1),
+                    "section": str(d.get("section") or "")[:200],
+                    "chunk_index": d.get("chunk_index", 0),
+                    "text": str(d.get("text") or d.get("preview") or "")[:1200],
+                    "contextual_text": str(d.get("contextual_text") or "")[:1200],
+                }
+                if d.get("rerank_score") is not None:
+                    try:
+                        d_item["rerank_score"] = round(float(d["rerank_score"]), 4)
+                    except (TypeError, ValueError):
+                        pass
+                d_list.append(d_item)
+
+            compact_findings.append(
+                {
+                    "sub_id": str(f.get("sub_id") or ""),
+                    "question": str(f.get("question") or ""),
+                    "source_type": str(f.get("source_type") or "web"),
+                    "summary_text": str(f.get("summary_text") or "")[:2600],
+                    "web_hits": w_list,
+                    "doc_hits": d_list,
+                    "count": int(f.get("count") or (len(w_list) + len(d_list))),
+                }
+            )
+        return {
+            "topic": str(topic or "")[:500],
+            "plan": plan_obj if isinstance(plan_obj, dict) else {},
+            "findings": compact_findings,
+            "followups": [dict(x) for x in (raw_followups or [])[:4] if isinstance(x, dict)],
+        }
+
+    @app.post("/api/research/{run_id}/cancel")
+    def research_cancel_endpoint(run_id: str) -> dict[str, Any]:
+        cancelled = cancel_research_run(run_id)
+        return {"ok": True, "run_id": run_id, "cancelled": bool(cancelled)}
+
+    @app.post("/api/research/stream")
+    def research_stream_endpoint(req: ResearchStreamRequest) -> StreamingResponse:
+        cfg = rt.load_config(
+            active_workspace=_normalize_ws_or_400(req.workspace),
+            provider=req.provider,
+            llm_model=req.model,
+            think=req.think,
+        )
+        policy = get_active_policy_overrides(cfg)
+        web_locked = "enable_web_search" in set(policy.get("locked_settings", {}).keys())
+        if req.web_search is not None and not web_locked:
+            cfg.enable_web_search = bool(req.web_search)
+        allowed_models = policy["allowed_models"]
+        requested_model = (req.model or "").strip()
+        if allowed_models and (
+            (requested_model and requested_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = requested_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
+
+        run_id = (req.run_id or "").strip() or uuid.uuid4().hex[:12]
+        cancel_event = register_research_run(run_id)
+
+        def event_generator() -> Any:
+            llm_provider = None
+            agent = None
+            try:
+                llm_provider = rt.create_provider(cfg)
+                vision_ok = False
+                if any(
+                    str(a.get("kind") or "").lower() == "image"
+                    for a in (req.attachments or [])
+                    if isinstance(a, dict)
+                ):
+                    try:
+                        vision_ok = bool(llm_provider.get_capabilities(cfg.llm_model).vision)
+                    except Exception:
+                        vision_ok = False
+                att_ctx, att_images, att_names = _format_chat_attachments(
+                    req.attachments, vision_supported=vision_ok
+                )
+                effective_q = (req.question or "").strip() or (
+                    "Please analyze the attached file(s)." if (att_ctx or att_images) else ""
+                )
+                if not effective_q:
+                    yield _sse_frame("error", {"detail": "Research topic or attachment is required."})
+                    return
+                stored_q = (
+                    effective_q
+                    if not att_names
+                    else f"{effective_q}\n\n[Attached: {', '.join(att_names)}]"
+                )
+
+                plan_raw = dict(req.plan or {})
+                plan_raw.setdefault("depth", req.depth)
+                if web_locked or not cfg.enable_web_search:
+                    plan_raw["uses_web"] = False
+                if att_names and not plan_raw.get("attached_names"):
+                    plan_raw["attached_names"] = att_names
+                plan = ResearchPlan.from_dict(plan_raw, fallback_topic=effective_q)
+
+                vault_locked = _is_vault_locked(cfg.index_dir)
+                if vault_locked:
+                    if not cfg.enable_web_search:
+                        yield _sse_frame("token", {"text": _VAULT_LOCKED_DOC_REPLY})
+                        yield _sse_frame(
+                            "done",
+                            {
+                                "thread_id": req.thread_id or "",
+                                "msg_id": "",
+                                "run_id": run_id,
+                                "answer": _VAULT_LOCKED_DOC_REPLY,
+                                "thinking": "",
+                                "mode": "vault_locked",
+                                "provider": cfg.provider,
+                                "model": cfg.llm_model,
+                                "workspace": cfg.active_workspace,
+                                "tool_calls": [],
+                                "top_rerank_score": 0.0,
+                                "latency_s": 0.0,
+                                "citation_verification": None,
+                                "trust_calibration": None,
+                                "progress_steps": [],
+                                "web_sources": [],
+                            },
+                        )
+                        return
+                    plan.uses_local_docs = False
+                    for sq in plan.sub_questions:
+                        if sq.source_type in {"local", "data"}:
+                            sq.source_type = "web"
+
+                store = _LockedNullStore() if vault_locked else rt.open_store(cfg, cfg.active_workspace)
+                chat_store = None if vault_locked else rt.open_chat_store(cfg)
+                mem_store = None if vault_locked else rt.open_memory_store(cfg)
+                try:
+                    thread_id = req.thread_id or ""
+                    existing_thread = chat_store.get_thread(thread_id) if (chat_store is not None and thread_id) else None
+                    effective_history = list(req.history or [])
+                    if not effective_history and existing_thread:
+                        effective_history = [
+                            {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+                            for m in (existing_thread.get("messages") or [])[-24:]
+                            if m.get("role") in {"user", "assistant"} and str(m.get("content") or "").strip()
+                        ]
+                    if chat_store is not None:
+                        if not thread_id or not existing_thread:
+                            thread_id = chat_store.create_thread(
+                                workspace=cfg.active_workspace, model=cfg.llm_model
+                            )["thread_id"]
+                        last_saved = (existing_thread.get("messages") or [])[-1] if (existing_thread and existing_thread.get("messages")) else None
+                        skip_user_save = bool(
+                            req.findings
+                            and last_saved
+                            and last_saved.get("role") == "user"
+                            and last_saved.get("content") == stored_q
+                        )
+                        if not skip_user_save:
+                            chat_store.add_message(thread_id, "user", stored_q)
+                        yield _sse_frame("thread", {"thread_id": thread_id})
+
+                    agent = rt.create_agent(cfg, store, memory_store=mem_store)
+                    for ev in run_research_stream(
+                        agent,
+                        effective_q,
+                        plan,
+                        history=effective_history,
+                        attachment_context=att_ctx,
+                        images=att_images,
+                        doc_ids=[] if vault_locked else req.doc_ids,
+                        cancel_event=cancel_event,
+                        run_id=run_id,
+                        prefilled_findings=req.findings,
+                        custom_instruction=req.custom_instruction,
+                    ):
+                        ev_type = ev["type"]
+                        if ev_type == "done":
+                            res = ev["result"]
+                            sources = serialize_sources(res.retrieved_chunks)
+                            cite_check = (
+                                verify_citations(
+                                    res.answer, sources, reranker=rt.get_reranker(cfg)
+                                )
+                                if sources
+                                else None
+                            )
+                            trust_cal = (
+                                calibrate_trust_score(
+                                    sources,
+                                    cite_check,
+                                    logprobs=getattr(res, "logprobs", None),
+                                    min_rerank_score=cfg.min_rerank_score,
+                                )
+                                if sources
+                                else None
+                            )
+                            done_findings = list(ev.get("findings") or [])
+                            done_plan = ev.get("plan") or plan.to_dict()
+                            done_followups = list(ev.get("followups") or [])
+                            saved_msg_id = ""
+                            if chat_store is not None:
+                                saved_msg = chat_store.add_message(
+                                    thread_id,
+                                    "assistant",
+                                    res.answer,
+                                    thinking=res.thinking,
+                                    mode="research",
+                                    provider=res.provider,
+                                    model=cfg.llm_model,
+                                    tool_calls=[],
+                                    sources=sources,
+                                    web_sources=list(getattr(res, "web_sources", None) or []),
+                                    research_meta=_compact_research_meta(
+                                        req.question, done_plan, done_findings, done_followups
+                                    ),
+                                    top_rerank_score=res.top_rerank_score,
+                                    latency_s=res.latency_s,
+                                )
+                                saved_msg_id = saved_msg["msg_id"]
+                            yield _sse_frame(
+                                "done",
+                                {
+                                    "thread_id": thread_id,
+                                    "msg_id": saved_msg_id,
+                                    "run_id": run_id,
+                                    "answer": res.answer,
+                                    "thinking": res.thinking,
+                                    "mode": "research",
+                                    "provider": res.provider,
+                                    "model": cfg.llm_model,
+                                    "workspace": cfg.active_workspace,
+                                    "tool_calls": [],
+                                    "top_rerank_score": round(res.top_rerank_score, 4),
+                                    "latency_s": round(res.latency_s, 3),
+                                    "citation_verification": cite_check,
+                                    "trust_calibration": trust_cal,
+                                    "progress_steps": list(getattr(res, "progress_steps", None) or []),
+                                    "auto_scoped": False,
+                                    "auto_attributed_count": int(getattr(res, "auto_attributed_count", 0)),
+                                    "web_sources": list(getattr(res, "web_sources", None) or []),
+                                    "findings": list(ev.get("findings") or []),
+                                    "plan": ev.get("plan") or plan.to_dict(),
+                                    "followups": list(ev.get("followups") or []),
+                                },
+                            )
+                            if not vault_locked:
+                                _record_audit(
+                                    "research",
+                                    workspace=cfg.active_workspace,
+                                    details={
+                                        "thread_id": thread_id,
+                                        "run_id": run_id,
+                                        "model": cfg.llm_model,
+                                        "depth": plan.depth,
+                                        "source_count": len(sources),
+                                        "web_source_count": len(getattr(res, "web_sources", None) or []),
+                                    },
+                                )
+                        elif ev_type == "stopped":
+                            partial_ans = str(ev.get("answer") or "")
+                            partial_sources = list(ev.get("sources") or [])
+                            partial_web = list(ev.get("web_sources") or [])
+                            saved_id = ""
+                            if partial_ans.strip() and chat_store is not None:
+                                stop_findings = list(ev.get("findings") or [])
+                                saved_msg = chat_store.add_message(
+                                    thread_id,
+                                    "assistant",
+                                    partial_ans,
+                                    thinking=str(ev.get("thinking") or ""),
+                                    mode="research_stopped",
+                                    provider=llm_provider.name,
+                                    model=cfg.llm_model,
+                                    tool_calls=[],
+                                    sources=partial_sources,
+                                    web_sources=partial_web,
+                                    research_meta=_compact_research_meta(
+                                        req.question, plan.to_dict(), stop_findings, []
+                                    ),
+                                    latency_s=float(ev.get("latency_s") or 0.0),
+                                )
+                                saved_id = saved_msg["msg_id"]
+                            yield _sse_frame(
+                                "stopped",
+                                {
+                                    "thread_id": thread_id,
+                                    "msg_id": saved_id,
+                                    "run_id": run_id,
+                                    "answer": partial_ans,
+                                    "thinking": str(ev.get("thinking") or ""),
+                                    "findings": list(ev.get("findings") or []),
+                                    "sources": partial_sources,
+                                    "web_sources": partial_web,
+                                    "progress_steps": list(ev.get("progress_steps") or []),
+                                    "latency_s": float(ev.get("latency_s") or 0.0),
+                                    "plan": plan.to_dict(),
+                                },
+                            )
+                        else:
+                            yield _sse_frame(
+                                ev_type, {k: v for k, v in ev.items() if k != "type"}
+                            )
+                except EmbeddingMismatchError as exc:
+                    yield _sse_frame("error", {"detail": str(exc)})
+                except Exception as exc:
+                    yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
+                finally:
+                    agent_close = getattr(getattr(agent, "provider", None), "close", None)
+                    if callable(agent_close):
+                        agent_close()
+                    if mem_store is not None:
+                        mem_store.close()
+                    if chat_store is not None:
+                        chat_store.close()
+                    store.close()
+            finally:
+                clear_research_run(run_id)
+                close_fn = getattr(llm_provider, "close", None) if llm_provider is not None else None
+                if callable(close_fn):
+                    close_fn()
 
         return StreamingResponse(
             event_generator(),
@@ -2627,6 +3494,7 @@ def create_app(
                 detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
             )
         store = rt.open_store(cfg, cfg.active_workspace)
+        prov = rt.create_provider(cfg)
         try:
             if store.total_chunks() == 0:
                 raise HTTPException(
@@ -2637,11 +3505,12 @@ def create_app(
                 store=store,
                 embedder=rt.create_embedder(cfg),
                 reranker=rt.get_reranker(cfg),
-                provider=rt.create_provider(cfg),
+                provider=prov,
                 config=cfg,
                 fields=req.fields,
                 instructions=req.instructions,
                 doc_ids=req.doc_ids,
+                max_docs=None,
             )
             _record_audit(
                 "extract",
@@ -2649,13 +3518,18 @@ def create_app(
                 details={"fields": req.fields, "extracted_docs": out.get("extracted_docs", 0)},
             )
             return out
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except _PROVIDER_EXC as exc:
+            low_msg = str(exc).lower()
+            code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+            raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
         finally:
+            close_fn = getattr(prov, "close", None)
+            if callable(close_fn):
+                close_fn()
             store.close()
 
     # ---- EU AI Act Article 50 Compliance Output Path Map ----
@@ -2736,7 +3610,7 @@ def create_app(
             for s in (req.sources or [])
             if isinstance(s, dict)
         )
-        verifier = NeuralSpanVerifier(model_id=req.model)
+        verifier = get_neural_span_verifier(req.model)
         return verifier.verify_spans(
             context,
             req.answer,
@@ -2790,6 +3664,17 @@ def create_app(
             rag_mode=req.rag_mode,
             think=req.think,
         )
+        allowed_models = get_active_policy_overrides(cfg).get("allowed_models") or []
+        req_model = (req.model or "").strip()
+        if allowed_models and (
+            (req_model and req_model not in allowed_models)
+            or cfg.llm_model not in allowed_models
+        ):
+            bad_model = req_model or cfg.llm_model
+            raise HTTPException(
+                status_code=403,
+                detail=f"Model '{bad_model}' is not permitted by IT policy allowed_models.",
+            )
         eval_path: Path | None = None
         parsed_file: Any = None
         if req.questions is None:
@@ -2811,7 +3696,13 @@ def create_app(
                 raise HTTPException(
                     status_code=404, detail=f"Evaluation file not found: {eval_path}"
                 )
-            parsed_file = json.loads(eval_path.read_text(encoding="utf-8"))
+            try:
+                parsed_file = json.loads(eval_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid evaluation JSON file '{eval_path.name}': {exc}",
+                ) from exc
             if (
                 isinstance(parsed_file, dict)
                 and isinstance(parsed_file.get("documents"), list)
@@ -2824,10 +3715,17 @@ def create_app(
                         cfg=cfg,
                         compare_baseline=req.compare_baseline,
                     )
+                except EmbeddingMismatchError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except _PROVIDER_EXC as exc:
+                    low_msg = str(exc).lower()
+                    code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+                    raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
 
         store = rt.open_store(cfg, cfg.active_workspace)
+        agent = None
         try:
             if store.total_chunks() == 0:
                 raise HTTPException(
@@ -2846,7 +3744,14 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except _PROVIDER_EXC as exc:
+            low_msg = str(exc).lower()
+            code = 503 if ("connect" in low_msg or "unavailable" in low_msg) else 502
+            raise HTTPException(status_code=code, detail=str(exc) or "Provider error.") from exc
         finally:
+            agent_close = getattr(getattr(agent, "provider", None), "close", None)
+            if callable(agent_close):
+                agent_close()
             store.close()
 
     @app.get("/api/eval/pillars")
@@ -2996,6 +3901,12 @@ def create_app(
     @app.post("/api/license")
     def set_license(req: LicenseActivateRequest) -> dict[str, Any]:
         cfg = rt.load_config()
+        policy = get_active_policy_overrides(cfg)
+        if "license_key" in set(policy.get("locked_settings", {}).keys()):
+            raise HTTPException(
+                status_code=403,
+                detail="license_key is locked by IT policy.",
+            )
         raw_key = req.license_key.strip()
         status_info = verify_license_key(raw_key)
         if raw_key and not status_info["valid"]:

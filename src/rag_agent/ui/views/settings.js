@@ -348,113 +348,109 @@ export function registerSettingsView() {
           </div>
         </header>
 
-        <div class="card">
-          <div class="row-between mb-sm">
-            <h3>Experience Mode</h3>
-            <span class="muted small">Starts in General Mode for everyone · switch anytime</span>
-          </div>
-          <div class="mode-choice-grid">
-            <button type="button" class="mode-choice-card" data-ui-mode="general">
-              <div class="mode-choice-head">
-                <strong>General Mode (Default)</strong>
-                <span class="badge mode-choice-badge">ACTIVE</span>
-              </div>
-              <span class="small muted">Simple navigation, hardware-safe one-click presets, and essential toggles without technical clutter.</span>
-            </button>
-            <button type="button" class="mode-choice-card" data-ui-mode="developer">
-              <div class="mode-choice-head">
-                <strong>Developer Mode</strong>
-                <span class="badge mode-choice-badge">Select</span>
-              </div>
-              <span class="small muted">Full manual control of context length, chunking, ONNX models, Retrieval Debugger, Benchmarks, Fine-Tuning &amp; Admin tools.</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="general-only">
-          <div class="card mt-md">
+        <div class="view-narrow">
+          <div class="card">
             <div class="row-between mb-sm">
-              <h3>Your Computer &amp; AI Status</h3>
-              <div class="row-gap">
-                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-gen-enable-kv">Optimize GPU Memory (Recommended)</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-gen-hf-models">HF Models</button>
-                <button type="button" class="btn btn-primary btn-sm" id="btn-gen-reconnect">Reconnect</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-gen-test-conn">Check Connection</button>
+              <h3>Experience Mode</h3>
+              <span class="muted small">Switch anytime</span>
+            </div>
+            <div class="mode-choice-grid">
+              <button type="button" class="mode-choice-card" data-ui-mode="general">
+                <div class="mode-choice-head">
+                  <strong>General Mode (Default)</strong>
+                  <span class="badge mode-choice-badge">ACTIVE</span>
+                </div>
+                <span class="small muted">Clean workspace with safe presets.</span>
+              </button>
+              <button type="button" class="mode-choice-card" data-ui-mode="developer">
+                <div class="mode-choice-head">
+                  <strong>Developer Mode</strong>
+                  <span class="badge mode-choice-badge">Select</span>
+                </div>
+                <span class="small muted">Full parameters, debugger, benchmarks &amp; tuning.</span>
+              </button>
+            </div>
+
+            <div class="general-only">
+              <div class="card-divider"></div>
+              <div class="row-between mb-sm wrap">
+                <h3>System &amp; Presets</h3>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-primary btn-sm hidden" id="btn-gen-enable-kv">Optimize GPU Memory</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-hf-models">AI Models</button>
+                  <button type="button" class="btn btn-primary btn-xs" id="btn-gen-reconnect">Reconnect</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-test-conn">Test</button>
+                </div>
+              </div>
+              <div id="gen-hw-summary" class="hw-grid">Checking hardware...</div>
+              <div class="muted small mt-sm" id="gen-conn-status"></div>
+
+              <div class="preset-grid mt-sm">
+                <button type="button" class="preset-card" data-preset="balanced">
+                  <div class="preset-head">
+                    <strong>Balanced</strong>
+                    <span class="badge preset-active-badge">Apply</span>
+                  </div>
+                  <span class="small muted">Everyday speed &amp; accuracy with OCR.</span>
+                </button>
+                <button type="button" class="preset-card" data-preset="fast">
+                  <div class="preset-head">
+                    <strong>Fast &amp; Lightweight</strong>
+                    <span class="badge preset-active-badge">Apply</span>
+                  </div>
+                  <span class="small muted">Low memory usage for laptops.</span>
+                </button>
+                <button type="button" class="preset-card" data-preset="research">
+                  <div class="preset-head">
+                    <strong>Deep Research</strong>
+                    <span class="badge preset-active-badge">Apply</span>
+                  </div>
+                  <span class="small muted">Maximum citation depth &amp; reasoning.</span>
+                </button>
               </div>
             </div>
-            <div id="gen-hw-summary" class="hw-grid">Checking your hardware...</div>
-            <div class="muted small mt-sm" id="gen-conn-status"></div>
           </div>
 
-          <div class="card mt-md">
-            <div class="row-between mb-sm">
-              <h3>Performance Preset</h3>
-              <span class="muted small">Pre-tuned settings — switch to Developer Mode to customize raw values</span>
+          <div class="general-only">
+            <div class="card mt-md">
+              <h3>Preferences</h3>
+              <div class="form-grid">
+                <label>AI Model
+                  <select id="gen-llm-model"></select>
+                </label>
+                <label>Document Focus
+                  <select id="gen-active-template"></select>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Read Scanned PDFs (OCR)</span>
+                    <span class="toggle-desc">Extract text from scans &amp; images</span>
+                  </span>
+                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_ocr"><span class="toggle-slider"></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Deep Reasoning (Thinking)</span>
+                    <span class="toggle-desc">Step-by-step model reasoning</span>
+                  </span>
+                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="think"><span class="toggle-slider"></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Math &amp; Table Calculations</span>
+                    <span class="toggle-desc">Exact isolated Python calculations</span>
+                  </span>
+                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_python_tool"><span class="toggle-slider"></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">Web Search Fallback</span>
+                    <span class="toggle-desc">Search online only when toggled</span>
+                  </span>
+                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_web_search"><span class="toggle-slider"></span></span>
+                </label>
+              </div>
             </div>
-            <div class="preset-grid">
-              <button type="button" class="preset-card" data-preset="balanced">
-                <div class="preset-head">
-                  <strong>Balanced</strong>
-                  <span class="badge preset-active-badge">Apply</span>
-                </div>
-                <span class="small muted">Best everyday mix of speed and accuracy. Reads scanned PDFs, runs CPU embeddings, and automatically picks hardware-safe context.</span>
-              </button>
-              <button type="button" class="preset-card" data-preset="fast">
-                <div class="preset-head">
-                  <strong>Fast &amp; Lightweight</strong>
-                  <span class="badge preset-active-badge">Apply</span>
-                </div>
-                <span class="small muted">Quick answers on laptops or smaller GPUs with minimal memory usage and lighter retrieval steps.</span>
-              </button>
-              <button type="button" class="preset-card" data-preset="research">
-                <div class="preset-head">
-                  <strong>Deep Research</strong>
-                  <span class="badge preset-active-badge">Apply</span>
-                </div>
-                <span class="small muted">Maximum citation accuracy for dense PDFs using Late Chunking, Jina-Turbo reranking, OCR, and multi-step reasoning.</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="card mt-md">
-            <h3>Everyday Preferences</h3>
-            <div class="form-grid">
-              <label>AI Model
-                <select id="gen-llm-model"></select>
-              </label>
-              <label>Document Focus (Domain Pack)
-                <select id="gen-active-template"></select>
-              </label>
-              <label class="toggle-row">
-                <span class="toggle-copy">
-                  <span class="toggle-title">Read Scanned PDFs (OCR)</span>
-                  <span class="toggle-desc">Automatically extract text from scans &amp; image PDFs</span>
-                </span>
-                <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_ocr"><span class="toggle-slider"></span></span>
-              </label>
-              <label class="toggle-row">
-                <span class="toggle-copy">
-                  <span class="toggle-title">Deep Reasoning (Thinking)</span>
-                  <span class="toggle-desc">Show step-by-step reasoning when supported by your model</span>
-                </span>
-                <span class="toggle-switch"><input type="checkbox" data-gen-toggle="think"><span class="toggle-slider"></span></span>
-              </label>
-              <label class="toggle-row">
-                <span class="toggle-copy">
-                  <span class="toggle-title">Math &amp; Table Calculations</span>
-                  <span class="toggle-desc">Run isolated calculations for accurate numbers &amp; summaries</span>
-                </span>
-                <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_python_tool"><span class="toggle-slider"></span></span>
-              </label>
-              <label class="toggle-row">
-                <span class="toggle-copy">
-                  <span class="toggle-title">Web Search Fallback</span>
-                  <span class="toggle-desc">Look up online facts only when your local files lack the answer</span>
-                </span>
-                <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_web_search"><span class="toggle-slider"></span></span>
-              </label>
-            </div>
-            <p class="muted small mt-sm">Raw engine parameters (context size, temperature, chunk size, custom API endpoints, and ONNX devices) stay safely locked to your selected preset in General Mode. Switch to Developer Mode above to edit them manually.</p>
           </div>
         </div>
 
@@ -660,8 +656,7 @@ export function registerSettingsView() {
         const tmpl = _templatesList.find((x) => x.id === tid);
         if (tmpl?.locked) {
           e.target.value = _activeTemplateId;
-          showToast(`${tmpl.name} requires an active Nullis Pro license.`, "err");
-          navigate("pro-hub");
+          showToast(`${tmpl.name} is locked in the current configuration.`, "err");
           return;
         }
         try {

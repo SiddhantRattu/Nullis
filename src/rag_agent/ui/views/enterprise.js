@@ -223,11 +223,11 @@ export function registerEnterpriseView() {
           : lic.label || "Community (Apache-2.0)";
         badge.className = `badge ${lic.valid ? "badge-ok" : "badge-err"}`;
         $("license-org").textContent = proInstalled
-          ? `${lic.org || "Open Source Community"} · Seats: ${lic.seats || 1}${lic.expires ? ` · Expires ${lic.expires}` : ""}`
-          : "Community Core (Apache-2.0) · Install Nullis Pro for commercial license activation";
+          ? `${lic.org || "Open Source Edition"} · Seats: ${lic.seats || 1}${lic.expires ? ` · Expires ${lic.expires}` : ""}`
+          : "Open-Source Edition (Apache-2.0) · 100% Free & Local";
         $("license-features").textContent = (lic.features || []).join(" · ");
-        $("btn-export-audit-csv").title = proInstalled ? "" : "Requires Nullis Pro license";
-        $("btn-export-audit-json").title = proInstalled ? "" : "Requires Nullis Pro license";
+        $("btn-export-audit-csv").title = proInstalled ? "" : "Export audit log (CSV)";
+        $("btn-export-audit-json").title = proInstalled ? "" : "Export audit log (JSON)";
       };
 
       const loadAudit = async () => {
@@ -378,7 +378,7 @@ export function registerEnterpriseView() {
         try {
           const resp = await fetch(`/api/audit/export?format=${fmt}`);
           if (!resp.ok) {
-            let msg = `Audit export requires Nullis Pro (${resp.status})`;
+            let msg = `Audit export unavailable (${resp.status})`;
             try {
               const errJson = await resp.json();
               if (errJson && errJson.detail) msg = errJson.detail;

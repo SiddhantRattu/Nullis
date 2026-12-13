@@ -431,6 +431,7 @@ def run_desktop_app(
                         width=1320,
                         height=860,
                         min_size=(960, 640),
+                        text_select=True,
                     )
                     window_ref["window"] = win
 

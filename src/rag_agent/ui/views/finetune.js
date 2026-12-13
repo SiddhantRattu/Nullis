@@ -84,17 +84,19 @@ export function registerFinetuneView() {
 
         <div class="card">
           <h3>Recent Feedback &amp; Corrections</h3>
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Workspace</th>
-                <th>Question</th>
-                <th>Rating</th>
-                <th>Corrected</th>
-              </tr>
-            </thead>
-            <tbody id="ft-feedback-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Workspace</th>
+                  <th>Question</th>
+                  <th>Rating</th>
+                  <th>Corrected</th>
+                </tr>
+              </thead>
+              <tbody id="ft-feedback-body"></tbody>
+            </table>
+          </div>
         </div>
       `;
 

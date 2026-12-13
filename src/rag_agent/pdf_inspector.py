@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,27 @@ def _filter_normalized_boxes(
     return matched or list(fallback_boxes[:6])
 
 
+_RAPIDOCR_LOCK = threading.Lock()
+_RAPIDOCR_ENGINE: Any | None = None
+
+
+def get_rapidocr_engine() -> Any | None:
+    """Return a cached thread-safe RapidOCR instance, or None if unavailable."""
+    global _RAPIDOCR_ENGINE
+    with _RAPIDOCR_LOCK:
+        if _RAPIDOCR_ENGINE is not None:
+            return _RAPIDOCR_ENGINE
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+        except Exception:
+            return None
+        try:
+            _RAPIDOCR_ENGINE = RapidOCR()
+        except Exception:
+            return None
+        return _RAPIDOCR_ENGINE
+
+
 def _ocr_fallback_rects(
     page: pymupdf.Page,
     phrases: list[str],
@@ -81,13 +103,12 @@ def _ocr_fallback_rects(
     dpi: int,
 ) -> list[pymupdf.Rect]:
     """Run CPU RapidOCR on scanned pages when no embedded text layer or stored boxes exist."""
-    try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    except Exception:
+    ocr_engine = get_rapidocr_engine()
+    if ocr_engine is None:
         return []
     try:
         pix = page.get_pixmap(dpi=dpi, alpha=False)
-        res, _ = RapidOCR()(pix.tobytes("png"))
+        res, _ = ocr_engine(pix.tobytes("png"))
     except Exception:
         return []
     if not res:

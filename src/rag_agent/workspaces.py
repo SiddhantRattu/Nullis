@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,10 @@ class WorkspaceManager:
         if legacy_db.exists() and not default_db.exists():
             default_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(legacy_db), str(default_db))
+            for suffix in ("-wal", "-shm"):
+                sidecar = self.index_dir / f"store.db{suffix}"
+                if sidecar.exists():
+                    shutil.move(str(sidecar), str(default_dir / f"store.db{suffix}"))
             legacy_emb = self.index_dir / "embeddings.npy"
             if legacy_emb.exists():
                 shutil.move(str(legacy_emb), str(default_dir / "embeddings.npy"))
@@ -57,7 +62,14 @@ class WorkspaceManager:
         ws_dir = self.workspace_path(name)
         if not ws_dir.exists():
             return False
-        shutil.rmtree(ws_dir)
+        for attempt in range(3):
+            try:
+                shutil.rmtree(ws_dir)
+                return True
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.08)
         return True
 
     def list_workspaces(self) -> list[dict[str, Any]]:

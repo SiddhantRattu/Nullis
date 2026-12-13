@@ -414,6 +414,134 @@ class Phase17AttachmentsAndBugfixesTests(unittest.TestCase):
         finally:
             bad_logger.removeHandler(handler)
 
+    def test_v022_perfection_backend_bounds_ingestion_headers_and_ui_checks(self) -> None:
+        from rag_agent.ingestion import SUPPORTED_EXTENSIONS, sync_paths
+        from rag_agent.settings import update_user_settings
+        from rag_agent.workspaces import WorkspaceManager
+
+        # 1) Settings coercion & bounds enforcement + corrupt active_workspace fallback
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            cfg_file = root / "config.json"
+            idx_dir = root / "index"
+            cfg_file.write_text(json.dumps({"active_workspace": "../bad!!"}), encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {
+                    "RAG_CONFIG_FILE": str(cfg_file),
+                    "RAG_INDEX_DIR": str(idx_dir),
+                    "RAG_LOGS_DIR": str(root / "logs"),
+                },
+                clear=False,
+            ):
+                loaded_cfg = RagConfig.load(config_file=cfg_file)
+                self.assertEqual(loaded_cfg.active_workspace, "default")
+
+                with self.assertRaises(ValueError):
+                    update_user_settings({"num_ctx": 9999999}, path=cfg_file)
+                with self.assertRaises(ValueError):
+                    update_user_settings({"temperature": -5.0}, path=cfg_file)
+                with self.assertRaises(ValueError):
+                    update_user_settings(
+                        {"chunk_size_chars": 500, "chunk_overlap_chars": 900},
+                        path=cfg_file,
+                    )
+                with self.assertRaises(ValueError):
+                    update_user_settings({"final_top_k": 500}, path=cfg_file)
+                _, updated = update_user_settings(
+                    {
+                        "num_ctx": 16384,
+                        "temperature": 0.2,
+                        "chunk_size_chars": 1000,
+                        "chunk_overlap_chars": 150,
+                        "final_top_k": 8,
+                    },
+                    path=cfg_file,
+                )
+                self.assertEqual(updated["num_ctx"], 16384)
+                self.assertEqual(updated["temperature"], 0.2)
+                self.assertEqual(updated["chunk_overlap_chars"], 150)
+                self.assertEqual(updated["final_top_k"], 8)
+
+            # 2) Ingestion: .xlsm supported, Office lock files ignored, partial failures recorded
+            self.assertIn(".xlsm", SUPPORTED_EXTENSIONS)
+            docs_dir = root / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            lock_doc = docs_dir / "~$locked.txt"
+            lock_doc.write_text("temp lock file", encoding="utf-8")
+            good_doc = docs_dir / "valid_note.txt"
+            good_doc.write_text("Nullis offline local RAG works reliably.", encoding="utf-8")
+            bad_pdf = docs_dir / "corrupt.pdf"
+            bad_pdf.write_bytes(b"not a valid pdf")
+
+            ws_dir = WorkspaceManager(idx_dir).create_workspace("default")
+            store = HybridStore(ws_dir)
+            try:
+                cfg_sync = RagConfig.load(config_file=cfg_file)
+                res = sync_paths([lock_doc, good_doc, bad_pdf], store, FakeEmbedder(), cfg_sync)
+                self.assertEqual(res.indexed, 1)
+                self.assertEqual(len(res.failed), 1)
+                self.assertEqual(res.failed[0]["filename"], bad_pdf.name)
+            finally:
+                store.close()
+
+            # 3) Server headers, CORS tauri origin, delete_workspace 409, pull-model policy, eval invalid JSON
+            eval_dir = root / "eval"
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            (eval_dir / "corrupt_eval.json").write_text("{not valid json", encoding="utf-8")
+
+            rt = ServerRuntime(
+                config_path=cfg_file,
+                embedder_factory=lambda _c: FakeEmbedder(),
+                reranker_factory=lambda _c: FakeReranker(),
+                provider_factory=lambda _c: _CapturingVisionProvider(vision=False),
+            )
+            app = create_app(runtime=rt, enable_watcher=False)
+            with (
+                patch("rag_agent.server.app.resolve_bundled_eval_dir", return_value=eval_dir),
+                TestClient(app) as client,
+            ):
+                health = client.get("/api/health", headers={"Origin": "https://tauri.localhost"})
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(health.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(health.headers.get("x-frame-options"), "SAMEORIGIN")
+                self.assertEqual(health.headers.get("referrer-policy"), "no-referrer")
+                self.assertEqual(health.headers.get("access-control-allow-origin"), "https://tauri.localhost")
+
+                bad_pull = client.post("/api/onboarding/pull-model", json={"model": "   "})
+                self.assertEqual(bad_pull.status_code, 400)
+
+                bad_eval = client.post(
+                    "/api/eval/run",
+                    json={"eval_file": str(eval_dir / "corrupt_eval.json"), "workspace": "default"},
+                )
+                self.assertEqual(bad_eval.status_code, 400)
+
+                client.post("/api/workspaces", json={"name": "lockedws"})
+                with patch.object(WorkspaceManager, "delete_workspace", side_effect=PermissionError("locked")):
+                    r_409 = client.delete("/api/workspaces/lockedws")
+                    self.assertEqual(r_409.status_code, 409)
+
+        # 4) UI HTML / CSS / JS perfection assertions
+        ui_dir = ROOT / "src" / "rag_agent" / "ui"
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        app_css = (ui_dir / "app.css").read_text(encoding="utf-8")
+        chat_js = (ui_dir / "views" / "chat.js").read_text(encoding="utf-8")
+        models_js = (ui_dir / "views" / "models.js").read_text(encoding="utf-8")
+        api_js = (ui_dir / "core" / "api.js").read_text(encoding="utf-8")
+
+        self.assertIn("nullis_theme_mode", index_html)
+        self.assertIn("color-scheme: dark;", app_css)
+        self.assertIn("color-scheme: light;", app_css)
+        self.assertIn(".toast-warn", app_css)
+        self.assertIn("@media (max-width: 1180px)", app_css)
+        for forbidden_blue in ("#38bdf8", "#0284c7", "#6366f1", "#4f46e5"):
+            self.assertNotIn(forbidden_blue, app_css.lower())
+        self.assertNotIn("#3b82f6", models_js.lower())
+        self.assertIn("Best Pick for Your PC", models_js)
+        self.assertIn('id="btn-stop"', chat_js)
+        self.assertIn("nullis:vault-locked", api_js)
+
 
 if __name__ == "__main__":
     unittest.main()

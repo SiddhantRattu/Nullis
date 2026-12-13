@@ -5,6 +5,7 @@ import { registerChatView } from "./views/chat.js";
 import { registerEnterpriseView } from "./views/enterprise.js";
 import { registerExtractView } from "./views/extract.js";
 import { registerFinetuneView } from "./views/finetune.js";
+import { registerGeoView } from "./views/geo.js";
 import { registerGuideView } from "./views/guide.js";
 import { registerKnowledgeView } from "./views/knowledge.js";
 import { registerModelsView } from "./views/models.js";
@@ -74,9 +75,11 @@ function applyUiModeAndVisibility(mode) {
     if (!view) return;
     const visible = isViewVisible(view);
     btn.classList.toggle("hidden", !visible);
+    const lblText = resolveViewLabel(view);
+    btn.title = lblText;
     const lblEl = btn.querySelector(".nav-label");
     if (lblEl) {
-      lblEl.textContent = resolveViewLabel(view);
+      lblEl.textContent = lblText;
     }
   });
 
@@ -91,6 +94,17 @@ function applyUiModeAndVisibility(mode) {
   }
   if (prevMode !== norm) {
     emit("ui:mode-changed", norm);
+  }
+}
+
+function applyNullisGeoState(enabled) {
+  const prev = Boolean(appState.enableNullisGeo);
+  const next = Boolean(enabled);
+  appState.enableNullisGeo = next;
+  document.documentElement.dataset.nullisGeo = next ? "on" : "off";
+  $("brand-geo-badge")?.classList.toggle("hidden", !next);
+  if (prev !== next) {
+    emit("geo:mode-changed", next);
   }
 }
 
@@ -204,6 +218,19 @@ async function syncGlobalState() {
     if (typeof health.think === "boolean") {
       appState.think = health.think;
     }
+    if (typeof health.enable_web_search === "boolean") {
+      appState.enableWebSearch = health.enable_web_search;
+    }
+    if (typeof health.enable_nullis_geo === "boolean") {
+      applyNullisGeoState(health.enable_nullis_geo);
+    }
+    appState.webSearchLocked = Boolean(health.web_search_locked);
+    const shieldLbl = $("airgap-shield-label");
+    if (shieldLbl) {
+      shieldLbl.textContent = appState.enableWebSearch
+        ? "Web Search Ready · Local Files"
+        : "100% Local · Air-Gapped";
+    }
 
     $("vault-locked-banner")?.classList.toggle("hidden", !appState.vaultLocked);
     $("sidebar-ws").textContent = appState.workspace;
@@ -214,13 +241,15 @@ async function syncGlobalState() {
       appState.chunkCount = 0;
       updateSidebarDocsDisplay();
       let modelsErr = null;
-      const [modelsData, pluginData] = await Promise.all([
-        apiJson("/api/models").catch((e) => {
-          modelsErr = e.message || "Offline";
-          return { models: [] };
-        }),
-        apiJson("/api/plugins").catch(() => null),
+      const [modelsRes, pluginRes] = await Promise.allSettled([
+        apiJson("/api/models"),
+        apiJson("/api/plugins"),
       ]);
+      const modelsData =
+        modelsRes.status === "fulfilled"
+          ? modelsRes.value
+          : ((modelsErr = modelsRes.reason?.message || "Offline"), { models: [] });
+      const pluginData = pluginRes.status === "fulfilled" ? pluginRes.value : null;
       applyProviderStatusUi(!modelsErr, health.provider, modelsErr || "");
       appState.workspaces = [appState.workspace];
       appState.models = modelsData.models || [];
@@ -240,7 +269,7 @@ async function syncGlobalState() {
 
     let modelsErr = null;
     let wsErr = null;
-    const [wsData, modelsData, pluginData] = await Promise.all([
+    const [wsRes, modelsRes, pluginRes] = await Promise.allSettled([
       apiJson("/api/workspaces").catch((err) => {
         wsErr = err;
         return null;
@@ -251,6 +280,10 @@ async function syncGlobalState() {
       }),
       apiJson("/api/plugins").catch(() => null),
     ]);
+    const wsData = wsRes.status === "fulfilled" ? wsRes.value : null;
+    const modelsData =
+      modelsRes.status === "fulfilled" ? modelsRes.value : { models: [] };
+    const pluginData = pluginRes.status === "fulfilled" ? pluginRes.value : null;
     applyProviderStatusUi(!modelsErr, health.provider, modelsErr || "");
     if (wsData && Array.isArray(wsData.workspaces)) {
       const wsSet = new Set(wsData.workspaces.map((w) => w.name));
@@ -322,6 +355,11 @@ function setupCommandPalette() {
       label: "Switch to General Mode (Simple & Presets)",
       hint: appState.uiMode === "general" ? "Active" : "Mode",
       run: () => switchUiModeCmd("general"),
+    },
+    {
+      label: "Open Nullis Geo (Scientific & Geospatial)",
+      hint: appState.enableNullisGeo ? "Active" : "Off",
+      run: () => navigate("geo"),
     },
     {
       label: "Switch to Developer Mode (All Tools & Params)",
@@ -502,6 +540,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   registerExtractView();
   registerFinetuneView();
   registerEnterpriseView();
+  registerGeoView();
   registerSettingsView();
   registerBenchmarksView();
   registerGuideView();
@@ -528,6 +567,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     appState.proInstalled = Boolean(pluginMeta.pro_installed);
     appState.proActive = Boolean(pluginMeta.pro_active);
     appState.uiMode = pluginMeta.ui_mode === "developer" ? "developer" : "general";
+    if (typeof pluginMeta.enable_nullis_geo === "boolean") {
+      applyNullisGeoState(pluginMeta.enable_nullis_geo);
+    }
     appState.policy = pluginMeta.policy || {};
     for (const mod of pluginMeta.ui_modules || []) {
       const url = mod?.module_url;
@@ -599,6 +641,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     btn.dataset.view = v.id;
     const iconHtml = v.iconHtml || `<span class="nav-icon">${esc(v.icon)}</span>`;
     const label = resolveViewLabel(v);
+    btn.title = label;
     btn.innerHTML = `${iconHtml}<span class="nav-label">${esc(label)}</span>`;
     if (!isViewVisible(v)) btn.classList.add("hidden");
     btn.addEventListener("click", () => navigate(v.id));
@@ -614,6 +657,55 @@ document.addEventListener("DOMContentLoaded", async () => {
   applyUiModeAndVisibility(appState.uiMode);
 
   $("sidebar-mode-pill")?.addEventListener("click", () => navigate("settings"));
+
+  const passportDlg = $("privacy-passport-dialog");
+  const openPrivacyPassport = async () => {
+    if (!passportDlg) return;
+    const rowsEl = $("privacy-passport-rows");
+    if (rowsEl) {
+      let settingsRes = {};
+      try {
+        settingsRes = await apiJson("/api/settings");
+      } catch {
+        settingsRes = {};
+      }
+      const eff = settingsRes.effective || {};
+      const provider = appState.provider || eff.provider || "ollama";
+      const endpoint =
+        provider === "huggingface"
+          ? "127.0.0.1 (in-process llama-server)"
+          : provider === "ollama"
+            ? eff.ollama_host || "http://127.0.0.1:11434"
+            : eff.openai_base_url || "Local configured host";
+      const webSearchOn = Boolean(eff.enable_web_search);
+      const vaultStatus = appState.vaultLocked
+        ? "Sealed (Encrypted)"
+        : appState.proActive
+          ? "Unlocked Encrypted Vault"
+          : "Local SQLite + SQLite-Vec";
+      rowsEl.innerHTML = `
+        <div class="hw-stat"><div class="label">Inference Endpoint</div><div class="val">${esc(endpoint)}</div></div>
+        <div class="hw-stat"><div class="label">Cloud Telemetry Sent</div><div class="val" style="color:var(--ok);">0 KB (Air-Gapped)</div></div>
+        <div class="hw-stat"><div class="label">Online Web Search</div><div class="val">${webSearchOn ? "Enabled (Opt-in)" : "Off (100% Local)"}</div></div>
+        <div class="hw-stat"><div class="label">Vault &amp; Storage</div><div class="val">${esc(vaultStatus)}</div></div>
+        <div class="hw-stat"><div class="label">Active Project</div><div class="val">${esc(appState.workspace || "default")}</div></div>
+        <div class="hw-stat"><div class="label">Active AI Model</div><div class="val truncate">${esc(appState.activeModel || "Not selected")}</div></div>
+      `;
+    }
+    if (typeof passportDlg.showModal === "function") passportDlg.showModal();
+    else passportDlg.setAttribute("open", "");
+  };
+  const closePrivacyPassport = () => {
+    if (!passportDlg) return;
+    if (typeof passportDlg.close === "function" && passportDlg.open) passportDlg.close();
+    else passportDlg.removeAttribute("open");
+  };
+  $("btn-airgap-shield")?.addEventListener("click", () => void openPrivacyPassport());
+  $("btn-close-privacy-passport")?.addEventListener("click", closePrivacyPassport);
+  $("btn-done-privacy-passport")?.addEventListener("click", closePrivacyPassport);
+  passportDlg?.addEventListener("click", (e) => {
+    if (e.target === passportDlg) closePrivacyPassport();
+  });
 
   $("btn-collapse-sidebar").addEventListener("click", () => {
     document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
@@ -641,6 +733,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void checkProviderHeartbeat({ notify: true });
+  });
+  window.addEventListener("nullis:vault-locked", () => {
+    appState.vaultLocked = true;
+    $("vault-locked-banner")?.classList.remove("hidden");
+    updateSidebarDocsDisplay();
+    showToast("Encrypted Vault is locked — unlock in Pro Suite", "warn", 4200);
   });
   showToast("Nullis ready · Ctrl+K to quick jump", "info", 2000);
 });

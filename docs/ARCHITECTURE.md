@@ -1,25 +1,24 @@
-# Architecture Overview — Nullis (`v0.2.2`)
+# Architecture Overview — Nullis (`v0.2.5`)
 
-**Nullis (`v0.2.2`)** separates document ingestion, quantized two-stage hybrid retrieval, structured spreadsheet SQL analytics, direct multimodal chat attachments, cryptographic provenance, local MCP interoperability, provider abstraction, HTTP streaming, and the desktop shell into clean layers so models, embeddings, vector storage, or frontends can swap independently.
+**Nullis (`v0.2.5`)** separates document ingestion, quantized two-stage hybrid retrieval, structured spreadsheet SQL analytics, direct multimodal chat attachments, cryptographic provenance, local MCP interoperability, provider abstraction, HTTP streaming, and the desktop shell into clean layers so models, embeddings, vector storage, or frontends can swap independently.
 
 ## Data & Request Flow
 
 ```mermaid
 flowchart LR
-    Docs["PDF / DOCX / PPTX / XLSX / CSV / MD / TXT"] --> Parser["PyMuPDF4LLM + Schema Tables + RapidOCR / Granite-Docling / GLM-OCR + Versioning"]
+    Docs["PDF / DOCX / PPTX / XLSX / CSV / TSV / GeoJSON / XML / CDL"] --> Parser["PyMuPDF4LLM + Schema Tables + RapidOCR / Granite-Docling / GLM-OCR + Versioning"]
     Parser --> Embed["Embeddings: CPU Pure-ONNX (nomic-v1.5 / EmbeddingGemma / Qwen3 / BGE) OR Ollama"]
     Embed --> Store["Single-File Store: store.db (sqlite-vec vec0 + vec_int8/vec_bit + chunks_fts FTS5)"]
-    Docs -.->|"Auto-registered CSV/XLSX"| Duck["Embedded Read-Only DuckDB (query_table)"]
+    Docs -.->|"Auto-registered CSV/TSV/XLSX (-9999 safe)"| Duck["Embedded Read-Only DuckDB (query_table)"]
     Attach["Direct Chat Attachments (Files / Clipboard Images / Drag-Drop)"] -->|"Vision or CPU RapidOCR"| Agent
-    Query["User Query (General / Dev Desktop UI · 105 /api/ Routes)"] --> Store
+    Query["User Query (4-Mode Chat + Toggleable Nullis Geo)"] --> Store
     Store -->|"Quantized Cascade + FTS5 RRF"| Rerank["Pure-ONNX Cross-Encoder (ettin-reranker-32m-v1 / bge-reranker-v2-m3)"]
     Rerank --> Agent["RagAgent (8-Tool Loop or Direct RAG)"]
     Agent -->|"query_table (SELECT/WITH/DESCRIBE)"| Duck
-    Agent --> Providers["Dual Local Engines: Built-in HF llama-server + Ollama / OpenAI-Compat"]
+    Agent --> Providers["Local Engines: Built-in HF llama-server + Ollama + OpenAI-Compat / Apex Geo"]
     Providers --> Verify["CiteFix + Conformal Trust Score + PDF BBox Inspector + Art. 50 Ed25519 Provenance"]
-    Verify --> API["FastAPI SSE Server (127.0.0.1:8420 · 80 Core + 25 Pro)"]
+    Verify --> API["FastAPI SSE Server (127.0.0.1:8420)"]
     API --> Shell["PyWebView Desktop Window + pystray Tray + Read-Only MCP"]
-    API -.-> Pro["Nullis-Pro: Accelerated Matrix · Reconcile & Diff · AES-256-GCM Vault · PII Pseudonymization"]
 ```
 
 ## Key Design Decisions
@@ -41,9 +40,9 @@ flowchart LR
 8. **Lazy Runtime Loading (`reranker.py`, `embeddings.py`):**
    `onnxruntime` and Hugging Face downloads run lazily on first inference call, keeping CLI utilities, FastAPI startup, and offline unit tests fast (`< 1s` startup).
 
-## Commercialization & Distribution Architecture (True Open-Core)
+## Open-Source Distribution & Packaging Architecture (Apache-2.0)
 
-* **Public Apache-2.0 Core (`Nullis`) + Private Plugin (`Nullis-Pro`):** The complete Hybrid RAG engine, built-in Hugging Face GGUF hub, managed `llama-server`, DuckDB SQL tool, `sqlite-vec` + `FTS5` store, CPU ONNX stack, direct chat attachments, EU AI Act Art. 50 provenance, hardened local MCP server, Community templates (`general`, `engineering`), SHA-256 hash-chained `audit.db`, and **80** `/api/` routes ship under Apache-2.0 in public `Nullis`. Commercial `Nullis-Pro` mounts **25** `/api/pro/` routes for Accelerated Review Matrix, Cross-Modal Reconcile & Diff (`reconcile.py` + FinBalance), AES-256-GCM Vault (`vault.py` with free Community Unlock), Reversible PII Pseudonymization (`PseudonymizationVault`), vertical domain packs (`legal`, `financial`, `medical`), IT governance policies, compliance exporters, and offline `NULLIS2.*` Ed25519 licensing without `RAG_LICENSE_PUBLIC_KEY` test overrides.
+* **100% Open-Source (`Apache-2.0`):** The complete Hybrid RAG engine, built-in Hugging Face GGUF hub, managed `llama-server`, DuckDB SQL tool, `sqlite-vec` + `FTS5` store, CPU ONNX stack, direct chat attachments, unlimited Extract to Table, toggleable **Nullis Geo** section, EU AI Act Art. 50 provenance, hardened local MCP server, templates (`general`, `engineering`), and SHA-256 hash-chained `audit.db` ship freely under Apache-2.0 with zero paid runtime APIs.
 * **Native Windows Installers & Sidecar Shell:**
-  * [`packaging/windows/nullis.spec`](../packaging/windows/nullis.spec) (bundling `duckdb`, `sqlite_vec`, `onnxruntime`, `tokenizers`, `rapidocr_onnxruntime`, `pydantic_monty`, and `eval/results_performance.json`) and [`packaging/windows/nullis.iss`](../packaging/windows/nullis.iss) build standalone Windows installers with optional Explorer `"Add to Nullis"` context menu and login autostart.
+  * [`packaging/windows/nullis.spec`](../packaging/windows/nullis.spec) (bundling `duckdb`, `sqlite_vec`, `onnxruntime`, `tokenizers`, `rapidocr_onnxruntime`, `pydantic_monty`, and `eval/results_performance.json`, while explicitly excluding `torch` and `nullis_pro`) and [`packaging/windows/nullis.iss`](../packaging/windows/nullis.iss) build standalone Windows installers with optional Explorer `"Add to Nullis"` context menu and login autostart.
   * [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) and [`scripts/build_msix.ps1`](../scripts/build_msix.ps1) produce Microsoft Store Policy 10.2.3–compliant MSIX packages with optional bundled Vulkan `llama-server`, while [`packaging/tauri/`](../packaging/tauri/README.md) wraps `http://127.0.0.1:8420` as a Tauri v2 sidecar binary ready for Azure Artifact Signing in [`.github/workflows/release.yml`](../.github/workflows/release.yml). See [Signing & Release Guide](SIGNING_AND_RELEASE.md).

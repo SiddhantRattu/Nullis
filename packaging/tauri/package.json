@@ -1,6 +1,6 @@
 {
   "name": "nullis-desktop-shell",
-  "version": "0.2.2",
+  "version": "0.2.5",
   "private": true,
   "scripts": {
     "dev": "tauri dev",

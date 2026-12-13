@@ -994,7 +994,7 @@ class BatchCFrontendUiAndCssFixesTests(unittest.TestCase):
         chat_js = (ui_dir / "views" / "chat.js").read_text(encoding="utf-8")
         self.assertIn("extractErrorDetail", chat_js)
         self.assertIn("copyText", chat_js)
-        self.assertIn("let _activeStreamController = null;", chat_js)
+        self.assertIn("const _activeStreams = new Map();", chat_js)
         self.assertIn("let _onboardingDismissed = false;", chat_js)
         self.assertIn("if (ob.vault_locked)", chat_js)
         self.assertIn("Stream ended unexpectedly before completion.", chat_js)

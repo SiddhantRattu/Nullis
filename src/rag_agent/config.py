@@ -77,6 +77,7 @@ _ENV_MAP: dict[str, str] = {
     "enable_late_chunking": "RAG_ENABLE_LATE_CHUNKING",
     "enable_python_tool": "RAG_ENABLE_PYTHON_TOOL",
     "enable_web_search": "RAG_ENABLE_WEB_SEARCH",
+    "enable_nullis_geo": "RAG_ENABLE_NULLIS_GEO",
     "github_repo": "RAG_GITHUB_REPO",
     "active_template": "RAG_ACTIVE_TEMPLATE",
     "license_key": "RAG_LICENSE_KEY",
@@ -175,6 +176,9 @@ class RagConfig:
     enable_web_search: bool = field(
         default_factory=lambda: _env_bool("RAG_ENABLE_WEB_SEARCH", False)
     )
+    enable_nullis_geo: bool = field(
+        default_factory=lambda: _env_bool("RAG_ENABLE_NULLIS_GEO", False)
+    )
     github_repo: str = field(
         default_factory=lambda: os.getenv("RAG_GITHUB_REPO", "")
     )
@@ -250,6 +254,14 @@ class RagConfig:
         # Parse watched_folders if somehow passed as JSON string
         if isinstance(kwargs.get("watched_folders"), str):
             kwargs["watched_folders"] = json.loads(kwargs["watched_folders"])
+
+        if "active_workspace" in kwargs:
+            from rag_agent.workspaces import normalize_workspace_name
+
+            try:
+                kwargs["active_workspace"] = normalize_workspace_name(str(kwargs["active_workspace"]))
+            except ValueError:
+                kwargs["active_workspace"] = "default"
 
         return cls(**kwargs)
 

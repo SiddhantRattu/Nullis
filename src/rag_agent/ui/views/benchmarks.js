@@ -56,7 +56,7 @@ async function loadPerformanceBaseline() {
       ["hybrid_search_fts_vec", "Hybrid Search (sqlite-vec + FTS5 RRF)", (m) => `${m.corpus_chunks || 0} chunks · ${m.lexical_backend || "bm25"}`],
       ["duckdb_readonly_sql", "Read-Only DuckDB SQL Aggregation", (m) => `${(m.rows_queried || 0).toLocaleString()} rows -> ${m.groups_returned || 0} groups`],
       ["citefix_trust_calibration", "CiteFix + Conformal Trust Score", (m) => `Tier: ${m.trust_tier || "-"}`],
-      ["reconcile_and_clause_diff", "Prose-vs-DuckDB Reconcile + Clause Diff (Pro)", (m) => `${m.clauses_compared || 0} clauses diffed`],
+      ["reconcile_and_clause_diff", "Prose-vs-DuckDB Reconcile + Clause Diff", (m) => `${m.clauses_compared || 0} clauses diffed`],
       ["eu_ai_act_ed25519_provenance", "EU AI Act Art. 50 Ed25519 Sign + Verify", (m) => `MD/DOCX/PDF · Verified: ${m.all_verified ? "Yes" : "No"}`],
       ["local_mcp_rpc", "Local MCP RPC + Schema Pin Verify", (m) => `Pins Verified: ${m.verified_pins ? "Yes" : "No"}`],
     ];
@@ -224,20 +224,22 @@ export function registerBenchmarksView() {
 
         <div class="card">
           <h3>Per-Question Results</h3>
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Question</th>
-                <th>Baseline</th>
-                <th>RAG</th>
-                <th>Cited</th>
-                <th>Rerank</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody id="eval-details-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Question</th>
+                  <th>Baseline</th>
+                  <th>RAG</th>
+                  <th>Cited</th>
+                  <th>Rerank</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="eval-details-body"></tbody>
+            </table>
+          </div>
         </div>
       `;
 

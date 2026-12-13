@@ -12,6 +12,28 @@ class ToolUnsupportedError(RuntimeError):
     """Raised when a backend/model rejects tool calling at runtime."""
 
 
+class ToolCallParseError(RuntimeError):
+    """Raised when the backend fails to parse a malformed model tool call."""
+
+
+def is_tool_parse_error(msg: str) -> bool:
+    """Return True when Ollama/OpenAI/llama-server reports a malformed tool-call payload."""
+    low = str(msg or "").lower()
+    if (
+        "xml syntax error" in low
+        or "element <function" in low
+        or "closed by </parameter>" in low
+        or "<tool_call" in low
+        or "error parsing tool" in low
+        or "failed to parse tool" in low
+        or "invalid tool call" in low
+    ):
+        return True
+    return "tool" in low and any(
+        tok in low for tok in ("syntax error", "unmarshal", "parse", "invalid json", "malformed")
+    )
+
+
 @dataclass
 class ModelCapabilities:
     tools: bool = False
@@ -91,3 +113,7 @@ class LLMProvider(ABC):
         think: bool = False,
     ) -> Iterator[StreamChunk]:
         """Yield streaming thinking, token, tool_call, and done chunks."""
+
+    def close(self) -> None:
+        """Release any underlying HTTP/socket resources cleanly."""
+        return None

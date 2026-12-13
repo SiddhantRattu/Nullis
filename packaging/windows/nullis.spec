@@ -10,7 +10,9 @@ block_cipher = None
 
 extra_datas = [
     (str(ROOT / "src" / "rag_agent" / "ui"), "rag_agent/ui"),
+    (str(ROOT / "src" / "rag_agent" / "models_catalog.json"), "rag_agent"),
     (str(ROOT / "eval" / "sample_questions.json"), "eval"),
+    (str(ROOT / "eval" / "finbalance_sample.json"), "eval"),
     (str(ROOT / "eval" / "results_performance.json"), "eval"),
     (str(ROOT / "eval" / "pillars"), "eval/pillars"),
     (str(ROOT / "packaging" / "windows" / "nullis.ico"), "packaging/windows"),
@@ -27,6 +29,7 @@ extra_hiddenimports = [
     "duckdb",
     "sqlite_vec",
     "pydantic_monty",
+    "rag_agent.research",
 ]
 
 for pkg_name in (
@@ -37,6 +40,10 @@ for pkg_name in (
     "webview",
     "pythonnet",
     "clr_loader",
+    "cryptography",
+    "duckdb",
+    "PIL",
+    "pystray",
 ):
     d, b, h = collect_all(pkg_name)
     extra_datas += d
@@ -53,6 +60,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        "nullis_pro",
         "torch",
         "torchvision",
         "torchaudio",

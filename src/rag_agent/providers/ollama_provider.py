@@ -17,7 +17,9 @@ from rag_agent.providers.base import (
     ModelInfo,
     StreamChunk,
     ToolCall,
+    ToolCallParseError,
     ToolUnsupportedError,
+    is_tool_parse_error as _is_tool_parse_error,
 )
 
 
@@ -97,6 +99,14 @@ class OllamaProvider(LLMProvider):
             timeout=httpx.Timeout(connect=3.0, read=300.0, write=30.0, pool=5.0),
         )
         self._cap_cache: dict[str, ModelCapabilities] = {}
+
+    def close(self) -> None:
+        inner = getattr(self.client, "_client", None)
+        if inner is not None and hasattr(inner, "close"):
+            try:
+                inner.close()
+            except Exception:
+                pass
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
         if model in self._cap_cache:
@@ -188,6 +198,8 @@ class OllamaProvider(LLMProvider):
         try:
             resp = self.client.chat(**kwargs)
         except ollama.ResponseError as exc:
+            if tools and _is_tool_parse_error(str(exc)):
+                raise ToolCallParseError(str(exc)) from exc
             if tools and "tool" in str(exc).lower():
                 caps = self.get_capabilities(model)
                 caps.tools = False
@@ -234,6 +246,8 @@ class OllamaProvider(LLMProvider):
                     yield StreamChunk(kind="tool_call", tool_call=tc)
             yield StreamChunk(kind="done")
         except ollama.ResponseError as exc:
+            if tools and _is_tool_parse_error(str(exc)):
+                raise ToolCallParseError(str(exc)) from exc
             if tools and "tool" in str(exc).lower():
                 caps = self.get_capabilities(model)
                 caps.tools = False

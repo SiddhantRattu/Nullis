@@ -262,6 +262,145 @@ def _query_nvidia_gpus() -> list[dict[str, Any]]:
     return gpus
 
 
+def _query_non_nvidia_gpus_windows() -> list[dict[str, Any]]:
+    """Detect AMD/Intel GPUs and exact 64-bit VRAM on Windows via Registry display adapter keys."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    class_guid_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    gpus: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_guid_key) as base:
+            idx = 0
+            while idx < 32:
+                try:
+                    sub_name = winreg.EnumKey(base, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(base, sub_name) as dev_key:
+                        desc = ""
+                        for val_name in ("DriverDesc", "HardwareInformation.AdapterString"):
+                            try:
+                                raw_v, _ = winreg.QueryValueEx(dev_key, val_name)
+                                if isinstance(raw_v, str) and raw_v.strip():
+                                    desc = raw_v.strip()
+                                    break
+                                if isinstance(raw_v, bytes) and raw_v:
+                                    desc = raw_v.decode("utf-16-le", errors="ignore").rstrip("\x00").strip()
+                                    if desc:
+                                        break
+                            except OSError:
+                                continue
+                        if not desc or "microsoft basic" in desc.lower():
+                            continue
+                        low_desc = desc.lower()
+                        if "nvidia" in low_desc:
+                            continue
+                        vram_bytes = 0
+                        for mem_val in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                            try:
+                                raw_m, _ = winreg.QueryValueEx(dev_key, mem_val)
+                                if isinstance(raw_m, int) and raw_m > 0:
+                                    vram_bytes = int(raw_m)
+                                    break
+                                if isinstance(raw_m, bytes) and len(raw_m) >= 4:
+                                    vram_bytes = int.from_bytes(raw_m[:8], "little", signed=False)
+                                    if vram_bytes > 0:
+                                        break
+                            except OSError:
+                                continue
+                        vram_gb = round(vram_bytes / (1024.0**3), 2)
+                        if vram_gb < 1.5:
+                            continue
+                        vendor = "amd" if ("amd" in low_desc or "radeon" in low_desc) else (
+                            "intel" if ("intel" in low_desc or "arc" in low_desc) else "other"
+                        )
+                        if desc.lower() in seen_names:
+                            continue
+                        seen_names.add(desc.lower())
+                        gpus.append(
+                            {
+                                "name": desc,
+                                "vendor": vendor,
+                                "vram_total_gb": vram_gb,
+                                "vram_used_gb": 0.0,
+                                "vram_free_gb": vram_gb,
+                                "is_discrete": vendor in {"amd", "intel"} and ("arc" in low_desc or vram_gb >= 4.0),
+                            }
+                        )
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return gpus
+
+
+def compute_hardware_profile(ram_total_gb: float, gpus: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Classify PC/workstation across 8 memory/VRAM tiers (8 GB RAM up to 1,000 GB+ clusters)."""
+    gpu_list = list(gpus or [])
+    gpu_count = len(gpu_list)
+    total_vram = round(sum(float(g.get("vram_total_gb") or 0.0) for g in gpu_list), 2)
+    max_single_vram = round(max((float(g.get("vram_total_gb") or 0.0) for g in gpu_list), default=0.0), 2)
+    ram_gb = round(float(ram_total_gb or 0.0), 2)
+
+    effective_budget = total_vram if total_vram >= 4.0 else round(ram_gb * 0.62, 2)
+    moe_offload_bonus = round(ram_gb * 0.55, 2) if ram_gb >= 32.0 else 0.0
+    moe_budget = round(max(effective_budget, total_vram + moe_offload_bonus), 2)
+
+    if total_vram >= 150.0 or ram_gb >= 192.0:
+        tier_id = "tier_160_1000gb_cluster"
+        tier_label = "Workstation / Cluster (160–1,000 GB+)"
+    elif total_vram >= 56.0 or ram_gb >= 96.0 or (ram_gb >= 64.0 and total_vram < 18.0):
+        tier_id = "tier_64_128gb_workstation"
+        tier_label = "Workstation (64–128 GB)"
+    elif total_vram >= 28.0:
+        tier_id = "tier_32_48gb_gpu"
+        tier_label = "Pro GPU (32–48 GB VRAM)"
+    elif total_vram >= 18.0:
+        tier_id = "tier_24gb_gpu"
+        tier_label = "High-VRAM GPU (24 GB)"
+    elif total_vram >= 10.5:
+        tier_id = "tier_12_16gb_gpu"
+        tier_label = "Desktop GPU (12–16 GB VRAM)"
+    elif total_vram >= 6.8:
+        tier_id = "tier_8gb_gpu"
+        tier_label = "Standard GPU (8 GB VRAM)"
+    elif total_vram >= 3.5 or ram_gb >= 11.5:
+        tier_id = "tier_16gb_ram_or_6gb_gpu"
+        tier_label = "16 GB RAM Laptop / 4–6 GB GPU"
+    else:
+        tier_id = "tier_8gb_cpu"
+        tier_label = "Compact 8 GB RAM (CPU)"
+
+    if gpu_count > 0:
+        primary_name = str(gpu_list[0].get("name") or "GPU")
+        gpu_desc = f"{gpu_count}× GPU ({total_vram:.0f} GB VRAM)" if gpu_count > 1 else f"{primary_name} ({total_vram:.1f} GB VRAM)"
+    else:
+        gpu_desc = f"{ram_gb:.0f} GB System RAM (CPU)"
+
+    return {
+        "tier_id": tier_id,
+        "tier_label": tier_label,
+        "gpu_count": gpu_count,
+        "total_vram_gb": total_vram,
+        "max_single_vram_gb": max_single_vram,
+        "ram_total_gb": ram_gb,
+        "effective_budget_gb": effective_budget,
+        "moe_budget_gb": moe_budget,
+        "supports_multi_gpu": gpu_count > 1,
+        "hardware_summary": f"{gpu_desc} · {ram_gb:.0f} GB RAM",
+    }
+
+
 def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Inspect CPU, RAM, GPU, and Ollama KV-cache tuning, returning safe context guidance."""
     vm = psutil.virtual_memory()
@@ -271,7 +410,16 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
     cpu_logical = psutil.cpu_count(logical=True) or os.cpu_count() or 1
 
     gpus = _query_nvidia_gpus()
-    max_vram_gb = max((g["vram_total_gb"] for g in gpus), default=0.0)
+    for g in gpus:
+        g.setdefault("vendor", "nvidia")
+        g.setdefault("is_discrete", True)
+    if not gpus and os.name == "nt":
+        gpus = _query_non_nvidia_gpus_windows()
+    max_vram_gb = sum((float(g.get("vram_total_gb") or 0.0) for g in gpus)) if len(gpus) > 1 else max(
+        (float(g.get("vram_total_gb") or 0.0) for g in gpus),
+        default=0.0,
+    )
+    hw_profile = compute_hardware_profile(ram_total_gb, gpus)
     kv = inspect_ollama_kv_cache(env=env)
 
     tips: list[str] = []
@@ -315,21 +463,31 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
                 "to safely unlock 16K–32K context on 8 GB GPUs without triggering CUDA crash 0xc0000409."
             )
     elif max_vram_gb <= 18.0:
+        has_nvidia = any(str(g.get("vendor") or "nvidia").lower() == "nvidia" for g in gpus)
         vram_tier = "high_vram_16gb"
-        rec_device = "cuda"
+        rec_device = "cuda" if has_nvidia else "cpu"
         rec_ctx = 32768 if kv["auto_tuned"] else 16384
         safe_max_ctx = 32768
         extended_context_unlocked = True
         rec_models = "7B–14B Q4_K_M / Q5_K_M"
-        tips.append("Sufficient VRAM to run 14B Q4_K_M or place the HF reranker on CUDA.")
+        tips.append(
+            "Sufficient VRAM to run 14B Q4_K_M or place the HF reranker on CUDA."
+            if has_nvidia
+            else "Sufficient VRAM to run 14B Q4_K_M via Vulkan; keep ONNX reranker on CPU."
+        )
     else:
+        has_nvidia = any(str(g.get("vendor") or "nvidia").lower() == "nvidia" for g in gpus)
         vram_tier = "enthusiast_24gb_plus"
-        rec_device = "cuda"
+        rec_device = "cuda" if has_nvidia else "cpu"
         rec_ctx = 32768
         safe_max_ctx = 65536
         extended_context_unlocked = True
         rec_models = "14B–32B Q4_K_M / Q5_K_M"
-        tips.append("Can comfortably run 24B–32B models alongside CUDA reranking.")
+        tips.append(
+            "Can comfortably run 24B–32B models alongside CUDA reranking."
+            if has_nvidia
+            else "Can comfortably run 24B–32B models via Vulkan alongside CPU reranking."
+        )
 
     if ram_available_gb < 4.0:
         tips.append("Low free system RAM (< 4 GB); consider cross-encoder/ms-marco-MiniLM-L-6-v2 for reranking.")
@@ -353,6 +511,7 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
             "extended_context_unlocked": extended_context_unlocked,
             "kv_cache_unlocked": extended_context_unlocked,
             "recommended_model_sizes": rec_models,
+            "hardware_profile": hw_profile,
             "tips": tips,
         },
     }

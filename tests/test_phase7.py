@@ -314,6 +314,11 @@ class TestPhase7(unittest.TestCase):
                 self.assertEqual(res_gen.mode, "general")
                 sys_prompt = recorded_calls[-1]["messages"][0]["content"]
                 self.assertIn("FastAPI + DuckDB", sys_prompt)
+                # Pure writing prompts take the zero-tool fast path
+                self.assertFalse(recorded_calls[-1]["tools"])
+
+                # Math + explicit memory prompt exposes run_python_calc & save_user_memory (never search_documents)
+                agent.ask("Calculate 15% of 4200 and remember I prefer FastAPI", assistant_mode="general")
                 tool_names = [t["function"]["name"] for t in (recorded_calls[-1]["tools"] or [])]
                 self.assertIn("save_user_memory", tool_names)
                 self.assertIn("run_python_calc", tool_names)

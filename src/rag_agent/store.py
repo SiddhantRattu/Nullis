@@ -16,7 +16,7 @@ from rank_bm25 import BM25Okapi
 
 from rag_agent.ingestion import ChunkRecord, DocumentMeta
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+_TOKEN_RE = re.compile(r"[^\W_]+(?:[._-][^\W_]+)*", re.UNICODE)
 
 
 class EmbeddingMismatchError(RuntimeError):
@@ -221,6 +221,104 @@ class HybridStore:
         if self.emb_path.exists():
             self.emb_path.unlink()
         self._invalidate_caches()
+
+    def reembed_all(self, embedder: Any, embed_model: str) -> dict[str, Any]:
+        """Recompute vector embeddings for all active chunks using the current embedder."""
+        rows = self.conn.execute(
+            "SELECT row_idx, contextual_text FROM chunks WHERE archived = 0 ORDER BY row_idx ASC"
+        ).fetchall()
+        doc_count = len(self.list_documents())
+        if not rows:
+            with self.conn:
+                if self._vec_enabled:
+                    self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+                    self.conn.execute("DROP TABLE IF EXISTS vec_chunks_bin")
+                self.conn.execute(
+                    "DELETE FROM collection_meta WHERE key IN ('embed_model', 'embed_dim')"
+                )
+            if self.emb_path.exists():
+                self.emb_path.unlink()
+            self._invalidate_caches()
+            return {
+                "documents": doc_count,
+                "chunks": 0,
+                "embed_model": embed_model,
+                "embed_dim": 0,
+            }
+
+        texts = [str(r["contextual_text"] or "") for r in rows]
+        row_indices = [int(r["row_idx"]) for r in rows]
+        vecs_parts: list[np.ndarray] = []
+        batch_size = 64
+        for start in range(0, len(texts), batch_size):
+            batch_emb = np.asarray(
+                embedder.embed_documents(texts[start : start + batch_size]),
+                dtype=np.float32,
+            )
+            if batch_emb.ndim != 2 or batch_emb.shape[0] != len(texts[start : start + batch_size]):
+                raise ValueError("Embedder returned unexpected embedding tensor shape during re-index.")
+            vecs_parts.append(batch_emb)
+        embs = np.vstack(vecs_parts).astype(np.float32, copy=False)
+        dim = int(embs.shape[1])
+        if dim <= 0:
+            raise ValueError("Embedder produced zero-dimensional embeddings.")
+
+        with self.conn:
+            if self._vec_enabled:
+                self.conn.execute("DROP TABLE IF EXISTS vec_chunks")
+                self.conn.execute("DROP TABLE IF EXISTS vec_chunks_bin")
+                self._ensure_vec_table(dim)
+                vec_mode = self._vec_storage_mode()
+                if vec_mode == "int8":
+                    vec_rows = [
+                        (r_idx, self._serialize_vec_int8(embs[i]))
+                        for i, r_idx in enumerate(row_indices)
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, vec_int8(?))",
+                        vec_rows,
+                    )
+                else:
+                    vec_rows = [
+                        (r_idx, self._serialize_vec(embs[i]))
+                        for i, r_idx in enumerate(row_indices)
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO vec_chunks (row_idx, embedding) VALUES (?, ?)",
+                        vec_rows,
+                    )
+                if dim % 8 == 0 and self._ensure_vec_bin_table(dim):
+                    bin_rows = [
+                        (r_idx, self._pack_vec_binary(embs[i]))
+                        for i, r_idx in enumerate(row_indices)
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO vec_chunks_bin (row_idx, embedding) VALUES (?, vec_bit(?))",
+                        bin_rows,
+                    )
+            else:
+                max_row_idx = max(row_indices)
+                full = np.zeros((max_row_idx + 1, dim), dtype=np.float32)
+                for i, r_idx in enumerate(row_indices):
+                    full[r_idx] = embs[i]
+                tmp_emb = self.emb_path.with_name(f".{self.emb_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    with open(tmp_emb, "wb") as fh:
+                        np.save(fh, full)
+                    os.replace(tmp_emb, self.emb_path)
+                finally:
+                    tmp_emb.unlink(missing_ok=True)
+            self.record_embed_info(embed_model, dim)
+
+        if self._vec_enabled and self.emb_path.exists():
+            self.emb_path.unlink()
+        self._invalidate_caches()
+        return {
+            "documents": doc_count,
+            "chunks": len(rows),
+            "embed_model": embed_model,
+            "embed_dim": dim,
+        }
 
     def _try_load_sqlite_vec(self) -> bool:
         try:
@@ -726,7 +824,10 @@ class HybridStore:
             )
 
         if kept_emb.size > 0:
-            np.save(self.emb_path, kept_emb)
+            tmp_emb = self.emb_path.with_suffix(".tmp.npy")
+            with open(tmp_emb, "wb") as fh:
+                np.save(fh, kept_emb)
+            os.replace(tmp_emb, self.emb_path)
         elif self.emb_path.exists():
             self.emb_path.unlink()
 
@@ -1134,6 +1235,36 @@ class HybridStore:
             results.append(chunk)
         return results
 
+    def get_chunks_for_documents(
+        self,
+        doc_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return active non-archived chunks ordered by file/page, optionally scoped to doc_ids."""
+        if doc_ids is not None:
+            wanted = [str(d).strip() for d in doc_ids if str(d).strip()]
+            if not wanted:
+                return []
+            placeholders = ", ".join("?" for _ in wanted)
+            rows = self.conn.execute(
+                f"""
+                SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text, bbox_json
+                FROM chunks
+                WHERE archived = 0 AND doc_id IN ({placeholders})
+                ORDER BY filename ASC, page ASC, chunk_index ASC
+                """,
+                tuple(wanted),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT row_idx, doc_id, filename, page, section, chunk_index, text, contextual_text, bbox_json
+                FROM chunks
+                WHERE archived = 0
+                ORDER BY filename ASC, page ASC, chunk_index ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def hybrid_search(
         self,
         query: str,
@@ -1142,10 +1273,22 @@ class HybridStore:
         bm25_top_k: int = 25,
         rrf_top_k: int = 25,
         rrf_k: int = 60,
+        doc_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Fuse dense vector and BM25 rankings using Reciprocal Rank Fusion (RRF)."""
-        dense_hits = self.dense_search(query_vec, dense_top_k)
-        bm25_hits = self.bm25_search(query, bm25_top_k)
+        if doc_ids is not None:
+            wanted = {str(d).strip() for d in doc_ids if str(d).strip()}
+            if not wanted:
+                return []
+        else:
+            wanted = set()
+        d_k = max(dense_top_k * 4, 40) if wanted else dense_top_k
+        b_k = max(bm25_top_k * 4, 40) if wanted else bm25_top_k
+        dense_hits = self.dense_search(query_vec, d_k)
+        bm25_hits = self.bm25_search(query, b_k)
+        if wanted:
+            dense_hits = [h for h in dense_hits if h.get("doc_id") in wanted][:dense_top_k]
+            bm25_hits = [h for h in bm25_hits if h.get("doc_id") in wanted][:bm25_top_k]
 
         fused: dict[int, dict[str, Any]] = {}
         for hit in dense_hits:
@@ -1209,7 +1352,12 @@ class HybridStore:
             "archived_chunks": [dict(r) for r in arch_rows],
         }
 
-    def exact_text_search(self, pattern: str, max_results: int = 5) -> list[dict[str, Any]]:
+    def exact_text_search(
+        self,
+        pattern: str,
+        max_results: int = 5,
+        doc_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Case-insensitive regex/substring search across raw chunk text."""
         if not pattern.strip():
             return []
@@ -1218,9 +1366,17 @@ class HybridStore:
         except re.error:
             compiled = re.compile(re.escape(pattern), re.IGNORECASE)
 
+        if doc_ids is not None:
+            wanted = {str(d).strip() for d in doc_ids if str(d).strip()}
+            if not wanted:
+                return []
+        else:
+            wanted = set()
         chunks = self._load_all_chunks()
         matches: list[dict[str, Any]] = []
         for c in chunks:
+            if wanted and c.get("doc_id") not in wanted:
+                continue
             if compiled.search(c["text"]) or compiled.search(c["contextual_text"]):
                 matches.append(dict(c))
                 if len(matches) >= max_results:

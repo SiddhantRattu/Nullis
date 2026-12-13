@@ -7,7 +7,7 @@ import hashlib
 import importlib.util
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Iterable
 import numpy as np
 import pymupdf
 import pymupdf4llm
+
+from rag_agent.plugins import run_before_llm_request
 
 if TYPE_CHECKING:
     from rag_agent.config import RagConfig
@@ -133,7 +135,22 @@ def _match_chunk_boxes(
         chosen = list(page_boxes[: min(4, max_boxes)])
     return json.dumps(chosen, ensure_ascii=False)
 
-SUPPORTED_EXTENSIONS = {".pdf", ".md", ".txt", ".docx", ".pptx", ".xlsx", ".csv"}
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".md",
+    ".txt",
+    ".docx",
+    ".pptx",
+    ".xlsx",
+    ".xlsm",
+    ".csv",
+    ".tsv",
+    ".geojson",
+    ".json",
+    ".xml",
+    ".cdl",
+    ".r",
+}
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _MD_TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+$")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -285,6 +302,7 @@ class SyncResult:
     ocr_warning: str | None = None
     pages_indexed: int = 0
     pages_skipped: int = 0
+    failed: list[dict[str, str]] = field(default_factory=list)
 
 
 def ocr_available() -> bool:
@@ -319,16 +337,24 @@ def compute_page_sha256(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _is_ignored_filename(name: str) -> bool:
+    return name.startswith("~$") or name.startswith(".") or name.lower().endswith(".tmp")
+
+
 def discover_files(target: Path) -> list[Path]:
     """Recursively discover supported documents under target."""
     if target.is_file():
+        if _is_ignored_filename(target.name):
+            return []
         return [target] if target.suffix.lower() in SUPPORTED_EXTENSIONS else []
     if not target.exists():
         return []
     files = [
         p
         for p in target.rglob("*")
-        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        if p.is_file()
+        and not _is_ignored_filename(p.name)
+        and p.suffix.lower() in SUPPORTED_EXTENSIONS
     ]
     return sorted(files)
 
@@ -477,11 +503,11 @@ def _extract_xlsx(path: Path) -> list[tuple[int, str]]:
     return pages
 
 
-def _extract_csv(path: Path) -> list[tuple[int, str]]:
+def _extract_csv(path: Path, *, delimiter: str = ",") -> list[tuple[int, str]]:
     raw = path.read_text(encoding="utf-8", errors="replace")
     rows = [
         [c.strip() for c in row]
-        for row in csv.reader(raw.splitlines())
+        for row in csv.reader(raw.splitlines(), delimiter=delimiter)
         if any(c.strip() for c in row)
     ]
     if not rows:
@@ -489,6 +515,65 @@ def _extract_csv(path: Path) -> list[tuple[int, str]]:
     summary = _build_tabular_summary(rows)
     md_tbl = _rows_to_markdown_table(rows)
     return [(1, f"# {path.stem}\n\n{summary}\n\n{md_tbl}")]
+
+
+def _extract_geojson_or_json(path: Path) -> list[tuple[int, str]]:
+    """Extract clean metadata + sample property table from GeoJSON/STAC/JSON files."""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return [(1, raw[:60_000])]
+
+    if isinstance(data, dict) and data.get("type") == "FeatureCollection":
+        features = data.get("features") if isinstance(data.get("features"), list) else []
+        geom_types = sorted(
+            {
+                str((feat.get("geometry") or {}).get("type") or "None")
+                for feat in features
+                if isinstance(feat, dict)
+            }
+        )
+        prop_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for feat in features[:100]:
+            props = feat.get("properties") if isinstance(feat, dict) else None
+            if isinstance(props, dict):
+                for k in props.keys():
+                    ks = str(k)
+                    if ks not in seen_keys:
+                        seen_keys.add(ks)
+                        prop_keys.append(ks)
+        lines = [
+            f"# GeoJSON FeatureCollection: {path.name}",
+            f"- Feature count: {len(features)}",
+            f"- Geometry types: {', '.join(geom_types) if geom_types else 'unknown'}",
+        ]
+        if data.get("crs"):
+            lines.append(f"- Declared CRS: {json.dumps(data.get('crs'), ensure_ascii=False)}")
+        if data.get("bbox"):
+            lines.append(f"- Bounding box: {json.dumps(data.get('bbox'), ensure_ascii=False)}")
+        if prop_keys:
+            lines.append(f"- Property fields ({len(prop_keys)}): {', '.join(prop_keys[:40])}")
+            sample_rows = [prop_keys[:12]]
+            for feat in features[:25]:
+                props = feat.get("properties") if isinstance(feat, dict) else {}
+                if not isinstance(props, dict):
+                    props = {}
+                sample_rows.append(
+                    [str(props.get(k, "")).replace("\n", " ")[:120] for k in prop_keys[:12]]
+                )
+            md_tbl = _rows_to_markdown_table(sample_rows)
+            if md_tbl:
+                lines.append("\n## Sample Feature Properties\n\n" + md_tbl)
+        return [(1, "\n".join(lines))]
+
+    pretty = json.dumps(data, indent=2, ensure_ascii=False)
+    if len(pretty) > 60_000:
+        pretty = pretty[:60_000] + "\n... (truncated)"
+    return [(1, f"# JSON Metadata: {path.name}\n\n```json\n{pretty}\n```")]
 
 
 def _describe_pdf_visuals(
@@ -563,24 +648,31 @@ def _generate_chunk_context(
     chunk_text: str,
     provider: LLMProvider,
     llm_model: str,
+    *,
+    policy_context: dict[str, Any] | None = None,
 ) -> str:
     """Generate a concise 1-2 sentence contextual summary situating the chunk."""
     try:
+        msgs: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": (
+                    f"Document: {filename}\n"
+                    f"Document excerpt:\n{doc_preview}\n\n"
+                    f"Section: {section}\n"
+                    f"Chunk:\n{chunk_text}\n\n"
+                    "Write 1-2 short factual sentences explaining what this chunk is about "
+                    "within the overall document. Return only the context sentences."
+                ),
+            }
+        ]
+        safe_msgs, _ = run_before_llm_request(
+            msgs,
+            dict(policy_context or {"model": llm_model, "purpose": "contextual_ingest"}),
+        )
         resp = provider.chat(
             llm_model,
-            [
-                {
-                    "role": "user",
-                    "content": (
-                        f"Document: {filename}\n"
-                        f"Document excerpt:\n{doc_preview}\n\n"
-                        f"Section: {section}\n"
-                        f"Chunk:\n{chunk_text}\n\n"
-                        "Write 1-2 short factual sentences explaining what this chunk is about "
-                        "within the overall document. Return only the context sentences."
-                    ),
-                }
-            ],
+            safe_msgs,
             tools=None,
             temperature=0.1,
             num_ctx=4096,
@@ -693,10 +785,14 @@ def extract_pages(
         return _extract_docx(path)
     if suffix == ".pptx":
         return _extract_pptx(path)
-    if suffix == ".xlsx":
+    if suffix in {".xlsx", ".xlsm"}:
         return _extract_xlsx(path)
     if suffix == ".csv":
         return _extract_csv(path)
+    if suffix == ".tsv":
+        return _extract_csv(path, delimiter="\t")
+    if suffix in {".geojson", ".json"}:
+        return _extract_geojson_or_json(path)
 
     content = path.read_text(encoding="utf-8", errors="replace").strip()
     return [(1, content)] if content else []
@@ -990,34 +1086,39 @@ def sync_paths(
     empty = 0
     total_pages_indexed = 0
     total_pages_skipped = 0
+    failed_files: list[dict[str, str]] = []
 
     for resolved_path in sorted(discovered_map.values()):
-        sha256 = compute_sha256(resolved_path)
-        doc_id = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:12]
-        prev_file_sha = None if force else store.get_document_sha256(doc_id)
-        is_update = prev_file_sha is not None and prev_file_sha != sha256
-        if prev_file_sha == sha256:
-            skipped += 1
-            total_pages_skipped += len(store.get_document_page_hashes(doc_id))
-            continue
+        try:
+            sha256 = compute_sha256(resolved_path)
+            doc_id = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:12]
+            prev_file_sha = None if force else store.get_document_sha256(doc_id)
+            is_update = prev_file_sha is not None and prev_file_sha != sha256
+            if prev_file_sha == sha256:
+                skipped += 1
+                total_pages_skipped += len(store.get_document_page_hashes(doc_id))
+                continue
 
-        boxes_by_page: dict[int, list[dict[str, Any]]] = {}
-        pages = extract_pages(
-            resolved_path,
-            enable_ocr=config.enable_ocr,
-            ocr_engine=config.ocr_engine,
-            ocr_model=config.ocr_model,
-            enable_vision_parsing=config.enable_vision_parsing,
-            provider=provider,
-            llm_model=config.llm_model,
-            ollama_host=config.ollama_host,
-            out_boxes=boxes_by_page,
-        )
-        if not pages:
-            empty += 1
+            boxes_by_page: dict[int, list[dict[str, Any]]] = {}
+            pages = extract_pages(
+                resolved_path,
+                enable_ocr=config.enable_ocr,
+                ocr_engine=config.ocr_engine,
+                ocr_model=config.ocr_model,
+                enable_vision_parsing=config.enable_vision_parsing,
+                provider=provider,
+                llm_model=config.llm_model,
+                ollama_host=config.ollama_host,
+                out_boxes=boxes_by_page,
+            )
+            if not pages:
+                empty += 1
+                continue
+            if resolved_path.suffix.lower() == ".pdf" and not boxes_by_page:
+                boxes_by_page = _extract_pdf_boxes_by_page(resolved_path)
+        except Exception as exc:
+            failed_files.append({"filename": resolved_path.name, "error": str(exc)})
             continue
-        if resolved_path.suffix.lower() == ".pdf" and not boxes_by_page:
-            boxes_by_page = _extract_pdf_boxes_by_page(resolved_path)
 
         stored_page_hashes = (
             store.get_document_page_hashes(doc_id) if prev_file_sha is not None else {}
@@ -1086,6 +1187,14 @@ def sync_paths(
                             text,
                             provider,
                             config.llm_model,
+                            policy_context={
+                                "license_key": config.license_key,
+                                "config_file": str(config.config_file),
+                                "provider": config.provider,
+                                "model": config.llm_model,
+                                "workspace": config.active_workspace,
+                                "purpose": "contextual_ingest",
+                            },
                         )
                         contextual = (
                             f"{header}\n[Context: {summary}]\n{text}"
@@ -1195,4 +1304,5 @@ def sync_paths(
         ocr_warning=ocr_warning,
         pages_indexed=total_pages_indexed,
         pages_skipped=total_pages_skipped,
+        failed=failed_files,
     )

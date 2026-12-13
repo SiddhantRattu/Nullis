@@ -240,7 +240,7 @@ def quick_add_path(
     cfg = RagConfig.load(config_path=config_path, active_workspace=ws_override)
     if project_root is not None and not is_packaged_windows_app():
         resolved_root = Path(project_root).resolve()
-        cfg.index_dir = resolved_root / "data" / "index"
+        cfg.index_dir = resolved_root / "index"
         cfg.logs_dir = resolved_root / "logs"
     cfg.ensure_dirs()
     target_ws = cfg.active_workspace
@@ -282,6 +282,17 @@ def quick_add_path(
         pass
 
     # Fallback: direct local sync when desktop app/server is not running
+    vault_meta = cfg.index_dir / "vault_meta.json"
+    vault_locked = bool(list(cfg.index_dir.rglob("*.db.nlsv")))
+    if not vault_locked and vault_meta.exists():
+        try:
+            vm = json.loads(vault_meta.read_text(encoding="utf-8"))
+            vault_locked = bool(vm.get("sealed_files"))
+        except Exception:
+            vault_locked = True
+    if vault_locked:
+        raise RuntimeError("Workspace Vault is locked. Unlock Vault in Nullis before syncing files.")
+
     ws_mgr = WorkspaceManager(cfg.index_dir)
     store = ws_mgr.open_store(target_ws)
     try:

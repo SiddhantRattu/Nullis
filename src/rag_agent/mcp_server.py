@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Request
 
+from rag_agent import __version__
 from rag_agent.config import RagConfig
 from rag_agent.duckdb_tool import execute_table_query
 from rag_agent.store import HybridStore
@@ -237,7 +238,7 @@ class LocalMCPServer:
                 "result": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "nullis-mcp", "version": "0.2.2"},
+                    "serverInfo": {"name": "nullis-mcp", "version": __version__},
                     "schemaPins": dict(self._pins),
                 },
             }

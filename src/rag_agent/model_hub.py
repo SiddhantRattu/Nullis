@@ -115,12 +115,16 @@ def extract_quant_label(filename: str) -> str:
 
 def recommended_llama_backend(hw: dict[str, Any]) -> str:
     """Return the recommended llama-server acceleration backend for current hardware."""
-    has_nvidia = bool(hw.get("gpus"))
-    if os.name == "nt":
-        return "cuda" if has_nvidia else "cpu"
+    gpus = hw.get("gpus") or []
+    has_nvidia = any(str(g.get("vendor") or "nvidia").lower() == "nvidia" for g in gpus)
+    has_vulkan_gpu = any(str(g.get("vendor") or "").lower() in {"amd", "intel"} for g in gpus)
     if sys.platform == "darwin":
         return "metal"
-    return "cuda" if has_nvidia else "cpu"
+    if has_nvidia:
+        return "cuda"
+    if has_vulkan_gpu:
+        return "vulkan"
+    return "cpu"
 
 
 def _gated_access_error(repo_id: str, status_code: int) -> RuntimeError:
@@ -177,6 +181,8 @@ def list_installed_models(models_dir: Path) -> list[dict[str, Any]]:
     for path in sorted(root.iterdir()):
         if not path.is_file() or path.suffix.lower() != ".gguf":
             continue
+        if "mmproj" in path.name.lower():
+            continue
         stat = path.stat()
         items.append(
             {
@@ -193,29 +199,84 @@ def list_installed_models(models_dir: Path) -> list[dict[str, Any]]:
 def compute_hardware_fit(entry: dict[str, Any], hw: dict[str, Any]) -> tuple[str, str]:
     """Score how well a GGUF model fits the user's GPU VRAM and system RAM."""
     gpus = hw.get("gpus") or []
-    max_vram_gb = max((float(g.get("vram_total_gb") or 0.0) for g in gpus), default=0.0)
+    total_vram_gb = sum(float(g.get("vram_total_gb") or 0.0) for g in gpus)
+    gpu_count = len(gpus)
     total_ram_gb = float(((hw.get("ram") or {}).get("total_gb")) or 0.0)
     min_vram = float(entry.get("min_vram_gb") or 0.0)
     min_ram = float(entry.get("min_ram_gb") or 0.0)
     size_gb = float(entry.get("size_gb") or 0.0)
+    is_moe = bool(entry.get("is_moe"))
+    active_b = float(entry.get("active_params_b") or 0.0)
 
-    if total_ram_gb > 0 and total_ram_gb < max(min_ram - 0.5, size_gb + 1.5):
-        return "too_large", f"Needs ~{min_ram:.0f} GB RAM"
+    vram_fits_cleanly = total_vram_gb >= max(min_vram, size_gb + 0.8)
+    moe_ram_budget = total_vram_gb + (total_ram_gb * 0.65 if total_ram_gb >= 24.0 else 0.0)
+    moe_active_fits = (total_vram_gb >= max(4.0, active_b * 0.85)) or (total_ram_gb >= max(min_ram, size_gb + 2.0))
+    moe_fits_hybrid = is_moe and moe_active_fits and moe_ram_budget >= (size_gb + 1.5)
 
-    if max_vram_gb >= max(min_vram, size_gb + 0.8):
-        if min_vram <= 4.5 and max_vram_gb >= 6.0:
-            return "recommended", f"Recommended · fits {max_vram_gb:.1f} GB GPU"
-        if min_vram > 4.5 and max_vram_gb >= min_vram:
-            return "recommended", f"Recommended · fits {max_vram_gb:.1f} GB GPU"
-        return "fits", f"Fits {max_vram_gb:.1f} GB GPU"
+    if not vram_fits_cleanly and not moe_fits_hybrid:
+        if total_ram_gb > 0 and total_ram_gb < max(min_ram - 0.5, size_gb + 1.5):
+            return "too_large", f"Needs ~{min_ram:.0f} GB GPU/RAM"
 
-    if max_vram_gb > 0.0 and min_vram == 0.0:
+    vram_tag = f"{gpu_count}× GPU · {total_vram_gb:.0f} GB" if gpu_count > 1 else f"{total_vram_gb:.1f} GB GPU"
+    if vram_fits_cleanly:
+        if min_vram <= 4.5 and total_vram_gb >= 6.0:
+            return "recommended", f"Recommended · fits {vram_tag}"
+        if min_vram > 4.5 and total_vram_gb >= min_vram:
+            return "recommended", f"Recommended · fits {vram_tag}"
+        return "fits", f"Fits {vram_tag}"
+
+    if moe_fits_hybrid:
+        return "fits", f"Fits MoE hybrid ({total_vram_gb:.0f} GB GPU + {total_ram_gb:.0f} GB RAM)"
+
+    if total_vram_gb > 0.0 and min_vram == 0.0:
         return "fits", "Fits GPU / CPU easily"
-    if max_vram_gb > 0.0:
-        return "cpu_slow", f"Partial GPU offload ({max_vram_gb:.1f} GB VRAM)"
+    if total_vram_gb > 0.0:
+        return "cpu_slow", f"Partial GPU offload ({vram_tag})"
     if min_vram == 0.0:
         return "recommended", "Recommended for CPU mode"
-    return "cpu_slow", f"Runs on CPU RAM ({total_ram_gb:.0f} GB)"
+    if total_ram_gb >= max(min_ram, size_gb + 3.0):
+        return "cpu_slow", f"Runs on system RAM ({total_ram_gb:.0f} GB)"
+    return "too_large", f"Needs ~{min_ram:.0f} GB RAM"
+
+
+_DEFAULT_CATALOG_FILENAME = "models_catalog.json"
+_OVERRIDE_CATALOG_FILENAME = "models_catalog_override.json"
+
+
+def load_models_catalog_payload(models_dir: Path | None = None) -> dict[str, Any]:
+    """Load catalog metadata + entries from user override or bundled models_catalog.json."""
+    candidates: list[Path] = []
+    if models_dir is not None:
+        candidates.append(Path(models_dir) / _OVERRIDE_CATALOG_FILENAME)
+    candidates.append(Path(__file__).with_name(_DEFAULT_CATALOG_FILENAME))
+
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("models"), list) and data["models"]:
+                    return {
+                        "schema_version": int(data.get("schema_version") or 1),
+                        "updated_at": str(data.get("updated_at") or ""),
+                        "source": str(data.get("source") or path.name),
+                        "models": list(data["models"]),
+                        "apex_presets": list(data.get("apex_presets") or []),
+                    }
+            except Exception:
+                continue
+
+    return {
+        "schema_version": 1,
+        "updated_at": "builtin",
+        "source": "builtin-fallback",
+        "models": [copy.deepcopy(m) for m in CURATED_HF_MODELS],
+        "apex_presets": [],
+    }
+
+
+def load_models_catalog(models_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return list of curated/custom catalog model entries."""
+    return load_models_catalog_payload(models_dir)["models"]
 
 
 def build_catalog(
@@ -228,7 +289,7 @@ def build_catalog(
     """Build curated catalog entries annotated with install state and hardware fit."""
     installed_map = {m["filename"]: m for m in list_installed_models(models_dir)}
     out: list[dict[str, Any]] = []
-    for entry in CURATED_HF_MODELS:
+    for entry in load_models_catalog(models_dir):
         item = copy.deepcopy(entry)
         local_meta = installed_map.get(item["filename"])
         fit, fit_label = compute_hardware_fit(item, hw)
@@ -241,6 +302,141 @@ def build_catalog(
         item["fit_label"] = fit_label
         out.append(item)
     return out
+
+
+_TIER_PICK_IDS: dict[str, tuple[str, str, str]] = {
+    "tier_8gb_cpu": ("qwen2.5-1.5b", "qwen2.5-3b", "qwen3-4b"),
+    "tier_16gb_ram_or_6gb_gpu": ("qwen2.5-3b", "qwen3-4b", "gemma-3-4b-vision"),
+    "tier_8gb_gpu": ("qwen2.5-3b", "qwen3-4b", "qwen3-8b"),
+    "tier_12_16gb_gpu": ("qwen3-4b", "qwen3-8b", "qwen3-14b"),
+    "tier_24gb_gpu": ("qwen3-8b", "qwen3-30b-a3b", "qwen3-32b"),
+    "tier_32_48gb_gpu": ("qwen3-14b", "qwen3-32b", "llama-3.3-70b"),
+    "tier_64_128gb_workstation": ("qwen3-30b-a3b", "llama-3.3-70b", "qwen3-235b-a22b"),
+    "tier_160_1000gb_cluster": ("qwen3-30b-a3b", "qwen3-235b-a22b", "deepseek-r1-671b"),
+}
+
+
+def select_brain_picks(
+    catalog: list[dict[str, Any]],
+    hw: dict[str, Any],
+) -> dict[str, Any]:
+    """Choose 3 tailored picks (Fast & Light, Balanced, Deep Thinker) for 8 GB to 1,000 GB hardware."""
+    from rag_agent.server.hardware import compute_hardware_profile
+
+    gpus = hw.get("gpus") or []
+    total_ram = float(((hw.get("ram") or {}).get("total_gb")) or 0.0)
+    profile = compute_hardware_profile(total_ram, gpus)
+    tier_id = profile["tier_id"]
+
+    by_id = {str(m.get("id")): m for m in catalog if m.get("id")}
+    fast_id, bal_id, deep_id = _TIER_PICK_IDS.get(tier_id, _TIER_PICK_IDS["tier_8gb_gpu"])
+    usable = [m for m in catalog if m.get("fit") != "too_large"] or list(catalog)
+    usable_sorted = sorted(usable, key=lambda m: float(m.get("size_gb") or 0.0))
+
+    fast_item = by_id.get(fast_id) or (usable_sorted[0] if usable_sorted else None)
+    bal_item = by_id.get(bal_id) or next((m for m in usable_sorted if m.get("fit") == "recommended"), usable_sorted[min(len(usable_sorted) - 1, 1)] if usable_sorted else None)
+    deep_item = by_id.get(deep_id) or (usable_sorted[-1] if usable_sorted else None)
+
+    if tier_id == "tier_160_1000gb_cluster":
+        budget = max(float(profile["total_vram_gb"]), float(profile["moe_budget_gb"]))
+        if budget < 420.0 and "qwen3-235b-a22b" in by_id:
+            deep_item = by_id["qwen3-235b-a22b"]
+            bal_item = by_id.get("llama-3.3-70b", bal_item)
+
+    return {
+        "tier_id": tier_id,
+        "tier_label": profile["tier_label"],
+        "hardware_summary": profile["hardware_summary"],
+        "gpu_count": profile["gpu_count"],
+        "total_vram_gb": profile["total_vram_gb"],
+        "ram_total_gb": profile["ram_total_gb"],
+        "effective_budget_gb": profile["effective_budget_gb"],
+        "moe_budget_gb": profile["moe_budget_gb"],
+        "supports_multi_gpu": profile["supports_multi_gpu"],
+        "fast": fast_item,
+        "balanced": bal_item,
+        "deep": deep_item,
+    }
+
+
+def _is_valid_catalog_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    from rag_agent.tools_extra import _is_safe_public_url
+
+    parsed = urlparse((url or "").strip())
+    if parsed.username or parsed.password or not parsed.hostname:
+        return False
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if scheme == "http":
+        return host in {"127.0.0.1", "localhost", "::1"}
+    if scheme == "https":
+        return host in {"127.0.0.1", "localhost", "::1"} or _is_safe_public_url(url)
+    return False
+
+
+def refresh_catalog_from_url(
+    models_dir: Path,
+    url: str,
+    *,
+    timeout_s: float = 12.0,
+) -> dict[str, Any]:
+    """Explicit user-triggered catalog refresh (validates schema before writing override)."""
+    from urllib.parse import urljoin
+
+    clean_url = str(url or "").strip()
+    if not _is_valid_catalog_url(clean_url):
+        raise ValueError("Catalog URL must use a public https:// host (or local loopback http://127.0.0.1).")
+
+    raw_bytes = bytearray()
+    max_bytes = 2 * 1024 * 1024
+    current_url = clean_url
+    with httpx.Client(follow_redirects=False, timeout=timeout_s) as client:
+        for _ in range(4):
+            with client.stream("GET", current_url, headers={"User-Agent": "Nullis"}) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    loc = resp.headers.get("location") or ""
+                    next_url = urljoin(current_url, loc)
+                    if not loc or not _is_valid_catalog_url(next_url):
+                        raise ValueError("Blocked redirect to unsafe catalog URL.")
+                    current_url = next_url
+                    continue
+                resp.raise_for_status()
+                for chunk in resp.iter_bytes(chunk_size=16384):
+                    if len(raw_bytes) + len(chunk) > max_bytes:
+                        raise ValueError("Remote catalog exceeds maximum allowed size (2 MB).")
+                    raw_bytes.extend(chunk)
+                break
+        else:
+            raise ValueError("Too many redirects fetching catalog.")
+
+    data = json.loads(bytes(raw_bytes).decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list) or not data["models"]:
+        raise ValueError("Remote catalog JSON must contain a non-empty 'models' list.")
+    valid_models: list[dict[str, Any]] = []
+    for item in data["models"]:
+        if not isinstance(item, dict):
+            continue
+        validate_repo_id(str(item.get("repo_id") or ""))
+        validate_gguf_filename(str(item.get("filename") or ""))
+        if item.get("mmproj_filename"):
+            validate_gguf_filename(str(item.get("mmproj_filename") or ""))
+        valid_models.append(item)
+    if not valid_models:
+        raise ValueError("No valid GGUF entries in remote catalog.")
+    base_dir = Path(models_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    out_payload = {
+        "schema_version": int(data.get("schema_version") or 1),
+        "updated_at": str(data.get("updated_at") or datetime.now(timezone.utc).date().isoformat()),
+        "source": clean_url,
+        "models": valid_models,
+    }
+    (base_dir / _OVERRIDE_CATALOG_FILENAME).write_text(
+        json.dumps(out_payload, indent=2),
+        encoding="utf-8",
+    )
+    return {"ok": True, "count": len(valid_models), "updated_at": out_payload["updated_at"]}
 
 
 def search_hf_gguf_models(
@@ -675,6 +871,20 @@ class HFDownloadManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
 
+    def _prune_jobs_locked(self, max_keep: int = 50) -> None:
+        if len(self._jobs) <= max_keep:
+            return
+        finished = [
+            (str(j.get("updated_at") or j.get("created_at") or ""), jid)
+            for jid, j in self._jobs.items()
+            if j.get("status") not in {"queued", "downloading", "extracting"}
+        ]
+        finished.sort()
+        to_remove = len(self._jobs) - max_keep
+        for _, jid in finished[:to_remove]:
+            self._jobs.pop(jid, None)
+            self._cancel_events.pop(jid, None)
+
     def _snapshot(self, job: dict[str, Any]) -> dict[str, Any]:
         return copy.deepcopy(job)
 
@@ -711,10 +921,12 @@ class HFDownloadManager:
         repo_id: str,
         filename: str | None = None,
         model_id: str | None = None,
+        mmproj_filename: str | None = None,
         token: str = "",
     ) -> dict[str, Any]:
         clean_repo = validate_repo_id(repo_id)
         clean_filename = validate_gguf_filename(filename) if filename and str(filename).strip() else ""
+        clean_mmproj = validate_gguf_filename(mmproj_filename) if mmproj_filename and str(mmproj_filename).strip() else ""
         base_dir = models_dir if isinstance(models_dir, Path) else Path(models_dir)
         base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -749,11 +961,12 @@ class HFDownloadManager:
                     return self._snapshot(existing_job)
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
+            self._prune_jobs_locked()
             snap = self._snapshot(job)
 
         thread = threading.Thread(
             target=self._run_model_download,
-            args=(job_id, base_dir, clean_repo, clean_filename, token, cancel_ev),
+            args=(job_id, base_dir, clean_repo, clean_filename, token, cancel_ev, clean_mmproj),
             name=f"nullis-hf-dl-{job_id}",
             daemon=True,
         )
@@ -768,6 +981,7 @@ class HFDownloadManager:
         filename: str,
         token: str,
         cancel_ev: threading.Event,
+        mmproj_filename: str = "",
     ) -> None:
         part_path: Path | None = None
         try:
@@ -862,6 +1076,31 @@ class HFDownloadManager:
                     return
 
             os.replace(part_path, target_path)
+            if mmproj_filename:
+                try:
+                    mm_target = safe_model_path(models_dir, mmproj_filename)
+                    if not mm_target.is_file():
+                        mm_part = Path(str(mm_target) + ".part")
+                        mm_url = f"https://huggingface.co/{repo_id}/resolve/main/{mmproj_filename}"
+                        mm_headers = {"Authorization": f"Bearer {token}"} if token else {}
+                        timeout_mm = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
+                        with httpx.Client(follow_redirects=True, timeout=timeout_mm) as mm_client:
+                            with mm_client.stream("GET", mm_url, headers=mm_headers) as mm_resp:
+                                mm_resp.raise_for_status()
+                                with open(mm_part, "wb") as mm_fh:
+                                    for mm_chunk in mm_resp.iter_bytes(chunk_size=_MODEL_DOWNLOAD_CHUNK):
+                                        if cancel_ev.is_set():
+                                            mm_fh.close()
+                                            mm_part.unlink(missing_ok=True)
+                                            break
+                                        if mm_chunk:
+                                            mm_fh.write(mm_chunk)
+                                if not cancel_ev.is_set():
+                                    os.replace(mm_part, mm_target)
+                    if mm_target.is_file():
+                        Path(str(target_path) + ".mmproj").write_text(mm_target.name, encoding="utf-8")
+                except Exception:
+                    pass
             final_size = target_path.stat().st_size
             self._update_job(
                 job_id,
@@ -920,6 +1159,7 @@ class HFDownloadManager:
                     return self._snapshot(existing_job)
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
+            self._prune_jobs_locked()
             snap = self._snapshot(job)
 
         thread = threading.Thread(

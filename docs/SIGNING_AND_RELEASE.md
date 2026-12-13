@@ -1,28 +1,6 @@
-# Nullis Code Signing, Ed25519 Licensing & Release Guide
+# Nullis Code Signing & Release Guide
 
-## 1. Asymmetric Ed25519 License Key Architecture (`NULLIS2.*`)
-
-Nullis ships **only the 32-byte Ed25519 public key** inside the client application (`src/rag_agent/enterprise.py`). No signing secret exists in shipped binaries or source code, preventing offline key forgery.
-
-### Generating Your Vendor Signing Keypair
-Run once on your secure build/billing machine (never commit the private key):
-
-```powershell
-.\.venv\Scripts\python.exe -m rag_agent license keygen --out-dir .\private_keys
-```
-
-* Embed the generated **public key** (`DEFAULT_PUBLIC_KEY_B64` in `src/rag_agent/enterprise.py`, or inject via `RAG_LICENSE_PUBLIC_KEY`).
-* Store the **private key** only on your billing/fulfillment server (e.g. Stripe/LemonSqueezy webhook) in `NULLIS_LICENSE_PRIVATE_KEY`.
-
-### Issuing Customer License Keys
-```powershell
-$env:NULLIS_LICENSE_PRIVATE_KEY = "<your-base64-private-key>"
-.\.venv\Scripts\python.exe -m rag_agent license issue --org "Acme Corp" --tier pro --seats 5 --expires 2027-12-31
-```
-
----
-
-## 2. Windows Installer Release Pipeline (`Nullis-Setup-<ver>.exe`)
+## 1. Windows Installer Release Pipeline (`Nullis-Setup-<ver>.exe`)
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs the offline test suite, builds `Nullis.exe` (PyInstaller pure-ONNX) and `Nullis-Setup-<ver>.exe` (Inno Setup 6), computes `SHA256SUMS.txt`, and publishes a GitHub Release on every `v*` tag push.
 
@@ -39,9 +17,9 @@ Once `AZURE_SIGNING_ACCOUNT` is set, `.github/workflows/release.yml` pins `.NET 
 ### Microsoft Store MSIX Builds (Policy 10.2.3 Compliant)
 Run [`scripts/build_msix.ps1`](../scripts/build_msix.ps1) against [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) (optionally with `-FetchVulkanLlamaServer`) to bundle a Store-compliant Vulkan `llama-server` runtime inside `runtime/llama-server` while disabling in-app runtime installers.
 
-### Cutting a Release (`v0.2.2`)
+### Cutting a Release (`v0.2.5`)
 ```powershell
-git tag v0.2.2
-git push origin v0.2.2
+git tag v0.2.5
+git push origin v0.2.5
 ```
 You can also trigger a test build anytime via **Actions → Release Nullis Installers → Run workflow** (`workflow_dispatch`).

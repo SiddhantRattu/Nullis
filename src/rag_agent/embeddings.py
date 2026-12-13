@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import ollama
 from huggingface_hub import HfApi, hf_hub_download
@@ -150,7 +151,10 @@ class OllamaEmbedder:
 
     def __init__(self, config: RagConfig) -> None:
         self.config = config
-        self.client = ollama.Client(host=config.ollama_host)
+        self.client = ollama.Client(
+            host=config.ollama_host,
+            timeout=httpx.Timeout(connect=3.0, read=120.0, write=30.0, pool=5.0),
+        )
         self._use_nomic_prefix = "nomic" in config.embed_model.lower()
 
     def embed_documents(self, texts: list[str], batch_size: int = 32) -> np.ndarray:
@@ -176,6 +180,8 @@ class OllamaEmbedder:
         text = f"search_query: {query}" if self._use_nomic_prefix else query
         resp = self.client.embed(model=self.config.embed_model, input=text)
         embeddings = resp["embeddings"] if isinstance(resp, dict) else resp.embeddings
+        if not embeddings:
+            raise RuntimeError(f"Ollama returned empty embeddings for model '{self.config.embed_model}'.")
         vec = np.asarray(embeddings[0], dtype=np.float32)
         norm = float(np.linalg.norm(vec))
         if norm > 0.0:

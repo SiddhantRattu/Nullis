@@ -133,7 +133,10 @@ export function registerKnowledgeView() {
       panel.innerHTML = `
         <header class="topbar">
           <h2><span class="general-only">My Files</span><span class="dev-only">Knowledge Base &amp; Retrieval Debugger</span></h2>
-          <button class="btn btn-primary dev-only" id="btn-sync-now">Sync Watched Folders</button>
+          <div class="topbar-group">
+            <button class="btn btn-ghost" id="btn-kb-reindex" title="Re-compute embeddings for all existing files using your current embedding model">${icon("refresh")} Re-index Files</button>
+            <button class="btn btn-primary dev-only" id="btn-sync-now">Sync Watched Folders</button>
+          </div>
         </header>
 
         <div class="grid-2">
@@ -155,18 +158,19 @@ export function registerKnowledgeView() {
             <h3><span class="general-only">Add Files</span><span class="dev-only">Upload Documents</span></h3>
             <div class="dropzone" id="dropzone">
               <div class="muted">${icon("upload")}</div>
-              <p style="margin:6px 0 4px;">Drag &amp; drop files here or click to upload</p>
+              <p style="margin:6px 0 4px;">Drop files or click to browse</p>
               <div class="format-pills">
                 <span class="ext-badge">PDF</span>
                 <span class="ext-badge">DOCX</span>
                 <span class="ext-badge">PPTX</span>
                 <span class="ext-badge">XLSX</span>
+                <span class="ext-badge">XLSM</span>
                 <span class="ext-badge">CSV</span>
                 <span class="ext-badge">MD</span>
                 <span class="ext-badge">TXT</span>
               </div>
               <button type="button" class="btn btn-primary btn-sm" id="btn-browse-files">Browse Files</button>
-              <input type="file" id="file-input" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.csv" hidden>
+              <input type="file" id="file-input" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.geojson,.json,.xml,.cdl,.r" hidden>
             </div>
             <div class="row-gap mt-sm wrap">
               <label class="check-label"><input type="checkbox" id="ingest-ocr"> <span class="general-only">Read scanned PDFs &amp; images</span><span class="dev-only">OCR (Scanned PDFs)</span></label>
@@ -182,18 +186,20 @@ export function registerKnowledgeView() {
             <h3><span class="general-only">Your Files</span><span class="dev-only">Indexed Documents</span></h3>
             <input type="text" id="kb-doc-filter" placeholder="Filter files..." style="max-width: 240px;">
           </div>
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Filename</th>
-                <th>Pages/Sheets</th>
-                <th class="dev-only">Chunks</th>
-                <th>Added</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="kb-docs-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Filename</th>
+                  <th>Pages/Sheets</th>
+                  <th class="dev-only">Chunks</th>
+                  <th>Added</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="kb-docs-body"></tbody>
+            </table>
+          </div>
         </div>
 
         <div class="grid-2 dev-only">
@@ -350,6 +356,30 @@ export function registerKnowledgeView() {
           await loadKnowledgeBase();
         } catch (err) {
           showToast(err.message, "err");
+        }
+      });
+
+      $("btn-kb-reindex").addEventListener("click", async () => {
+        const ws = $("kb-ws-select").value || appState.workspace;
+        const btn = $("btn-kb-reindex");
+        const prev = btn.innerHTML;
+        btn.disabled = true;
+        btn.textContent = "Re-indexing...";
+        $("upload-status").textContent = `Re-indexing '${ws}' with current embedding model...`;
+        try {
+          const res = await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/reindex`, {
+            method: "POST",
+          });
+          $("upload-status").textContent = `Re-indexed ${res.documents || 0} file(s), ${res.chunks || 0} chunks (${res.embed_model || ""}, dim=${res.embed_dim || 0})`;
+          showToast(`Re-indexed '${ws}' (${res.chunks || 0} chunks)`, "ok");
+          emit("app:refresh");
+          await loadKnowledgeBase();
+        } catch (err) {
+          $("upload-status").textContent = `Re-index error: ${err.message}`;
+          showToast(err.message || "Re-index failed", "err", 5000);
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = prev;
         }
       });
 

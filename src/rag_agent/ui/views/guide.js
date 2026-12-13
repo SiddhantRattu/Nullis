@@ -8,7 +8,7 @@ const GUIDE_CATEGORIES = [
   { id: "chat", label: "Ask & Verify", mode: "both" },
   { id: "files", label: "Files & Tables", mode: "both" },
   { id: "models", label: "AI Models", mode: "both" },
-  { id: "pro", label: "Nullis Pro", mode: "both" },
+  { id: "geo", label: "Nullis Geo", mode: "both" },
   { id: "compliance", label: "Architecture & MCP", mode: "dev" },
   { id: "shortcuts", label: "Shortcuts & CLI", mode: "dev" },
   { id: "troubleshooting", label: "Help & Fixes", mode: "both" },
@@ -52,13 +52,14 @@ const GUIDE_SECTIONS = [
     category: "chat",
     mode: "general",
     badge: "Answers You Can Trust",
-    title: "Three Chat Modes & Verified Answers",
-    summary: "Pick the best mode for your task and spot verified facts at a glance.",
+    title: "Four Chat Modes, Quick Replies & Verified Answers",
+    summary: "Pick the right mode for your task—with instant Quick Replies and anti-hallucination grounding.",
     bullets: [
-      "Ask My Files: Answers using only your uploaded documents and shows clickable [filename, p.X] page links.",
-      "General Chat: Great for brainstorming, drafting emails, rewriting text, or quick math even without files.",
-      "Spreadsheets & Charts: Turns Excel and CSV spreadsheets into exact totals, comparisons, and clean downloadable charts.",
-      "Simple Trust Badges: Green ('Verified in your files') means every claim matched your sources; Amber ('Double-check source') highlights items to review closely.",
+      "General Chat (Default): Brainstorm, draft, or attach files/images directly (stays isolated from saved workspace files). Simple greetings and short questions use Quick Replies for instant answers, and toggling Web enables live search.",
+      "Ask My Files: Searches only your saved workspace documents and shows clickable [filename, p.X] page links.",
+      "Spreadsheets & Charts: Queries Excel and CSV files with DuckDB SQL and renders clean downloadable SVG charts.",
+      "Deep Research: Builds an editable multi-step Plan across live Web + your files, synthesizes a cited report, and saves Evidence Locker snapshots.",
+      "Simple Trust Badges: Green ('Verified in your files') means claims matched your sources; fabricated web links are automatically stripped.",
     ],
     actions: [{ label: "Go to Chat", view: "chat" }],
   },
@@ -67,13 +68,13 @@ const GUIDE_SECTIONS = [
     category: "chat",
     mode: "dev",
     badge: "Grounding",
-    title: "3-Mode Chat, CiteFix & Conformal Trust Score",
-    summary: "Switch agent modes per task while inspecting deterministic citation verification.",
+    title: "4-Mode Chat, Quick Replies, Deep Research & Trust Score",
+    summary: "Adaptive thinking speed in General Chat plus deterministic URL/citation grounding across all 4 modes.",
     bullets: [
-      "Workspace RAG: Answers strictly from active indexed documents and tables with inline [filename, p.X] citations and unanswerable refusal.",
-      "General Mode: Works on empty workspaces for drafting, coding, math, and saving cross-session preferences via save_user_memory.",
-      "Data Analyst Mode: Runs read-only DuckDB SQL queries over workspace CSV/XLSX files and renders monochrome SVG charts.",
-      "Trust Score & CiteFix: Fuses retrieval margin, CiteFix numerical/claim matching, logprob confidence, and optional neural span checks into Verified / Verify / Abstain tiers.",
+      "General Chat (Default): Isolated from saved workspace files (reads explicit attachments only, CaMeL-isolated from web search). Uses _effective_think (Quick Replies) for greetings/meta/short turns while preserving full thinking on coding and analysis.",
+      "Workspace RAG (Ask My Files): Strictly grounded retrieval with Smart Auto-Scope, CiteFix Auto-Attribution, PDF BBox Inspector, and Conformal Trust Score (Verified / Verify / Abstain).",
+      "Data Analyst (Spreadsheets & Charts): query_table-first DuckDB SQL (NA nullstr handling, TRY_CAST + NULLS LAST), XML tool-parse retry recovery, and clean SVG charts with hidden raw JSON.",
+      "Deep Research: Interactive Plan -> Approve -> Execute -> Synthesize across DDG/HN/arXiv/GitHub + local files with Deep Reflection, ONNX web reranking, Files-vs-Web table, Evidence Locker, and ungrounded-URL filtering.",
     ],
     actions: [{ label: "Go to Chat", view: "chat" }],
   },
@@ -82,10 +83,11 @@ const GUIDE_SECTIONS = [
     category: "files",
     mode: "general",
     badge: "Private Storage",
-    title: "Adding Files, Folders & Scanned PDFs",
+    title: "Adding Files, Extract to Table & Scanned PDFs",
     summary: "Everything you add stays strictly inside a local folder on your PC.",
     bullets: [
-      "Supported Formats: PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV, Markdown, and plain text.",
+      "Supported Formats: PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV, Markdown, and plain text (plus direct Ctrl+V paste and drag-and-drop in Chat, plus GeoJSON/TSV/XML/CDL when Nullis Geo is active).",
+      "Extract to Table: Pull structured columns across all documents in your workspace into a clean CSV table.",
       "Scanned PDFs: Turn on 'Read scanned PDFs & images' before uploading scans, receipts, or photographed pages.",
       "Projects: Separate work, personal, or client documents into dedicated Projects so files never mix.",
     ],
@@ -126,6 +128,20 @@ const GUIDE_SECTIONS = [
     ],
   },
   {
+    id: "nullis-geo-section",
+    category: "quickstart",
+    mode: "both",
+    badge: "Nullis Geo",
+    title: "Dedicated Nullis Geo Section (On / Off)",
+    summary: "Toggle Nullis Geo independently for scientific, student, and geospatial workflows.",
+    bullets: [
+      "Dedicated Section: Open Nullis Geo in the sidebar to turn Geo Mode On or Off anytime without cluttering standard Nullis.",
+      "Nullis Apex Geo Bridge: Connect your local PyTorch checkpoint server (serve_apex.py) right inside the Nullis Geo view, or use any open GGUF / Ollama model.",
+      "Built-In Geo Tools: Includes CF-1.8/STAC/Darwin Core normalization, -9999 sentinel handling, GDAL/PyQGIS/GeoPandas scripts, watershed sample data, and step-by-step instructions.",
+    ],
+    actions: [{ label: "Open Nullis Geo", view: "geo" }],
+  },
+  {
     id: "models-hardware-dev",
     category: "models",
     mode: "dev",
@@ -144,26 +160,26 @@ const GUIDE_SECTIONS = [
   },
   {
     id: "pro-suite-guide",
-    category: "pro",
+    category: "geo",
     mode: "both",
-    badge: "Nullis Pro",
-    title: "Nullis Pro Business & Compliance Tools",
-    summary: "Optional upgrades for accounting, legal teams, and regulated workplaces.",
+    badge: "Open Source",
+    title: "100% Free & Open-Weight Local Stack",
+    summary: "Run all Nullis features locally under Apache-2.0 with zero paid API keys or subscriptions.",
     bullets: [
-      "Review Matrix: Compare dozens of contracts or invoices in a structured spreadsheet grid with verbatim page quotes and Excel/Word export.",
-      "Reconcile & Diff (Pro): Cross-check PDF reports against Excel/CSV totals and spot exact wording changes between contract versions.",
-      "Encrypted Vault & PII Privacy: Lock your local files with Windows sign-in (DPAPI) or a passphrase, and mask/pseudonymize emails, SSNs, IBANs, and card numbers before AI calls.",
+      "Zero Paid Runtime APIs: Built-in Hugging Face GGUF engine (llama-server), Ollama, CPU ONNX embeddings & reranker, and DuckDB SQL all run 100% locally on your hardware.",
+      "Human-in-the-Loop Controls: Deep Research stops at an editable plan checkpoint before execution, and clickable [filename, p.X] page proofs let you verify every claim.",
+      "Toggleable Nullis Geo: Switch Five-Pillar scientific & geospatial workflows On or Off anytime from the Nullis Geo sidebar tab.",
     ],
     actions: [
-      { label: "Open Pro Suite", view: "pro-hub" },
-      { label: "Open Reconcile & Diff", view: "pro-reconcile" },
+      { label: "Open AI Models", view: "models" },
+      { label: "Open Nullis Geo", view: "geo" },
     ],
   },
   {
     id: "compliance-mcp",
     category: "compliance",
     mode: "dev",
-    badge: "v0.2.2",
+    badge: "v0.2.5",
     title: "EU AI Act Art. 50 Provenance, Local MCP & GRPO",
     summary: "Cryptographic export signatures, read-only local MCP access, and restraint-safe fine-tuning.",
     bullets: [
@@ -197,7 +213,6 @@ const GUIDE_SECTIONS = [
     summary: "Resolve the most common hiccups in seconds.",
     bullets: [
       "AI Paused banner appears: Click Reconnect at the top right, or open AI Models to pick a built-in offline model.",
-      "Files won't upload because Vault is Locked: Open Pro Suite and click Unlock Vault first.",
       "Scanned PDF has blank or missing text: In My Files, check 'Read scanned PDFs & images' before uploading again.",
       "Keyboard Shortcuts: Press Ctrl+K anytime to jump anywhere, Ctrl+B to fold the sidebar, or Ctrl+Shift+L to change Light/Dark theme.",
     ],
@@ -312,12 +327,9 @@ function renderGuideCards() {
 
   host.querySelectorAll(".btn-guide-nav").forEach((btn) => {
     btn.addEventListener("click", () => {
-      let target = btn.dataset.nav;
-      if ((target === "pro-reconcile" || target === "pro-matrix") && !appState.proActive) {
-        target = "pro-hub";
-      }
+      const target = btn.dataset.nav;
       if (target && !getViews().some((v) => v.id === target)) {
-        showToast("Nullis Pro plugin is not installed in this Community build.", "info");
+        showToast("This view is not available in the current build.", "info");
         return;
       }
       if (target) navigate(target);
@@ -340,7 +352,7 @@ export function registerGuideView() {
       panel.innerHTML = `
         <header class="topbar">
           <div>
-            <h2><span class="general-only">How to Use Nullis</span><span class="dev-only">Nullis User Guide (v0.2.2)</span></h2>
+            <h2><span class="general-only">How to Use Nullis</span><span class="dev-only">Nullis User Guide (v0.2.5)</span></h2>
             <div class="muted small" id="guide-count">${visibleSections().length} topics</div>
           </div>
           <div class="topbar-group">

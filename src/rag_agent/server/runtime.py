@@ -72,7 +72,7 @@ class ServerRuntime:
     def create_embedder(self, cfg: RagConfig) -> Any:
         if self._embedder_factory is not create_embedder:
             return self._embedder_factory(cfg)
-        key = (cfg.embed_provider, cfg.embed_model, cfg.embed_device)
+        key = (cfg.embed_provider, cfg.embed_model, cfg.embed_device, cfg.ollama_host)
         with self._embedder_lock:
             if self._embedder is None or self._embedder_key != key:
                 self._embedder = create_embedder(cfg)
@@ -151,5 +151,18 @@ class ServerRuntime:
                     prune=prune,
                     provider=provider,
                 )
+            finally:
+                store.close()
+
+    def reindex_workspace(self, workspace: str) -> dict[str, Any]:
+        """Re-embed all existing chunks in a workspace using the currently configured embedder."""
+        norm = normalize_workspace_name(workspace)
+        cfg = self.load_config(active_workspace=norm)
+        lock = self.get_workspace_lock(norm)
+        with lock:
+            store = self.open_store(cfg, norm)
+            try:
+                embedder = self.create_embedder(cfg)
+                return store.reembed_all(embedder, cfg.embed_model)
             finally:
                 store.close()

@@ -11,28 +11,25 @@ from typing import Any
 
 from rag_agent.store import HybridStore
 
-TABULAR_EXTENSIONS = {".csv", ".xlsx", ".xlsm"}
+TABULAR_EXTENSIONS = {".csv", ".tsv", ".xlsx", ".xlsm"}
+_CSV_SENSOR_NULLSTR_SQL = (
+    "['', 'NA', 'N/A', 'NaN', 'nan', 'null', 'NULL', '-', "
+    "'-9999', '-9999.0', '-999', '-999.0', '-99999', 'ND', 'n/d']"
+)
 
 _ALLOWED_START_KEYWORDS = {"select", "with", "describe", "show", "summarize", "explain"}
 _FORBIDDEN_KEYWORDS = {
     "insert",
-    "update",
     "delete",
     "drop",
     "create",
     "alter",
-    "replace",
     "truncate",
     "attach",
     "detach",
     "copy",
-    "export",
-    "import",
     "pragma",
-    "set",
-    "reset",
     "call",
-    "load",
     "install",
     "vacuum",
     "checkpoint",
@@ -51,7 +48,50 @@ _FORBIDDEN_KEYWORDS = {
     "current_setting",
     "duckdb_settings",
     "duckdb_extensions",
+    "duckdb_secrets",
 }
+
+
+def _strip_single_quoted_literals(sql: str) -> str:
+    """Replace only single-quoted SQL literals with spaces for structural checks."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_unsorted_sample_query(sql: str) -> bool:
+    """Return True when a SELECT ... LIMIT query lacks ORDER BY, GROUP BY, and aggregates."""
+    stripped = _strip_sql_comments(sql or "")
+    scan = _strip_single_quoted_literals(stripped).strip()
+    if not scan:
+        return False
+    first_word = scan.split(None, 1)[0].lower()
+    if first_word not in {"select", "with"}:
+        return False
+    if not re.search(r"\bLIMIT\b", scan, re.IGNORECASE):
+        return False
+    if re.search(r"\b(?:ORDER|GROUP)\s+BY\b", scan, re.IGNORECASE):
+        return False
+    if re.search(r"\b(?:COUNT|SUM|AVG|MIN|MAX|MEDIAN|STDDEV|VARIANCE|PERCENTILE_\w+)\s*\(", scan, re.IGNORECASE):
+        return False
+    return True
 
 
 def _strip_quoted_literals(sql: str) -> str:
@@ -127,9 +167,12 @@ def validate_readonly_sql(sql: str) -> str:
     if not cleaned:
         raise ValueError("SQL query is empty.")
 
-    unquoted = _strip_quoted_literals(cleaned)
+    unquoted = _strip_single_quoted_literals(cleaned)
     if ";" in unquoted:
         raise ValueError("Only a single read-only SQL statement is permitted.")
+
+    if re.search(r"\b(?:update\s+\w+\s+set|export\s+database|import\s+database)\b", unquoted, re.IGNORECASE):
+        raise ValueError("Mutating or database export/import SQL clauses are not permitted.")
 
     tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", unquoted.lower())
     if not tokens:
@@ -217,14 +260,14 @@ def list_workspace_tables(store: HybridStore) -> list[dict[str, str]]:
         if ext not in TABULAR_EXTENSIONS or not filepath.is_file():
             continue
 
-        if ext == ".csv":
+        if ext in {".csv", ".tsv"}:
             tname = _sanitize_table_name(filepath.stem, used_names)
             tables.append(
                 {
                     "table_name": tname,
                     "filename": str(doc.get("filename") or filepath.name),
                     "filepath": str(filepath),
-                    "format": "csv",
+                    "format": "tsv" if ext == ".tsv" else "csv",
                     "sheet": "",
                 }
             )
@@ -271,11 +314,13 @@ def _register_tables(conn: Any, tables: list[dict[str, str]]) -> dict[str, list[
         for entry in tables:
             tname = entry["table_name"]
             fpath = entry["filepath"]
-            if entry["format"] == "csv":
+            if entry["format"] in {"csv", "tsv"}:
                 escaped_path = fpath.replace("'", "''")
+                delim_clause = "delim='\\t', " if entry["format"] == "tsv" else ""
                 conn.execute(
                     f"CREATE TABLE {_sql_ident(tname)} AS "
-                    f"SELECT * FROM read_csv_auto('{escaped_path}', header=true, ignore_errors=true)"
+                    f"SELECT * FROM read_csv_auto('{escaped_path}', {delim_clause}header=true, ignore_errors=true, "
+                    f"nullstr={_CSV_SENSOR_NULLSTR_SQL})"
                 )
             else:
                 import openpyxl
@@ -394,7 +439,10 @@ def execute_table_query(
     timer: threading.Timer | None = None
 
     try:
-        schemas = _register_tables(conn, tables)
+        try:
+            schemas = _register_tables(conn, tables)
+        except Exception as exc:
+            return json.dumps({"error": f"Failed to load workspace tables: {exc}"})
         _apply_duckdb_security_locks(conn)
 
         timed_out = False
@@ -437,14 +485,6 @@ def execute_table_query(
         truncated = len(fetched) > capped_rows
         rows_slice = fetched[:capped_rows]
         records = [dict(zip(columns, row)) for row in rows_slice]
-        table_meta = {
-            t["table_name"]: {
-                "filename": t["filename"],
-                "sheet": t["sheet"],
-                "columns": schemas.get(t["table_name"], []),
-            }
-            for t in tables
-        }
 
         payload: dict[str, Any] = {
             "columns": columns,
@@ -452,8 +492,14 @@ def execute_table_query(
             "truncated": truncated,
             "max_rows": capped_rows,
             "rows": records,
-            "available_tables": table_meta,
+            "table_names": [t["table_name"] for t in tables],
         }
+        if records and _is_unsorted_sample_query(cleaned_sql):
+            payload["sample_warning"] = (
+                "UNSORTED SAMPLE ONLY (no ORDER BY): These rows are an arbitrary slice (often alphabetical). "
+                "Do NOT claim Top-N rankings, leaders, maximums, minimums, or ranking charts from this sample—run "
+                "an explicit ORDER BY TRY_CAST(<metric_col> AS DOUBLE) DESC NULLS LAST LIMIT N query across all rows first."
+            )
         rendered = json.dumps(payload, indent=2, default=str)
         byte_limit = max(4096, int(max_result_bytes))
         if len(rendered.encode("utf-8")) > byte_limit:

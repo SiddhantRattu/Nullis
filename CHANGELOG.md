@@ -2,6 +2,23 @@
 
 All notable changes to **Nullis** are documented in this file.
 
+## [0.2.5] - 2026-12-11
+
+### Added
+* **Full General Chat Upgrade (`agent.py`, `views/chat.js`, `app.css`):** Expanded General Chat into a 13-intent adaptive router (`greeting`, `meta`, `attached_file`, `local_docs`, `coding`, `math`, `translation`, `writing`, `brainstorm`, `analysis`, `howto`, `explain`, `conversational`) with calibrated per-intent temperatures, a **Zero-Tool Fast Path** for everyday prose/explanations (attaching `run_python_calc` / `web_search` / `save_user_memory` strictly when needed), smarter `_effective_think` complexity gating, and one-click **`Simpler` / `More detail` / `Examples` / `Table`** follow-up steer chips.
+* **Background Multi-Thread Streaming (`server/app.py`, `views/chat.js`, `app.css`):** Replaced global single-stream cancellation on thread switch with a per-thread `_activeStreams` registry, early `event: thread` SSE emission, background `chats.db` completion, a pulsing `.thread-running-dot` indicator in the sidebar **Chats** list, live stream re-attach across both Chat and Deep Research, and per-thread **Stop** scoping.
+
+## [0.2.4] - 2026-12-10
+
+### Added
+* **4-Mode Chat Architecture (`General Chat`, `Ask My Files`, `Spreadsheets & Charts`, `Deep Research`):** Made **General Chat** the default landing mode with symmetric 2×2 starter cards, isolated attachment/vision/live-web Q&A (`_effective_think` Quick Replies for conversational turns), and clean separation from workspace files unless explicitly attached.
+* **Deep Research & Evidence Locker (`research.py`, `views/chat.js`):** Interactive editable Research Plan -> Approve -> Parallel Gather (`DDG` / `HN` / `arXiv` / `GitHub` + local files) -> Deep Reflection -> Files-vs-Web cited synthesis report, plus Evidence Locker snapshots and mid-run cancellation persistence.
+* **Option A Domain-Grouped Nullis Pro (`routes.py`, `matrix.py`, `reconcile.py`, `vault.py`, `pro_hub.js`):** Organized Pro capabilities into **Legal & Contracts**, **Finance & Audit**, **Healthcare & Clinical**, and **Enterprise Governance**, while capping Community **Extract to Table** at 3 files with one-click Pro unlock.
+
+### Fixed
+* **Accuracy, DuckDB SQL & Chart Rendering (`agent.py`, `duckdb_tool.py`, `core/charts.js`, `core/api.js`):** Normalized `'NA'` strings to SQL `NULL` (`TRY_CAST` + `NULLS LAST`), recovered cleanly from malformed XML tool-call outputs (`ToolCallParseError`), stripped ungrounded external URLs while preserving balanced-parenthesis links (e.g., Wikipedia), normalized raw chart JSON into clean SVG charts (`bar`, `horizontal_bar`, `line`, `area`, `pie`) with Quote-safe SVG export, and suppressed unsliced sample warnings from overriding aggregate totals.
+* **Full-Stack Security, Vault & UI Stabilization (`142` Core + `22` Pro tests):** Fixed Vault lock/unlock fail-closed guards (`423` enforcement, DPAPI + passphrase `.db.nlsv` handling, shutdown WAL locking), multi-doc Matrix export column/filename integrity, PyInstaller/MSIX packaging specs, Composer toolbar wrapping, and streaming race guards.
+
 ## [0.2.2] - 2026-12-05
 
 ### Added

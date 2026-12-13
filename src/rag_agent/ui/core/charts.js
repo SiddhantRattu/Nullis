@@ -264,7 +264,7 @@ export function renderChartBlock(rawCode) {
   try {
     spec = JSON.parse(String(rawCode || "").trim());
   } catch {
-    return `<div class="chart-card chart-pending"><div class="chart-head"><span>Rendering chart...</span></div><pre class="small muted" style="margin:0;white-space:pre-wrap;">${escSvg(rawCode)}</pre></div>`;
+    return `<div class="chart-card chart-pending"><div class="chart-head"><span>Rendering chart...</span></div><div class="small muted">Building visualization...</div></div>`;
   }
 
   if (!spec || typeof spec !== "object") {

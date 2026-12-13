@@ -11,7 +11,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12%2B-black.svg)](pyproject.toml)
 [![Local-First](https://img.shields.io/badge/Runtime-Hugging_Face_GGUF_%2B_Ollama_%2B_ONNX-black.svg)](docs/ARCHITECTURE.md)
 
-**Nullis (`v0.2.5`)** is a 100% free, open-source (`Apache-2.0`), privacy-first agentic Hybrid RAG desktop application and CLI workbench engineered by **Siddhant Rattu**. It runs completely locally on open-weight models with dual local inference options — a **built-in Hugging Face GGUF Model Hub + managed `llama-server` engine** (zero Ollama install required) alongside **Ollama** and OpenAI-compatible endpoints (including optional **Nullis Apex Geo** local PyTorch checkpoints) — paired with single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, CPU pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`) and embeddings, embedded read-only DuckDB SQL analytics (`query_table`), deterministic **CiteFix** + conformal **Trust Score**, EU AI Act Art. 50 Ed25519 export provenance, a hardened read-only local MCP server, and a toggleable **Nullis Geo** scientific & geospatial workspace section.
+**Nullis (`v0.2.5`)** is a 100% free, open-source (`Apache-2.0`), privacy-first agentic Hybrid RAG desktop application and CLI workbench engineered by **Siddhant Rattu**. It runs completely locally on open-weight models with dual local inference options — a **built-in Hugging Face GGUF Model Hub + managed `llama-server` engine** (zero Ollama install required) alongside **Ollama** and OpenAI-compatible endpoints (plus ongoing development for **Nullis Apex Geo**) — paired with single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, CPU pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`) and embeddings, embedded read-only DuckDB SQL analytics (`query_table`), deterministic **CiteFix** + conformal **Trust Score**, EU AI Act Art. 50 Ed25519 export provenance, and a hardened read-only local MCP server, with an experimental **Nullis Geo** workspace section in ongoing development.
 
 > **100% local & \$0 runtime.** Documents, single-file vector stores, GGUF/ONNX weights, DuckDB queries, user memory, and audit trails remain on your hardware with zero paid API keys or subscriptions required.
 
@@ -33,12 +33,14 @@
 - **Zero-VRAM CPU Pure-ONNX Reranker & Embeddings:** Offloads `cross-encoder/ettin-reranker-32m-v1` (or `BAAI/bge-reranker-v2-m3` INT8 ONNX) and CPU ONNX embeddings to system RAM so your chat LLM stays pinned in GPU VRAM on 8 GB cards (`nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-300m-ONNX`, `onnx-community/Qwen3-Embedding-0.6B-ONNX`, `Xenova/bge-base-en-v1.5`).
 - **Locked Read-Only DuckDB SQL (`query_table`) + Next-Gen OCR:** Auto-registers `.csv`, `.tsv`, `.xlsx`, and `.xlsm` sheets in locked read-only DuckDB (`enable_external_access = false`, `lock_configuration = true`, `-9999`/`-999`/`NaN` sensor sentinel NULL mapping, 5s interrupt timeout, 100/500 row cap) with deterministic `Dataset Summary` schema chunks; parses `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.tsv`, `.geojson`, `.json`, `.xml`, `.cdl`, `.r`, `.md`, and `.txt` using CPU `rapidocr`, Ollama `ibm/granite-docling:258m` (DocTags/OTSL + bounding boxes), or `glm-ocr`.
 
-### Minimalist Desktop Experience, Human Checkpoints, Nullis Geo & MCP
+### Minimalist Desktop Experience, Human Checkpoints & MCP
 - **General Mode (Default) vs. Developer Mode + Built-In User Guide:** Starts in a clean **General Mode** with hardware-safe presets (`Balanced`, `Fast & Lightweight`, `Deep Research`), unlimited **Extract to Table**, and a searchable in-app **User Guide**; switch anytime to **Developer Mode** for full manual control (`num_ctx`, chunk size, ONNX presets, Retrieval Debugger, Benchmarks, Self-Improve GRPO/SEAL, and Admin tools).
 - **4-Mode Chat (`General Chat` / `Ask My Files` / `Spreadsheets & Charts` / `Deep Research`) + Concurrent Multi-Thread Streaming:** Chat cleanly with intent routing and Quick Replies, get grounded citations with clickable `[file, p.X]` PDF bounding-box proofs and Trust Score badges, inspect CSV/XLSX tables with DuckDB SQL + downloadable SVG charts, or run **Deep Research** with an interactive human-approved editable plan checkpoint, **Evidence Locker**, and ungrounded URL stripping — while switching freely across background-streaming threads.
-- **Toggleable `Nullis Geo` Section (On / Off):** Dedicated sidebar view keeping scientific/geospatial workflows neatly separated from general Nullis — turn Geo Mode On/Off anytime for Five-Pillar climate/environmental health/QA/QC routing, Geo Chat starters, sample watershed data, and one-click connection to a local `Nullis Apex Geo` PyTorch bridge (`serve_apex.py`).
 - **Single-Instance Native Windows Desktop App:** `pywebview` window + `pystray` tray on `http://127.0.0.1:8420`, Win32 single-instance mutex, clean full shutdown on window close (`--minimize-to-tray` opt-in), `Ctrl+K` Command Palette, `Ctrl+B` sidebar toggle, `Ctrl+Shift+L` Auto/Light/Dark theme cycle, Explorer `"Add to Nullis"` context menu (`win-setup`), and Start Menu shortcuts (`scripts/create_shortcuts.ps1`).
 - **EU AI Act Art. 50 Provenance, Read-Only Local MCP & Restraint-Safe GRPO/SEAL:** Sign `.md`, `.docx` (`customXml/nullis_provenance.json`), and `.pdf` exports with local Ed25519 keys (`verify-export`), expose read-only workspace tools via `nullis mcp` (stdio / loopback HTTP with SHA-256 tool schema pins, Bearer auth, and OWASP MCP08 audit logs), and export restraint-safe GRPO + SEAL study edits (`finetune-export`) with automatic PII scrubbing and eval hash decontamination.
+
+### Ongoing Development (In Progress)
+- **Toggleable `Nullis Geo` Section (On / Off) & `Nullis Apex Geo` *(Not Yet Publicly Accessible — In Development)*:** Dedicated sidebar view keeping scientific/geospatial workflows neatly separated from general Nullis — turn Geo Mode On/Off anytime for Five-Pillar climate/environmental health/QA/QC routing, Geo Chat starters, sample watershed data, and one-click connection to a local `Nullis Apex Geo` PyTorch bridge (`serve_apex.py`). **Status:** Ongoing development; the `Nullis Apex Geo` model is still in development and not yet publicly accessible (general Nullis works today with built-in Hugging Face GGUF models, Ollama, or any OpenAI-compatible endpoint).
 
 ---
 
@@ -54,7 +56,7 @@ flowchart LR
     Embed["CPU Pure-ONNX or Ollama Embeddings"] --> Index
     Embed --> Retrieve
     Retrieve --> Rerank["Pure ONNX Cross-Encoder (ettin-reranker-32m-v1 / bge-reranker-v2-m3)"]
-    Rerank --> Agent["8-Tool Agent Loop (Built-in HF llama-server / Ollama / Apex Geo)"]
+    Rerank --> Agent["8-Tool Agent Loop (Built-in HF llama-server / Ollama / OpenAI-Compat)"]
     Agent -->|"Deep Research Human Plan Gate + SQL + RagTools"| Output["CiteFix + Trust Score + Art. 50 Ed25519 Provenance + Local MCP"]
 ```
 

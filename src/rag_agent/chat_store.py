@@ -307,11 +307,11 @@ class ChatStore:
     def list_bookmarks(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
-            SELECT m.*, t.title AS thread_title, t.workspace AS workspace
+            SELECT m.rowid AS _msg_rowid, m.*, t.title AS thread_title, t.workspace AS workspace
             FROM messages m
             JOIN threads t ON t.thread_id = m.thread_id
             WHERE m.bookmarked = 1
-            ORDER BY m.created_at DESC
+            ORDER BY m.created_at DESC, m.rowid DESC
             LIMIT ?
             """,
             (limit,),
@@ -319,14 +319,16 @@ class ChatStore:
         results: list[dict[str, Any]] = []
         for r in rows:
             item = _parse_row_msg(r)
+            msg_rowid = int(item.pop("_msg_rowid"))
             prev_user = self.conn.execute(
                 """
                 SELECT content FROM messages
-                WHERE thread_id = ? AND role = 'user' AND created_at <= ?
+                WHERE thread_id = ? AND role = 'user'
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
-                (item["thread_id"], item["created_at"]),
+                (item["thread_id"], item["created_at"], item["created_at"], msg_rowid),
             ).fetchone()
             item["question"] = str(prev_user["content"]) if prev_user else ""
             results.append(item)
@@ -364,25 +366,27 @@ class ChatStore:
         """Return assistant messages with ratings or corrections paired with their user prompt."""
         rows = self.conn.execute(
             """
-            SELECT m.*, t.title AS thread_title, t.workspace AS workspace
+            SELECT m.rowid AS _msg_rowid, m.*, t.title AS thread_title, t.workspace AS workspace
             FROM messages m
             JOIN threads t ON t.thread_id = m.thread_id
             WHERE m.role = 'assistant'
               AND (m.feedback_rating != 0 OR m.corrected_answer != '')
-            ORDER BY m.created_at ASC
+            ORDER BY m.created_at ASC, m.rowid ASC
             """
         ).fetchall()
         records: list[dict[str, Any]] = []
         for r in rows:
             item = _parse_row_msg(r)
+            msg_rowid = int(item.pop("_msg_rowid"))
             prev_user = self.conn.execute(
                 """
                 SELECT content FROM messages
-                WHERE thread_id = ? AND role = 'user' AND created_at <= ?
+                WHERE thread_id = ? AND role = 'user'
+                  AND (created_at < ? OR (created_at = ? AND rowid < ?))
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
-                (item["thread_id"], item["created_at"]),
+                (item["thread_id"], item["created_at"], item["created_at"], msg_rowid),
             ).fetchone()
             item["question"] = str(prev_user["content"]) if prev_user else ""
             records.append(item)

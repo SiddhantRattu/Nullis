@@ -568,7 +568,7 @@ wheels = [
 
 [[package]]
 name = "nullis"
-version = "0.2.2"
+version = "0.2.5"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

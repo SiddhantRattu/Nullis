@@ -380,6 +380,28 @@ class Phase4V022Tests(unittest.TestCase):
         self.assertIn('on("ui:mode-changed"', guide_js)
         self.assertIn("visibleSections()", guide_js)
 
+    def test_chat_store_same_timestamp_pairs_preceding_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("rag_agent.chat_store._utc_now", return_value="2026-12-13T22:00:00+00:00"):
+                cs = ChatStore(Path(tmp) / "chats.db")
+                try:
+                    tid = cs.create_thread(workspace="default", model="qwen3-4b")["thread_id"]
+                    for q, a in (("Q1", "A1"), ("Q2", "A2"), ("Q3", "A3")):
+                        cs.add_message(tid, "user", q)
+                        mid = cs.add_message(tid, "assistant", a)["msg_id"]
+                        cs.set_feedback(mid, 1)
+                        cs.set_bookmark(mid, True)
+
+                    fb_recs = cs.list_feedback_records()
+                    self.assertEqual([(r["question"], r["content"]) for r in fb_recs], [("Q1", "A1"), ("Q2", "A2"), ("Q3", "A3")])
+                    self.assertTrue(all("_msg_rowid" not in r for r in fb_recs))
+
+                    bm_recs = cs.list_bookmarks()
+                    self.assertEqual({r["content"]: r["question"] for r in bm_recs}, {"A1": "Q1", "A2": "Q2", "A3": "Q3"})
+                    self.assertTrue(all("_msg_rowid" not in r for r in bm_recs))
+                finally:
+                    cs.close()
+
 
 if __name__ == "__main__":
     unittest.main()

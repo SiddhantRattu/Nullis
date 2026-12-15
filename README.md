@@ -4,14 +4,14 @@
 
 # Nullis — Local-First Agentic Hybrid RAG Desktop & CLI Suite
 
-[![Version](https://img.shields.io/badge/Version-0.2.5-black.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.2.6-black.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-black.svg)](LICENSE)
 [![CI](https://github.com/SiddhantRattu/Nullis/actions/workflows/ci.yml/badge.svg)](https://github.com/SiddhantRattu/Nullis/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SiddhantRattu/Nullis?color=black&label=Release)](https://github.com/SiddhantRattu/Nullis/releases)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-black.svg)](pyproject.toml)
-[![Local-First](https://img.shields.io/badge/Runtime-Hugging_Face_GGUF_%2B_Ollama_%2B_ONNX-black.svg)](docs/ARCHITECTURE.md)
+[![Local-First](https://img.shields.io/badge/Runtime-Hugging_Face_GGUF_%2B_Ollama_%2B_Magnitude_%2B_ONNX-black.svg)](docs/ARCHITECTURE.md)
 
-**Nullis (`v0.2.5`)** is a 100% free, open-source (`Apache-2.0`), privacy-first agentic Hybrid RAG desktop application and CLI workbench engineered by **Siddhant Rattu**. It runs completely locally on open-weight models with dual local inference options — a **built-in Hugging Face GGUF Model Hub + managed `llama-server` engine** (zero Ollama install required) alongside **Ollama** and OpenAI-compatible endpoints (plus ongoing development for **Nullis Apex Geo**) — paired with single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, CPU pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`) and embeddings, embedded read-only DuckDB SQL analytics (`query_table`), deterministic **CiteFix** + conformal **Trust Score**, EU AI Act Art. 50 Ed25519 export provenance, and a hardened read-only local MCP server, with an experimental **Nullis Geo** workspace section in ongoing development.
+**Nullis (`v0.2.6`)** is a 100% free, open-source (`Apache-2.0`), privacy-first agentic Hybrid RAG desktop application and CLI workbench engineered by **Siddhant Rattu**. It runs completely locally on open-weight models across multiple local inference engines — a **built-in Hugging Face GGUF Model Hub + managed `llama-server` engine** (zero Ollama install required), **Ollama**, **Magnitude** (`magnitudedev/magnitude`, Apache-2.0 — streaming large/MoE models across GPU VRAM + system RAM + NVMe SSD), and OpenAI-compatible endpoints (plus ongoing development for **Nullis Apex Geo**) — paired with single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, CPU pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`) and embeddings, embedded read-only DuckDB SQL analytics (`query_table`), deterministic **CiteFix** + conformal **Trust Score**, EU AI Act Art. 50 Ed25519 export provenance, and a hardened read-only local MCP server, with an experimental **Nullis Geo** workspace section in ongoing development.
 
 > **100% local & \$0 runtime.** Documents, single-file vector stores, GGUF/ONNX weights, DuckDB queries, user memory, and audit trails remain on your hardware with zero paid API keys or subscriptions required.
 
@@ -19,10 +19,11 @@
 
 ## Core Capabilities (Apache-2.0 Open Source)
 
-### Built-In Hugging Face Model Hub & Dual Local Engines
+### Built-In Hugging Face Model Hub & Local Engines
 - **Built-In Hugging Face GGUF Model Hub (`Models (HF)`):** Search Hugging Face Hub live, inspect repositories and quantization files (`Q4_K_M`, `Q5_K_M`, `Q8_0`, etc.) with automatic **VRAM / RAM Hardware Fit** badges, download with pause/cancel/resume + disk-space checks, configure `HF_TOKEN` for gated repos, and manage the prebuilt `llama-server` engine (`CUDA`, `Vulkan`, `Metal`, or `CPU`) directly from the app — **no Ollama installation required**.
+- **Magnitude Local Engine (Optional VRAM + RAM + NVMe MoE Inference):** Connect Nullis directly to a running [Magnitude](https://github.com/magnitudedev/magnitude) (`Apache-2.0`) local server at `http://127.0.0.1:10100/inference/v1` (with optional Bearer network key) to run large and MoE models spread across GPU VRAM, system RAM, and NVMe SSD.
 - **Microsoft Store Compliance (MSIX):** Packaged Windows Store builds bundle the signed Vulkan `llama-server` runtime cleanly and disable in-app executable runtime installers to comply with Microsoft Store Policy 10.2.3 while keeping `.gguf` data-weight downloads enabled.
-- **Ollama + One-Click Reconnect & OpenAI-Compatible Endpoints:** Auto-probes `tools`, `thinking`, `vision`, and `context_length`, provides one-click **Reconnect** (auto-starting Ollama when needed), switches cleanly between Hugging Face GGUF models and Ollama models, and supports LM Studio, external `llama-server`, or vLLM endpoints.
+- **Ollama + One-Click Reconnect & OpenAI-Compatible Endpoints:** Auto-probes `tools`, `thinking`, `vision`, and `context_length`, provides one-click **Reconnect** (auto-starting Ollama when needed), switches cleanly between Hugging Face GGUF models, Ollama, and Magnitude, and supports LM Studio, external `llama-server`, or vLLM endpoints.
 
 ### Agentic Retrieval, Verification & Ingestion
 - **Agentic 8-Tool Research Loop (`RagAgent`):** `search_documents`, `read_surrounding_context`, `exact_text_search`, `list_documents`, `query_table` (read-only DuckDB SQL), `run_python_calc` (sandboxed Python math), `web_search` (opt-in), and `save_user_memory` (`memory.db`), plus automatic fallback to Direct Hybrid+Rerank RAG when a model lacks native tool calling.
@@ -56,7 +57,7 @@ flowchart LR
     Embed["CPU Pure-ONNX or Ollama Embeddings"] --> Index
     Embed --> Retrieve
     Retrieve --> Rerank["Pure ONNX Cross-Encoder (ettin-reranker-32m-v1 / bge-reranker-v2-m3)"]
-    Rerank --> Agent["8-Tool Agent Loop (Built-in HF llama-server / Ollama / OpenAI-Compat)"]
+    Rerank --> Agent["8-Tool Agent Loop (Built-in HF llama-server / Ollama / Magnitude / OpenAI-Compat)"]
     Agent -->|"Deep Research Human Plan Gate + SQL + RagTools"| Output["CiteFix + Trust Score + Art. 50 Ed25519 Provenance + Local MCP"]
 ```
 
@@ -124,7 +125,7 @@ Nullis includes both an **interactive in-app User Guide** and a complete Markdow
 - **Python:** System **Python 3.12+** (tested on Python 3.12 and 3.14).
 - **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (installs `duckdb`, `sqlite-vec`, `onnxruntime`, `tokenizers`, `rapidocr-onnxruntime`, `pymupdf4llm`, `openpyxl`, `python-docx`, `python-pptx`, `fastapi`, `pywebview`, `pystray`, `cryptography`).
 
-### 2. Choose Your Local AI Runtime (Zero-Install HF Option or Ollama)
+### 2. Choose Your Local AI Runtime (Zero-Install HF, Ollama, or Magnitude)
 
 #### Path A — Built-In Hugging Face GGUF Models (No Ollama Required)
 1. Launch Nullis Desktop and open **Models (HF)**.
@@ -143,21 +144,27 @@ Install [Ollama](https://ollama.com) (`http://127.0.0.1:11434`) and pull the mod
 | **Invoice / Form OCR** | `ollama pull glm-ocr` | Optional | Structured key-value & table extraction for scanned pages |
 | **Vision Captioning** | `ollama pull qwen2.5vl` | Optional | Required only when ingesting with `--vision` |
 
-### 3. Clone & Launch (Windows 11 / PowerShell)
+#### Path C — Magnitude (Optional Large / MoE Local Engine)
+1. Install and start [Magnitude](https://github.com/magnitudedev/magnitude) locally so its OpenAI-compatible inference server listens on `http://127.0.0.1:10100/inference/v1`.
+2. Open **AI Models** (`Models (HF)`) or **Settings** in Nullis, review the Base URL (`http://127.0.0.1:10100/inference/v1`), and paste your optional Magnitude Network Key if authentication is enabled.
+3. Click **Connect Magnitude** — Nullis probes `/models` before switching providers so your existing setup stays intact if Magnitude is offline. Keep CPU pure-ONNX embeddings (`embed_provider=onnx`) enabled so large Magnitude models keep full GPU/RAM/SSD headroom.
 
+### 3. Clone & Launch (Windows & Linux)
+
+#### Windows 11 (PowerShell)
 ```powershell
 git clone https://github.com/SiddhantRattu/Nullis.git
 cd Nullis
 ```
 
-#### Automated Windows Setup & Launch
+##### Automated Windows Setup & Launch
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\create_shortcuts.ps1
 powershell -ExecutionPolicy Bypass -File .\launch_app.ps1
 ```
 
-#### Manual `uv` Setup
+##### Manual `uv` Setup (Windows)
 ```powershell
 uv sync --python-preference only-system
 .\.venv\Scripts\python.exe -m rag_agent status
@@ -167,6 +174,32 @@ uv sync --python-preference only-system
 ```
 
 > **Windows Smart App Control note:** Run Python via `.\.venv\Scripts\python.exe -m rag_agent ...` with the leading `.\` rather than calling unsigned `.venv\Scripts\*.exe` shims directly, which Windows Smart App Control may block (`os error 4551`). See [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) and [packaging/msix/AppxManifest.xml](packaging/msix/AppxManifest.xml).
+
+#### Linux (Ubuntu / Debian)
+1. Install required shared libraries for OpenCV / RapidOCR and `uv`:
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  git curl libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
+
+# Optional: only needed for the native pywebview GTK/WebKit desktop window
+sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1
+
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"
+```
+2. Clone, sync dependencies, verify, and launch:
+```bash
+git clone https://github.com/SiddhantRattu/Nullis.git
+cd Nullis
+uv sync --python 3.12
+
+uv run python -m rag_agent status
+uv run python -m rag_agent desktop --browser   # Recommended Web UI at http://127.0.0.1:8420
+# Or: uv run python -m rag_agent serve        # Headless FastAPI backend + Web UI
+# Or: uv run python -m rag_agent desktop      # Native GTK/WebKit window (requires webkit2 above)
+```
+> **Linux config path:** Persistent settings are stored in `~/.config/nullis/config.json`. You can use **Built-in Hugging Face GGUF (`llama-server`)**, **Ollama** (`curl -fsSL https://ollama.com/install.sh | sh`), or **Magnitude** (`http://127.0.0.1:10100/inference/v1`).
 
 ---
 
@@ -203,7 +236,7 @@ Run any command via `.\.venv\Scripts\python.exe -m rag_agent <command>` (or `nul
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System internals, `sqlite-vec` hybrid index layout, pure-ONNX pipeline, DuckDB tool sandbox, and agent architecture |
 | [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) | Release builds, SHA-256 checksums, Azure Artifact Signing (`.NET 8`), and Microsoft Store MSIX packaging |
 | [packaging/msix/AppxManifest.xml](packaging/msix/AppxManifest.xml) & [scripts/build_msix.ps1](scripts/build_msix.ps1) | MSIX Store Policy 10.2.3 packaging with optional bundled Vulkan `llama-server` |
-| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.5`, `v0.2.4`, `v0.2.2`, `v0.2.1`, and `v0.1.0`) |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.6`, `v0.2.5`, `v0.2.4`, `v0.2.2`, `v0.2.1`, and `v0.1.0`) |
 | [LICENSE](LICENSE) & [NOTICE](NOTICE) | Apache License 2.0 & third-party attribution |
 
 ---

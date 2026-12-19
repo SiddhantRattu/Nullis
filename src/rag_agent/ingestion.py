@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import importlib
 import importlib.util
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -342,20 +344,39 @@ def _is_ignored_filename(name: str) -> bool:
 
 
 def discover_files(target: Path) -> list[Path]:
-    """Recursively discover supported documents under target."""
+    """Recursively discover supported documents under target, skipping symlinks outside root."""
+    if target.is_symlink():
+        return []
     if target.is_file():
         if _is_ignored_filename(target.name):
             return []
         return [target] if target.suffix.lower() in SUPPORTED_EXTENSIONS else []
     if not target.exists():
         return []
-    files = [
-        p
-        for p in target.rglob("*")
-        if p.is_file()
-        and not _is_ignored_filename(p.name)
-        and p.suffix.lower() in SUPPORTED_EXTENSIONS
-    ]
+    try:
+        root_resolved = target.resolve()
+    except OSError:
+        return []
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(str(target), followlinks=False):
+        dp = Path(dirpath)
+        # Prune symlinked subdirectories and hidden/ignored directories
+        dirnames[:] = [
+            d for d in dirnames if not (dp / d).is_symlink() and not _is_ignored_filename(d)
+        ]
+        for fname in filenames:
+            if _is_ignored_filename(fname):
+                continue
+            cand = dp / fname
+            if cand.is_symlink() or cand.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            try:
+                resolved_cand = cand.resolve()
+                resolved_cand.relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
+            if cand.is_file():
+                files.append(cand)
     return sorted(files)
 
 
@@ -737,6 +758,197 @@ def _ocr_pdf_with_ollama(
     return pages
 
 
+_PDF_IO_ERRORS: tuple[type[BaseException], ...] = tuple(
+    exc
+    for exc in (
+        FileNotFoundError,
+        PermissionError,
+        IsADirectoryError,
+        getattr(pymupdf, "FileDataError", None),
+        getattr(pymupdf, "FileNotFoundError", None),
+        getattr(pymupdf, "EmptyFileError", None),
+    )
+    if isinstance(exc, type) and issubclass(exc, BaseException)
+)
+
+
+def _pymupdf_layout_ready() -> bool:
+    """Return True only when pymupdf4llm layout mode is enabled and pymupdf.layout activated cleanly."""
+    if not bool(getattr(pymupdf4llm, "_use_layout", False)):
+        return False
+    if callable(getattr(pymupdf, "_get_layout", None)):
+        return True
+    try:
+        mod = importlib.import_module("pymupdf.layout")
+        activate_fn = getattr(mod, "activate", None)
+        if callable(activate_fn) and not callable(getattr(pymupdf, "_get_layout", None)):
+            activate_fn()
+    except Exception:
+        return False
+    return callable(getattr(pymupdf, "_get_layout", None))
+
+
+def _extract_pdf_raw_text(path: Path) -> list[tuple[int, str]]:
+    """Direct PyMuPDF text extraction fallback when pymupdf4llm cannot process a PDF."""
+    doc = pymupdf.open(str(path))
+    pages: list[tuple[int, str]] = []
+    try:
+        for idx in range(1, len(doc) + 1):
+            text = (doc[idx - 1].get_text("text") or "").strip()
+            if text:
+                pages.append((idx, text))
+    finally:
+        doc.close()
+    return pages
+
+
+def _parse_pymupdf4llm_chunks(raw_pages: Any) -> list[tuple[int, str]]:
+    pages: list[tuple[int, str]] = []
+    if isinstance(raw_pages, str):
+        cleaned = raw_pages.strip()
+        return [(1, cleaned)] if cleaned else []
+    for idx, page_obj in enumerate(raw_pages or [], start=1):
+        text = (
+            (page_obj.get("text") or "")
+            if isinstance(page_obj, dict)
+            else str(page_obj or "")
+        ).strip()
+        if text:
+            pages.append((idx, text))
+    return pages
+
+
+def _extract_pdf_pages_resilient(
+    path: Path,
+    *,
+    use_rapidocr: bool,
+) -> tuple[list[tuple[int, str]], bool]:
+    """Extract PDF pages via pymupdf4llm with automatic fallback when pymupdf.layout is unavailable."""
+    to_markdown_fn = getattr(pymupdf4llm, "to_markdown", None)
+    is_patched = (
+        to_markdown_fn is not None
+        and getattr(to_markdown_fn, "__module__", "") != "pymupdf4llm"
+    )
+
+    if is_patched:
+        raw_pages = pymupdf4llm.to_markdown(
+            str(path), page_chunks=True, use_ocr=use_rapidocr
+        )
+        return _parse_pymupdf4llm_chunks(raw_pages), False
+
+    if _pymupdf_layout_ready():
+        doc = pymupdf.open(str(path))
+        try:
+            raw_pages = pymupdf4llm.to_markdown(
+                doc, page_chunks=True, use_ocr=use_rapidocr
+            )
+            return _parse_pymupdf4llm_chunks(raw_pages), bool(use_rapidocr)
+        except _PDF_IO_ERRORS:
+            raise
+        except Exception:
+            pass
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+    # Legacy pymupdf4llm fallback (works without pymupdf.layout; pass an open Document and
+    # close it explicitly because pymupdf_rag.to_markdown does not close paths on Windows)
+    try:
+        from pymupdf4llm.helpers import pymupdf_rag
+
+        doc = pymupdf.open(str(path))
+        try:
+            raw_pages = pymupdf_rag.to_markdown(doc, page_chunks=True)
+            return _parse_pymupdf4llm_chunks(raw_pages), False
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+    except _PDF_IO_ERRORS:
+        raise
+    except Exception:
+        return _extract_pdf_raw_text(path), False
+
+
+def _ocr_pdf_with_rapidocr(
+    path: Path,
+    existing_pages: list[tuple[int, str]],
+    *,
+    out_boxes: dict[int, list[dict[str, Any]]] | None = None,
+    dpi: int = 150,
+) -> list[tuple[int, str]]:
+    """Run CPU RapidOCR directly on empty/sparse PDF pages (safe when RapidOCR returns None)."""
+    from rag_agent.pdf_inspector import get_rapidocr_engine
+
+    ocr_engine = get_rapidocr_engine()
+    if ocr_engine is None:
+        return existing_pages
+
+    existing_map = dict(existing_pages)
+    doc = pymupdf.open(str(path))
+    pages: list[tuple[int, str]] = []
+    try:
+        for page_num in range(1, len(doc) + 1):
+            existing = existing_map.get(page_num, "")
+            if len(existing.strip()) >= 40:
+                pages.append((page_num, existing))
+                continue
+
+            page = doc[page_num - 1]
+            ocr_lines: list[str] = []
+            page_boxes: list[dict[str, Any]] = []
+            try:
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                res, _ = ocr_engine(pix.tobytes("png"))
+                if res:
+                    pw = float(pix.width) or 1.0
+                    ph = float(pix.height) or 1.0
+                    for item in res:
+                        if not isinstance(item, (list, tuple)) or len(item) < 2:
+                            continue
+                        poly, line_txt = item[0], str(item[1] or "").strip()
+                        if not line_txt:
+                            continue
+                        ocr_lines.append(line_txt)
+                        if out_boxes is not None and isinstance(poly, (list, tuple)) and poly:
+                            try:
+                                xs = [float(pt[0]) / pw for pt in poly]
+                                ys = [float(pt[1]) / ph for pt in poly]
+                                nx0 = max(0.0, min(1.0, round(min(xs), 4)))
+                                ny0 = max(0.0, min(1.0, round(min(ys), 4)))
+                                nx1 = max(0.0, min(1.0, round(max(xs), 4)))
+                                ny1 = max(0.0, min(1.0, round(max(ys), 4)))
+                                if nx1 > nx0 and ny1 > ny0:
+                                    page_boxes.append(
+                                        {
+                                            "x0": nx0,
+                                            "y0": ny0,
+                                            "x1": nx1,
+                                            "y1": ny1,
+                                            "text": line_txt[:120],
+                                            "source": "rapidocr",
+                                        }
+                                    )
+                            except Exception:
+                                pass
+            except Exception:
+                ocr_lines = []
+
+            ocr_text = "\n".join(ocr_lines).strip()
+            if ocr_text:
+                if out_boxes is not None and page_boxes:
+                    out_boxes[page_num] = page_boxes[:24]
+                pages.append((page_num, ocr_text))
+            elif existing:
+                pages.append((page_num, existing))
+    finally:
+        doc.close()
+    return pages
+
+
 def extract_pages(
     path: Path,
     enable_ocr: bool = False,
@@ -754,29 +966,44 @@ def extract_pages(
     if suffix == ".pdf":
         norm_ocr_engine = ocr_engine.strip().lower()
         use_rapidocr = bool(enable_ocr and norm_ocr_engine == "rapidocr")
-        raw_pages = pymupdf4llm.to_markdown(
-            str(path), page_chunks=True, use_ocr=use_rapidocr
+        pages, used_layout_ocr = _extract_pdf_pages_resilient(
+            path, use_rapidocr=use_rapidocr
         )
-        pages: list[tuple[int, str]] = []
-        for idx, page_obj in enumerate(raw_pages, start=1):
-            text = (page_obj.get("text") or "").strip()
-            if text:
-                pages.append((idx, text))
+        if use_rapidocr and (not used_layout_ocr or not pages):
+            pages = _ocr_pdf_with_rapidocr(path, pages, out_boxes=out_boxes)
         if enable_ocr and norm_ocr_engine == "ollama":
             ocr_provider = provider
+            created_ocr_provider = False
             if (
                 ocr_provider is None
                 or type(ocr_provider).__name__
                 in {"HFLocalProvider", "OpenAICompatibleProvider", "OpenAICompatProvider"}
                 or getattr(ocr_provider, "name", "")
-                in {"huggingface", "openai", "openai_compatible", "openai-compatible", "openai_compat"}
+                in {
+                    "huggingface",
+                    "openai",
+                    "openai_compatible",
+                    "openai-compatible",
+                    "openai_compat",
+                    "magnitude",
+                }
             ):
                 from rag_agent.providers.ollama_provider import OllamaProvider
 
                 ocr_provider = OllamaProvider(host=ollama_host)
-            pages = _ocr_pdf_with_ollama(
-                path, pages, ocr_provider, ocr_model, out_boxes=out_boxes
-            )
+                created_ocr_provider = True
+            try:
+                pages = _ocr_pdf_with_ollama(
+                    path, pages, ocr_provider, ocr_model, out_boxes=out_boxes
+                )
+            finally:
+                if created_ocr_provider:
+                    close_fn = getattr(ocr_provider, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
         if enable_vision_parsing and provider is not None:
             pages = _describe_pdf_visuals(path, pages, provider, llm_model)
         return pages

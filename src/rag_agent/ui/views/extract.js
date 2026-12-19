@@ -1,4 +1,4 @@
-import { $, apiJson, esc, showToast } from "../core/api.js";
+import { $, apiJson, downloadBlob, esc, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { appState, navigate, on, registerView } from "../core/registry.js";
 
@@ -9,9 +9,10 @@ export function registerExtractView() {
     id: "extract",
     label: "Batch Extract",
     generalLabel: "Extract to Table",
-    icon: "📋",
+    icon: "E",
     iconHtml: icon("extract"),
     order: 22,
+    hideInGeneralSidebar: true,
     render: (panel) => {
       const syncExtractTierUi = () => {
         const statusEl = $("extract-status");
@@ -132,12 +133,7 @@ export function registerExtractView() {
       $("btn-download-csv").addEventListener("click", () => {
         if (!_lastCsv) return;
         const blob = new Blob([_lastCsv], { type: "text/csv;charset=utf-8;" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "extracted_specs.csv";
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadBlob(blob, "extracted_specs.csv");
       });
     },
   });

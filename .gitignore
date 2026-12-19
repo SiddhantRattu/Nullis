@@ -20,6 +20,9 @@ Nullis.lnk
 data/
 index/
 logs/
+models/
+geo/reference_db.sqlite
+webview2/
 eval/results_*.json
 !eval/results_performance.json
 

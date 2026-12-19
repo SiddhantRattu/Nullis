@@ -21,6 +21,38 @@ import httpx
 
 CURATED_HF_MODELS: tuple[dict[str, Any], ...] = (
     {
+        "id": "nullis-apex-geo-135m",
+        "name": "Nullis Apex Geo 135M (In Training)",
+        "repo_id": "siddhantrattu/nullis-apex-geo-135m",
+        "filename": "nullis-apex-geo-135m-q8_0.gguf",
+        "size_gb": 0.15,
+        "quant": "Q8_0",
+        "min_vram_gb": 0.0,
+        "min_ram_gb": 2.0,
+        "license": "Apache-2.0",
+        "capabilities": ["chat", "geo", "fast"],
+        "geo_tier": "tier1_instant",
+        "status": "in_training",
+        "downloadable": False,
+        "description": "In training (weights coming soon). Custom 135M Geo/Env co-processor for <1s CPU lookups.",
+    },
+    {
+        "id": "nullis-geo-4b",
+        "name": "Nullis Geo 4B",
+        "repo_id": "siddhantrattu/Nullis-Geo-4B-GGUF",
+        "filename": "Nullis-Geo-4B-Q4_K_M.gguf",
+        "size_gb": 2.33,
+        "quant": "Q4_K_M",
+        "min_vram_gb": 4.5,
+        "min_ram_gb": 8.0,
+        "license": "Apache-2.0",
+        "capabilities": ["chat", "geo", "tools", "thinking"],
+        "geo_tier": "tier2_pro",
+        "status": "ready",
+        "downloadable": True,
+        "description": "Qwen3-4B fine-tune for cited Geo RAG, DuckDB SQL, standards QA/QC, and /think.",
+    },
+    {
         "id": "qwen2.5-1.5b",
         "name": "Qwen 2.5 1.5B Instruct",
         "repo_id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
@@ -245,10 +277,20 @@ _OVERRIDE_CATALOG_FILENAME = "models_catalog_override.json"
 
 def load_models_catalog_payload(models_dir: Path | None = None) -> dict[str, Any]:
     """Load catalog metadata + entries from user override or bundled models_catalog.json."""
+    bundled_path = Path(__file__).with_name(_DEFAULT_CATALOG_FILENAME)
     candidates: list[Path] = []
     if models_dir is not None:
         candidates.append(Path(models_dir) / _OVERRIDE_CATALOG_FILENAME)
-    candidates.append(Path(__file__).with_name(_DEFAULT_CATALOG_FILENAME))
+    candidates.append(bundled_path)
+
+    fallback_apex: list[Any] = []
+    if bundled_path.is_file():
+        try:
+            bundled_data = json.loads(bundled_path.read_text(encoding="utf-8"))
+            if isinstance(bundled_data, dict):
+                fallback_apex = list(bundled_data.get("apex_presets") or [])
+        except Exception:
+            fallback_apex = []
 
     for path in candidates:
         if path.is_file():
@@ -260,7 +302,7 @@ def load_models_catalog_payload(models_dir: Path | None = None) -> dict[str, Any
                         "updated_at": str(data.get("updated_at") or ""),
                         "source": str(data.get("source") or path.name),
                         "models": list(data["models"]),
-                        "apex_presets": list(data.get("apex_presets") or []),
+                        "apex_presets": list(data.get("apex_presets") or fallback_apex),
                     }
             except Exception:
                 continue
@@ -270,7 +312,7 @@ def load_models_catalog_payload(models_dir: Path | None = None) -> dict[str, Any
         "updated_at": "builtin",
         "source": "builtin-fallback",
         "models": [copy.deepcopy(m) for m in CURATED_HF_MODELS],
-        "apex_presets": [],
+        "apex_presets": fallback_apex,
     }
 
 
@@ -359,7 +401,15 @@ def select_brain_picks(
     }
 
 
-def _is_valid_catalog_url(url: str) -> bool:
+def _is_loopback_url(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".").strip("[]")
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_valid_catalog_url(url: str, *, allow_loopback: bool = True) -> bool:
     from urllib.parse import urlparse
     from rag_agent.tools_extra import _is_safe_public_url
 
@@ -367,11 +417,11 @@ def _is_valid_catalog_url(url: str) -> bool:
     if parsed.username or parsed.password or not parsed.hostname:
         return False
     scheme = parsed.scheme.lower()
-    host = parsed.hostname.strip().lower().rstrip(".")
-    if scheme == "http":
-        return host in {"127.0.0.1", "localhost", "::1"}
+    host = parsed.hostname.strip().lower().rstrip(".").strip("[]")
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return allow_loopback and scheme in {"http", "https"}
     if scheme == "https":
-        return host in {"127.0.0.1", "localhost", "::1"} or _is_safe_public_url(url)
+        return _is_safe_public_url(url)
     return False
 
 
@@ -385,19 +435,21 @@ def refresh_catalog_from_url(
     from urllib.parse import urljoin
 
     clean_url = str(url or "").strip()
-    if not _is_valid_catalog_url(clean_url):
+    if not _is_valid_catalog_url(clean_url, allow_loopback=True):
         raise ValueError("Catalog URL must use a public https:// host (or local loopback http://127.0.0.1).")
+    started_loopback = _is_loopback_url(clean_url)
 
     raw_bytes = bytearray()
     max_bytes = 2 * 1024 * 1024
     current_url = clean_url
-    with httpx.Client(follow_redirects=False, timeout=timeout_s) as client:
+    with httpx.Client(follow_redirects=False, timeout=timeout_s, trust_env=not started_loopback) as client:
         for _ in range(4):
             with client.stream("GET", current_url, headers={"User-Agent": "Nullis"}) as resp:
                 if resp.status_code in {301, 302, 303, 307, 308}:
                     loc = resp.headers.get("location") or ""
                     next_url = urljoin(current_url, loc)
-                    if not loc or not _is_valid_catalog_url(next_url):
+                    # Never allow a public HTTPS URL to redirect to local loopback services
+                    if not loc or not _is_valid_catalog_url(next_url, allow_loopback=started_loopback):
                         raise ValueError("Blocked redirect to unsafe catalog URL.")
                     current_url = next_url
                     continue
@@ -426,11 +478,23 @@ def refresh_catalog_from_url(
         raise ValueError("No valid GGUF entries in remote catalog.")
     base_dir = Path(models_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
+    apex_presets = data.get("apex_presets")
+    if not isinstance(apex_presets, list):
+        bundled_path = Path(__file__).with_name(_DEFAULT_CATALOG_FILENAME)
+        apex_presets = []
+        if bundled_path.is_file():
+            try:
+                bdata = json.loads(bundled_path.read_text(encoding="utf-8"))
+                if isinstance(bdata, dict) and isinstance(bdata.get("apex_presets"), list):
+                    apex_presets = list(bdata["apex_presets"])
+            except Exception:
+                apex_presets = []
     out_payload = {
         "schema_version": int(data.get("schema_version") or 1),
         "updated_at": str(data.get("updated_at") or datetime.now(timezone.utc).date().isoformat()),
         "source": clean_url,
         "models": valid_models,
+        "apex_presets": list(apex_presets),
     }
     (base_dir / _OVERRIDE_CATALOG_FILENAME).write_text(
         json.dumps(out_payload, indent=2),
@@ -692,29 +756,41 @@ def _select_llama_release_assets(
                 return "vulkan", picked
 
     elif sys.platform == "darwin":
-        for suffix in (
-            "bin-macos-arm64.tar.gz",
-            "bin-macos-arm64.zip",
-            "bin-macos-x64.tar.gz",
-            "bin-macos-x64.zip",
-        ):
+        import platform as _platform
+
+        arch = (_platform.machine() or "").lower()
+        is_arm = arch in {"arm64", "aarch64"}
+        darwin_prefs = (
+            ("bin-macos-arm64.tar.gz", "bin-macos-arm64.zip", "bin-macos-x64.tar.gz", "bin-macos-x64.zip")
+            if is_arm
+            else ("bin-macos-x64.tar.gz", "bin-macos-x64.zip", "bin-macos-arm64.tar.gz", "bin-macos-arm64.zip")
+        )
+        for suffix in darwin_prefs:
             for a in valid_assets:
                 if str(a["name"]).lower().endswith(suffix):
                     return "metal", [a]
     else:
+        import platform as _platform
+
+        arch = (_platform.machine() or "").lower()
+        is_arm = arch in {"arm64", "aarch64"}
+        arch_tag = "arm64" if is_arm else "x64"
+        linux_backend = norm_backend
+        if linux_backend == "auto":
+            linux_backend = "vulkan" if has_nvidia_gpu else "cpu"
         pref = (
             (
-                "bin-ubuntu-vulkan-x64.tar.gz",
-                "bin-ubuntu-vulkan-x64.zip",
-                "bin-ubuntu-x64.tar.gz",
-                "bin-ubuntu-x64.zip",
+                f"bin-ubuntu-vulkan-{arch_tag}.tar.gz",
+                f"bin-ubuntu-vulkan-{arch_tag}.zip",
+                f"bin-ubuntu-{arch_tag}.tar.gz",
+                f"bin-ubuntu-{arch_tag}.zip",
             )
-            if norm_backend in {"vulkan", "cuda"}
+            if linux_backend in {"vulkan", "cuda"}
             else (
-                "bin-ubuntu-x64.tar.gz",
-                "bin-ubuntu-x64.zip",
-                "bin-ubuntu-vulkan-x64.tar.gz",
-                "bin-ubuntu-vulkan-x64.zip",
+                f"bin-ubuntu-{arch_tag}.tar.gz",
+                f"bin-ubuntu-{arch_tag}.zip",
+                f"bin-ubuntu-vulkan-{arch_tag}.tar.gz",
+                f"bin-ubuntu-vulkan-{arch_tag}.zip",
             )
         )
         for suffix in pref:
@@ -723,6 +799,51 @@ def _select_llama_release_assets(
                     return ("vulkan" if "vulkan" in suffix else "cpu"), [a]
 
     raise RuntimeError("No matching llama.cpp release archive found for this platform.")
+
+
+_MAX_RUNTIME_ARCHIVE_FILES = 250
+_MAX_RUNTIME_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_WIN_RESERVED_NAMES = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def _validate_archive_flat_name(raw_entry_name: str) -> str:
+    raw_name = raw_entry_name.replace("\\", "/")
+    if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+        raise ValueError(f"Unsafe archive entry path: {raw_entry_name}")
+    parts = [p for p in raw_name.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Unsafe archive traversal entry: {raw_entry_name}")
+    flat_name = parts[-1]
+    stem = flat_name.split(".", 1)[0].strip().lower()
+    if not flat_name or stem in _WIN_RESERVED_NAMES:
+        raise ValueError(f"Unsafe archive filename: {raw_entry_name}")
+    return flat_name
+
+
+def _copy_bounded_stream(src: Any, dst: Any, total_written: int) -> int:
+    while True:
+        chunk = src.read(65536)
+        if not chunk:
+            break
+        total_written += len(chunk)
+        if total_written > _MAX_RUNTIME_ARCHIVE_BYTES:
+            raise ValueError("Runtime archive exceeds maximum allowed decompressed size (2 GiB).")
+        dst.write(chunk)
+    return total_written
+
+
+def _is_trusted_runtime_download_url(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.strip().lower().rstrip(".")
+    return host == "github.com" or host.endswith(".githubusercontent.com") or host == "objects.githubusercontent.com"
 
 
 def _select_llama_release_asset(
@@ -745,28 +866,27 @@ def _safe_extract_runtime_zip(
     *,
     require_binary: bool = True,
 ) -> Path | None:
-    """Extract llama-server and companion libraries into runtime_dir without ZipSlip."""
+    """Extract llama-server and companion libraries into runtime_dir without ZipSlip or zip-bombs."""
     dest_dir = runtime_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    extracted_count = 0
+    total_written = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            raw_name = info.filename.replace("\\", "/")
-            if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
-                raise ValueError(f"Unsafe archive entry path: {info.filename}")
-            parts = [p for p in raw_name.split("/") if p and p != "."]
-            if not parts or any(p == ".." for p in parts):
-                raise ValueError(f"Unsafe archive traversal entry: {info.filename}")
-            flat_name = parts[-1]
+            extracted_count += 1
+            if extracted_count > _MAX_RUNTIME_ARCHIVE_FILES:
+                raise ValueError(f"Runtime archive exceeds maximum file count ({_MAX_RUNTIME_ARCHIVE_FILES}).")
+            flat_name = _validate_archive_flat_name(info.filename)
             target = (dest_dir / flat_name).resolve()
             if target.parent != dest_dir:
                 raise ValueError(f"Unsafe archive target path: {info.filename}")
             with zf.open(info, "r") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            if os.name != "nt" and flat_name == exe_name:
+                total_written = _copy_bounded_stream(src, dst, total_written)
+            if os.name != "nt" and (flat_name == exe_name or ".so" in flat_name or flat_name.endswith(".dylib")):
                 target.chmod(0o755)
 
     bin_path = dest_dir / exe_name
@@ -827,35 +947,58 @@ def _safe_extract_runtime_archive(
     *,
     require_binary: bool = True,
 ) -> Path | None:
-    """Extract llama-server and companion libraries from .zip or .tar.gz without path traversal."""
+    """Extract llama-server and companion libraries from .zip or .tar.gz safely (preserving .so symlinks)."""
     if archive_path.name.lower().endswith(".zip"):
         return _safe_extract_runtime_zip(archive_path, runtime_dir, require_binary=require_binary)
 
     dest_dir = runtime_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    extracted_count = 0
+    total_written = 0
+    pending_links: list[tuple[str, str]] = []
 
     with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
-            if not member.isfile():
+            if member.isdir():
                 continue
-            raw_name = member.name.replace("\\", "/")
-            if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
-                raise ValueError(f"Unsafe archive entry path: {member.name}")
-            parts = [p for p in raw_name.split("/") if p and p != "."]
-            if not parts or any(p == ".." for p in parts):
-                raise ValueError(f"Unsafe archive traversal entry: {member.name}")
-            flat_name = parts[-1]
-            target = (dest_dir / flat_name).resolve()
-            if target.parent != dest_dir:
+            if not (member.isfile() or member.issym() or member.islnk()):
+                continue
+            extracted_count += 1
+            if extracted_count > _MAX_RUNTIME_ARCHIVE_FILES:
+                raise ValueError(f"Runtime archive exceeds maximum file count ({_MAX_RUNTIME_ARCHIVE_FILES}).")
+            flat_name = _validate_archive_flat_name(member.name)
+            target = dest_dir / flat_name
+            if target.parent.resolve() != dest_dir:
                 raise ValueError(f"Unsafe archive target path: {member.name}")
+
+            if member.issym() or member.islnk():
+                link_flat = _validate_archive_flat_name(member.linkname)
+                if link_flat != flat_name:
+                    pending_links.append((flat_name, link_flat))
+                continue
+
             src = tf.extractfile(member)
             if src is None:
                 continue
+            if target.is_symlink():
+                target.unlink(missing_ok=True)
             with src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            if os.name != "nt" and flat_name == exe_name:
+                total_written = _copy_bounded_stream(src, dst, total_written)
+            if os.name != "nt" and (flat_name == exe_name or ".so" in flat_name or flat_name.endswith(".dylib")):
                 target.chmod(0o755)
+
+    for link_name, link_target_name in pending_links:
+        link_path = dest_dir / link_name
+        ref_path = dest_dir / link_target_name
+        if not ref_path.exists() and not ref_path.is_symlink():
+            continue
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink(missing_ok=True)
+        if os.name != "nt":
+            os.symlink(link_target_name, link_path)
+        elif ref_path.is_file():
+            shutil.copy2(ref_path, link_path)
 
     bin_path = dest_dir / exe_name
     if require_binary and not bin_path.is_file():
@@ -1015,13 +1158,14 @@ class HFDownloadManager:
                                 else:
                                     part_path.unlink(missing_ok=True)
                                 final_size = target_path.stat().st_size
-                                self._update_job(
-                                    job_id,
-                                    status="completed",
-                                    downloaded_bytes=final_size,
-                                    total_bytes=final_size,
-                                    progress_pct=100.0,
-                                )
+                                if not mmproj_filename:
+                                    self._update_job(
+                                        job_id,
+                                        status="completed",
+                                        downloaded_bytes=final_size,
+                                        total_bytes=final_size,
+                                        progress_pct=100.0,
+                                    )
                                 completed_via_416 = True
                                 break
                             part_path.unlink(missing_ok=True)
@@ -1072,15 +1216,39 @@ class HFDownloadManager:
                                     last_tick = now_t
                         break
 
-                if completed_via_416:
+                if completed_via_416 and not mmproj_filename:
                     return
 
-            os.replace(part_path, target_path)
-            if mmproj_filename:
+            def _replace_model_file(src_part: Path, dst_file: Path) -> None:
                 try:
-                    mm_target = safe_model_path(models_dir, mmproj_filename)
+                    from rag_agent.providers.hf_local import get_llama_server_manager
+
+                    mgr = get_llama_server_manager()
+                    st = mgr.status()
+                    active_paths = {
+                        str(st.get("model_path") or ""),
+                        str(st.get("mmproj_path") or ""),
+                    }
+                    if st.get("running") and str(dst_file.resolve()) in active_paths:
+                        mgr.stop()
+                except Exception:
+                    pass
+                for attempt in range(5):
+                    try:
+                        os.replace(src_part, dst_file)
+                        return
+                    except PermissionError:
+                        if attempt >= 4:
+                            raise
+                        time.sleep(0.25)
+
+            if not completed_via_416:
+                _replace_model_file(part_path, target_path)
+            if mmproj_filename:
+                mm_target = safe_model_path(models_dir, mmproj_filename)
+                mm_part = Path(str(mm_target) + ".part")
+                try:
                     if not mm_target.is_file():
-                        mm_part = Path(str(mm_target) + ".part")
                         mm_url = f"https://huggingface.co/{repo_id}/resolve/main/{mmproj_filename}"
                         mm_headers = {"Authorization": f"Bearer {token}"} if token else {}
                         timeout_mm = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
@@ -1092,15 +1260,16 @@ class HFDownloadManager:
                                         if cancel_ev.is_set():
                                             mm_fh.close()
                                             mm_part.unlink(missing_ok=True)
-                                            break
+                                            self._update_job(job_id, status="cancelled", error="Cancelled by user.")
+                                            return
                                         if mm_chunk:
                                             mm_fh.write(mm_chunk)
-                                if not cancel_ev.is_set():
-                                    os.replace(mm_part, mm_target)
+                                _replace_model_file(mm_part, mm_target)
                     if mm_target.is_file():
                         Path(str(target_path) + ".mmproj").write_text(mm_target.name, encoding="utf-8")
-                except Exception:
-                    pass
+                except Exception as mm_exc:
+                    mm_part.unlink(missing_ok=True)
+                    raise RuntimeError(f"Vision projector download failed: {mm_exc}") from mm_exc
             final_size = target_path.stat().st_size
             self._update_job(
                 job_id,
@@ -1154,7 +1323,7 @@ class HFDownloadManager:
             for existing_job in self._jobs.values():
                 if (
                     existing_job.get("kind") == "runtime"
-                    and existing_job.get("status") in {"queued", "downloading"}
+                    and existing_job.get("status") in {"queued", "downloading", "extracting"}
                 ):
                     return self._snapshot(existing_job)
             self._jobs[job_id] = job
@@ -1204,10 +1373,15 @@ class HFDownloadManager:
                 for idx, asset in enumerate(selected_assets):
                     asset_name = str(asset.get("name") or f"llama-server-{idx}.zip")
                     dl_url = str(asset["browser_download_url"])
+                    if not _is_trusted_runtime_download_url(dl_url):
+                        raise ValueError(f"Blocked untrusted runtime download URL: {dl_url}")
                     ext = ".tar.gz" if asset_name.lower().endswith(".tar.gz") else ".zip"
                     zip_path = runtime_dir / f"llama-server-{job_id}-{idx}{ext}"
                     zip_paths.append(zip_path)
                     with client.stream("GET", dl_url, headers={"User-Agent": "Nullis"}) as resp:
+                        final_url = str(getattr(resp, "url", "") or "")
+                        if final_url and not _is_trusted_runtime_download_url(final_url):
+                            raise ValueError(f"Blocked untrusted runtime redirect host: {final_url}")
                         resp.raise_for_status()
                         if total_known <= 0:
                             total_known = int(resp.headers.get("content-length") or 0)
@@ -1244,7 +1418,7 @@ class HFDownloadManager:
                 pass
             if force:
                 for old_item in runtime_dir.iterdir():
-                    if old_item.is_file() and old_item not in zip_paths:
+                    if (old_item.is_file() or old_item.is_symlink()) and old_item not in zip_paths:
                         try:
                             old_item.unlink(missing_ok=True)
                         except OSError:

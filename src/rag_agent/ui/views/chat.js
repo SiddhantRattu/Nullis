@@ -263,6 +263,7 @@ function detachVisibleStreamUi() {
 
 function cancelRun(run) {
   if (!run) return;
+  run.wasAttachedOnCancel = isRunAttached(run);
   run.aborted = true;
   if (_activeStreams.get(run.key) === run) {
     _activeStreams.delete(run.key);
@@ -294,7 +295,6 @@ function cancelActiveStream() {
     } catch {
       // ignore abort errors
     }
-    _activePlanController = null;
   }
   const vis = getVisibleActiveRun();
   if (vis) {
@@ -309,10 +309,11 @@ function reattachRunToFeed(run, feed, scrollWrap, threadMessages = []) {
   if (!run || !feed) return;
   if (run.userEl) {
     const lastSaved = threadMessages.length ? threadMessages[threadMessages.length - 1] : null;
+    const stripAttSuffix = (s) => String(s || "").replace(/\s*\[Attached:\s*[^\]]+\]\s*$/i, "").trim();
     const alreadySavedUser =
       lastSaved &&
       lastSaved.role === "user" &&
-      String(lastSaved.content || "").trim() === String(run.userQuestion || "").trim();
+      stripAttSuffix(lastSaved.content) === stripAttSuffix(run.userQuestion);
     if (!alreadySavedUser) {
       feed.appendChild(run.userEl);
     }
@@ -387,7 +388,7 @@ function renderSourceDrawer(sources, highlightFile = null, highlightPage = null)
       <div class="source-card-sub">${esc(s.section)} · chunk ${esc(s.chunk_index)}</div>
       <div class="score-bar"><div class="score-fill ${barCls}" style="width:${pct}%"></div></div>
       <div class="source-card-text">${esc(s.text)}</div>
-      ${isPdf ? `<div class="pdf-preview-wrap${match ? "" : " hidden"} mt-sm"><img class="pdf-preview-img" loading="lazy" alt="PDF Page ${esc(s.page)}" style="width:100%;border-radius:6px;border:1px solid var(--border,#334155);"${match ? ` src="${previewUrl}"` : ""}></div>` : ""}
+      ${isPdf ? `<div class="pdf-preview-wrap${match ? "" : " hidden"} mt-sm"><img class="pdf-preview-img" loading="lazy" alt="PDF Page ${esc(s.page)}" style="width:100%;border-radius:6px;border:1px solid var(--border,#334155);"${match ? ` src="${esc(previewUrl)}"` : ""}></div>` : ""}
     `;
     if (isPdf) {
       const inspBtn = card.querySelector(".btn-inspect-pdf");
@@ -460,7 +461,7 @@ function showCitationPopover(btn) {
   const msgSources = (botEl && _msgSourcesMap.get(botEl)) || appState.lastSources || [];
   const src = findSourceForCitation(msgSources, fname, page) || findSourceForCitation(appState.lastSources, fname, page);
   const msgId = botEl?.dataset?.msgId || "";
-  _activePopoverCtx = { btn, fname, page, src, msgId };
+  _activePopoverCtx = { btn, fname, page, src, msgId, msgSources };
 
   const titleEl = $("cite-pop-title");
   const statusEl = $("cite-pop-status");
@@ -494,6 +495,38 @@ function showCitationPopover(btn) {
   const left = Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - popRect.width - 12));
   pop.style.top = `${Math.round(top)}px`;
   pop.style.left = `${Math.round(left)}px`;
+}
+
+function renderGeoGroundingBadges(botEl, meta) {
+  const slot = botEl?.querySelector(".geo-grounding-slot");
+  if (!slot) return;
+  const hits = Array.isArray(meta?.geo_reference_hits) ? meta.geo_reference_hits : [];
+  const warnings = Array.isArray(meta?.geo_qa_warnings) ? meta.geo_qa_warnings : [];
+  if (!hits.length && !warnings.length) {
+    slot.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  if (hits.length) {
+    const lat = Number(meta?.geo_reference_latency_ms || 0).toFixed(1);
+    const itemsHtml = hits
+      .map((h) => {
+        const domain = esc(h.domain || "geo");
+        const code = esc(h.code || "");
+        const title = esc(h.title || "");
+        const summary = esc(h.summary || h.details || "");
+        return `<div class="geo-ref-item"><span class="badge">${domain}</span> <code>${code}</code>${title && title !== code ? ` <strong>${title}</strong>` : ""}<div class="muted small">${summary}</div></div>`;
+      })
+      .join("");
+    parts.push(
+      `<details class="geo-ref-pill"><summary>Reference Lookup Used (${esc(lat)} ms · ${esc(hits.length)})</summary><div class="geo-ref-list">${itemsHtml}</div></details>`
+    );
+  }
+  if (warnings.length) {
+    const warnHtml = warnings.map((w) => `<li>${esc(w)}</li>`).join("");
+    parts.push(`<div class="geo-qa-warnings"><strong>Geo QA/QC Check:</strong><ul>${warnHtml}</ul></div>`);
+  }
+  slot.innerHTML = parts.join("");
 }
 
 function renderProgressSteps(botEl, steps, { open = false, autoScoped = false, autoAttributed = 0, done = false } = {}) {
@@ -884,6 +917,7 @@ function createAssistantElement(modelLabel = "Nullis") {
     <details class="thinking-box hidden"><summary><span class="general-only">Show AI reasoning</span><span class="dev-only">Reasoning &amp; Tool Calls</span></summary><pre class="thinking-pre"></pre></details>
     <div class="answer-body"></div>
     <div class="msg-sources-strip hidden"></div>
+    <div class="geo-grounding-slot"></div>
     <div class="abstention-slot"></div>
     <div class="msg-footer">
       <span class="msg-meta"></span>
@@ -986,23 +1020,23 @@ function emptyWelcomeHtml(mode = "general") {
       <div class="empty-state">
         <div class="hero-emblem">${icon("sparkles")}</div>
         <h2><span class="general-only">How can Nullis help today?</span><span class="dev-only">General Assistant Mode</span></h2>
-        <p><span class="general-only">Private local AI. Attach files or toggle Web below.</span><span class="dev-only">Adaptive chat, attachments, ONNX-reranked Web, Python &amp; memory.</span></p>
+        <p><span class="general-only">Private local AI — drop files or toggle Web below</span><span class="dev-only">Adaptive chat, attachments, ONNX-reranked Web, Python &amp; memory</span></p>
         <div class="starter-grid starter-grid-2x2">
           <button type="button" class="starter-card chip" data-prompt="Draft a clear, natural update email summarizing key progress and next steps.">
             <div class="starter-title">Draft &amp; Polish</div>
-            <div class="starter-desc">Emails, memos, and crisp summaries.</div>
+            <div class="starter-desc">Emails, memos, and summaries</div>
           </button>
           <button type="button" class="starter-card chip" data-prompt="Compare the top options for this decision, highlight trade-offs, and recommend the best fit.">
             <div class="starter-title">Brainstorm &amp; Compare</div>
-            <div class="starter-desc">Trade-offs, pros &amp; cons, plans.</div>
+            <div class="starter-desc">Trade-offs, options, and plans</div>
           </button>
           <button type="button" class="starter-card chip" data-prompt="Help me debug this problem step by step and give me a clean working fix.">
             <div class="starter-title">Code &amp; Debug</div>
-            <div class="starter-desc">Fix bugs, scripts, and exact math.</div>
+            <div class="starter-desc">Fixes, scripts, and exact math</div>
           </button>
           <button type="button" class="starter-card chip" data-prompt="Summarize the key takeaways from the attached file or check the latest facts if Web is on.">
             <div class="starter-title">Files &amp; Live Web</div>
-            <div class="starter-desc">Inspect attachments or live Web.</div>
+            <div class="starter-desc">Read attachments or live web</div>
           </button>
         </div>
       </div>
@@ -1237,8 +1271,10 @@ async function openThread(threadId) {
           if (m.thinking) parts.push(`Thinking:\n${m.thinking}`);
           thinkPre.textContent = parts.join("\n\n");
         }
-        botEl.querySelector(".msg-meta").textContent =
-          `Mode=${m.mode || "-"} · Tools=${(m.tool_calls || []).length} · Rerank=${Number(m.top_rerank_score || 0).toFixed(3)} · ${Number(m.latency_s || 0).toFixed(2)}s`;
+        const latencyTxt = `${Number(m.latency_s || 0).toFixed(2)}s`;
+        const devMetaTxt = `Mode=${m.mode || "-"} · Tools=${(m.tool_calls || []).length} · Rerank=${Number(m.top_rerank_score || 0).toFixed(3)} · ${latencyTxt}`;
+        botEl.querySelector(".msg-meta").innerHTML =
+          `<span class="general-only">${esc(latencyTxt)}</span><span class="dev-only">${esc(devMetaTxt)}</span>`;
         const copyAnsBtn = botEl.querySelector(".btn-copy-ans");
         copyAnsBtn.addEventListener("click", async () => {
           if (await copyText(m.content, "Copied answer")) {
@@ -1494,23 +1530,37 @@ async function attachFilesToChat(fileList) {
 }
 
 async function uploadQuickFiles(fileList) {
-  if (!fileList || !fileList.length) return;
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
   const ws = $("chat-ws-select")?.value || appState.workspace;
   const formData = new FormData();
-  [...fileList].forEach((f) => formData.append("files", f));
-  showToast(`Indexing ${fileList.length} file(s) into '${ws}'...`, "info", 2400);
+  files.forEach((f) => formData.append("files", f));
+  showToast(`Indexing ${files.length} file(s) into '${ws}'...`, "info", 2400);
   try {
     const res = await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/upload`, {
       method: "POST",
       body: formData,
     });
     const sync = res.sync || {};
-    if (sync.ocr_warning) {
+    const failed = Array.isArray(sync.failed) ? sync.failed : [];
+    const uploadedCount = Array.isArray(res.uploaded_files) ? res.uploaded_files.length : 0;
+    if (failed.length) {
+      const failSummary = failed
+        .map((f) => `${f.filename || "file"}: ${f.error || "failed"}`)
+        .join("; ");
+      showToast(
+        uploadedCount
+          ? `Added ${uploadedCount} file(s), but ${failed.length} failed: ${failSummary}`
+          : `Upload failed: ${failSummary}`,
+        uploadedCount ? "warn" : "err",
+        6000
+      );
+    } else if (sync.ocr_warning) {
       showToast(sync.ocr_warning, "warn", 5000);
     } else if (Number(sync.empty || 0) > 0 && Number(sync.indexed || 0) === 0) {
       showToast("Uploaded file contained no readable text (enable OCR for scans).", "warn", 4500);
     } else {
-      showToast(`Added ${res.uploaded_files.length} file(s) (${sync.total_chunks} total chunks)`, "ok");
+      showToast(`Added ${uploadedCount} file(s) (${sync.total_chunks || 0} total chunks)`, "ok");
     }
     emit("app:refresh");
   } catch (err) {
@@ -1846,7 +1896,11 @@ async function executeResearchPlan(ctx) {
 
     while (true) {
       const { value, done } = await reader.read();
-      if (run.aborted) break;
+      if (run.aborted) {
+        const ae = new Error("Aborted");
+        ae.name = "AbortError";
+        throw ae;
+      }
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const parts = buffer.split(/\r?\n\r?\n/);
@@ -1855,14 +1909,24 @@ async function executeResearchPlan(ctx) {
         if (!run.aborted && p.trim()) handleFrame(p);
       });
     }
-    if (!run.aborted && buffer.trim()) handleFrame(buffer);
+    if (run.aborted) {
+      const ae = new Error("Aborted");
+      ae.name = "AbortError";
+      throw ae;
+    }
+    if (buffer.trim()) handleFrame(buffer);
 
-    if (run.aborted) return;
+    if (run.aborted) {
+      const ae = new Error("Aborted");
+      ae.name = "AbortError";
+      throw ae;
+    }
+    const wasAttached = isRunAttached(run);
     _activeStreams.delete(run.key);
     if (_activeDraftRunKey === run.key) _activeDraftRunKey = "";
     if (finalMeta) {
       if (finalMeta.thread_id) run.threadId = finalMeta.thread_id;
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         showToast("Background research finished", "ok", 2200);
         return;
@@ -1883,6 +1947,7 @@ async function executeResearchPlan(ctx) {
       _msgSourcesMap.set(botEl, finalSources);
       decorateVerifiedCitations(botEl, finalSources, finalMeta.citation_verification || null);
       renderBottomSourceChips(botEl, finalSources, finalMeta.web_sources || []);
+      renderGeoGroundingBadges(botEl, finalMeta);
       renderProgressSteps(
         botEl,
         finalMeta.progress_steps && finalMeta.progress_steps.length ? finalMeta.progress_steps : liveSteps,
@@ -1909,7 +1974,10 @@ async function executeResearchPlan(ctx) {
         },
         displayQuestion
       );
-      appState.history.push({ role: "user", content: displayQuestion });
+      const prevHist = appState.history.length ? appState.history[appState.history.length - 1] : null;
+      if (!prevHist || prevHist.role !== "user") {
+        appState.history.push({ role: "user", content: displayQuestion });
+      }
       appState.history.push({ role: "assistant", content: finalMeta.answer || answerText });
       const researchCtx = {
         displayQuestion,
@@ -1927,7 +1995,7 @@ async function executeResearchPlan(ctx) {
       renderResearchFollowups(botEl, Array.isArray(finalMeta.followups) ? finalMeta.followups : [], _lastResearchState);
       refreshThreadsList();
     } else if (stoppedMeta) {
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         return;
       }
@@ -1965,6 +2033,7 @@ async function executeResearchPlan(ctx) {
       renderBottomSourceChips(botEl, stoppedMeta.sources || [], stoppedMeta.web_sources || []);
     }
   } catch (err) {
+    const wasAttached = Boolean(run.wasAttachedOnCancel) || isRunAttached(run);
     _activeStreams.delete(run.key);
     if (_activeDraftRunKey === run.key) _activeDraftRunKey = "";
     if (err?.name === "AbortError" || run.aborted) {
@@ -1975,7 +2044,7 @@ async function executeResearchPlan(ctx) {
       }
       botEl.querySelector("#btn-stop-research-inline")?.remove();
       if (statusLabelEl) statusLabelEl.textContent = "Research stopped";
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         return;
       }
@@ -2012,7 +2081,7 @@ async function executeResearchPlan(ctx) {
       }
       return;
     }
-    if (!isRunAttached(run)) {
+    if (!wasAttached) {
       refreshThreadsList();
       showToast(`Background research failed: ${err?.message || "Research failed"}`, "err", 4000);
       return;
@@ -2155,7 +2224,8 @@ function renderEvidenceLocker(researchState) {
     const feed = $("chat-feed-inner");
     const scrollWrap = $("chat-messages");
     const promptLabel = `Re-synthesize report with ${keptHits} selected source${keptHits === 1 ? "" : "s"}`;
-    feed.appendChild(createUserMessageElement(promptLabel));
+    const userEl = createUserMessageElement(promptLabel);
+    feed.appendChild(userEl);
     const selectedModel = $("chat-model-select")?.value || appState.activeModel || "Nullis";
     const botEl = createAssistantElement(selectedModel);
     feed.appendChild(botEl);
@@ -2163,6 +2233,7 @@ function renderEvidenceLocker(researchState) {
     void executeResearchPlan({
       ..._lastResearchState,
       displayQuestion: _lastResearchState.displayQuestion,
+      userEl,
       botEl,
       prefilledFindings: prunedFindings,
       customInstruction: "Synthesize strictly from the selected evidence sources without inventing missing claims.",
@@ -2197,7 +2268,8 @@ function renderResearchFollowups(botEl, followups, researchCtx) {
       if (!fup) return;
       const feed = $("chat-feed-inner");
       const scrollWrap = $("chat-messages");
-      feed.appendChild(createUserMessageElement(fup.label));
+      const userEl = createUserMessageElement(fup.label);
+      feed.appendChild(userEl);
       const selectedModel = $("chat-model-select")?.value || appState.activeModel || "Nullis";
       const nextBotEl = createAssistantElement(selectedModel);
       feed.appendChild(nextBotEl);
@@ -2205,6 +2277,7 @@ function renderResearchFollowups(botEl, followups, researchCtx) {
       void executeResearchPlan({
         ...researchCtx,
         displayQuestion: `${researchCtx.displayQuestion} — ${fup.label}`,
+        userEl,
         botEl: nextBotEl,
         prefilledFindings: fup.reuse_evidence ? researchCtx.findings : null,
         customInstruction: fup.prompt,
@@ -2405,12 +2478,12 @@ async function sendChat(question) {
       body: JSON.stringify({
         question: displayQuestion,
         thread_id: appState.threadId || null,
-        workspace: $("chat-ws-select").value || appState.workspace,
+        workspace: appState.uiMode === "developer" ? ($("chat-ws-select").value || appState.workspace) : appState.workspace,
         history: appState.history.slice(-24),
         model: $("chat-model-select").value || null,
         rag_mode: ragModeVal,
         assistant_mode: aMode,
-        think: $("chat-think-check").checked,
+        think: appState.uiMode === "developer" ? $("chat-think-check").checked : Boolean(appState.think),
         web_search: webSearchOn,
         attachments: outgoingAttachments,
         doc_ids: aMode === "general" ? null : scopedDocIds,
@@ -2547,7 +2620,11 @@ async function sendChat(question) {
 
     while (true) {
       const { value, done } = await reader.read();
-      if (run.aborted) return;
+      if (run.aborted) {
+        const ae = new Error("Aborted");
+        ae.name = "AbortError";
+        throw ae;
+      }
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const parts = buffer.split(/\r?\n\r?\n/);
@@ -2556,15 +2633,24 @@ async function sendChat(question) {
         if (!run.aborted && p.trim()) handleFrame(p);
       });
     }
-    if (run.aborted) return;
+    if (run.aborted) {
+      const ae = new Error("Aborted");
+      ae.name = "AbortError";
+      throw ae;
+    }
     if (buffer.trim()) handleFrame(buffer);
 
-    if (run.aborted) return;
+    if (run.aborted) {
+      const ae = new Error("Aborted");
+      ae.name = "AbortError";
+      throw ae;
+    }
+    const wasAttached = isRunAttached(run);
     _activeStreams.delete(run.key);
     if (_activeDraftRunKey === run.key) _activeDraftRunKey = "";
     if (finalMeta) {
       if (finalMeta.thread_id) run.threadId = finalMeta.thread_id;
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         showToast("Background chat finished", "ok", 2200);
         return;
@@ -2583,6 +2669,7 @@ async function sendChat(question) {
       _msgSourcesMap.set(botEl, finalSources);
       decorateVerifiedCitations(botEl, finalSources, finalMeta.citation_verification || null);
       renderBottomSourceChips(botEl, finalSources, finalMeta.web_sources || []);
+      renderGeoGroundingBadges(botEl, finalMeta);
       renderProgressSteps(
         botEl,
         (finalMeta.progress_steps && finalMeta.progress_steps.length ? finalMeta.progress_steps : liveSteps),
@@ -2645,7 +2732,10 @@ async function sendChat(question) {
         },
         displayQuestion
       );
-      appState.history.push({ role: "user", content: displayQuestion });
+      const prevHist = appState.history.length ? appState.history[appState.history.length - 1] : null;
+      if (!prevHist || prevHist.role !== "user") {
+        appState.history.push({ role: "user", content: displayQuestion });
+      }
       appState.history.push({ role: "assistant", content: finalMeta.answer || answerText });
       const resolvedMode = String(finalMeta.mode || appState.assistantMode || "");
       if (resolvedMode === "general" || resolvedMode === "general_ephemeral") {
@@ -2653,7 +2743,7 @@ async function sendChat(question) {
       }
       refreshThreadsList();
     } else {
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         return;
       }
@@ -2673,6 +2763,7 @@ async function sendChat(question) {
       );
     }
   } catch (err) {
+    const wasAttached = Boolean(run.wasAttachedOnCancel) || isRunAttached(run);
     _activeStreams.delete(run.key);
     if (_activeDraftRunKey === run.key) _activeDraftRunKey = "";
     if (err?.name === "AbortError" || run.aborted) {
@@ -2681,7 +2772,7 @@ async function sendChat(question) {
         else clearTimeout(renderRaf);
         renderRaf = 0;
       }
-      if (!isRunAttached(run)) {
+      if (!wasAttached) {
         refreshThreadsList();
         return;
       }
@@ -2706,7 +2797,7 @@ async function sendChat(question) {
       }
       return;
     }
-    if (!isRunAttached(run)) {
+    if (!wasAttached) {
       refreshThreadsList();
       showToast(`Background chat error: ${err?.message || "Unknown error"}`, "err", 4000);
       emit("provider:check");
@@ -2730,9 +2821,9 @@ async function sendChat(question) {
     );
     const reconnectLbl = appState.provider === "huggingface" ? "Reconnect HF Engine" : "Reconnect Ollama";
     const hfBtnLbl = appState.provider === "huggingface" ? "Open Models (HF)" : "Use Built-in HF Models";
-    const targetWs = $("chat-ws-select")?.value || appState.workspace || "default";
+    const targetWs = appState.uiMode === "developer" ? ($("chat-ws-select")?.value || appState.workspace || "default") : (appState.workspace || "default");
     const actionBtnsHtml = looksEmbedMismatch
-      ? `<button type="button" class="btn btn-primary btn-xs btn-inline-reindex" style="margin-left:8px;">Re-index Workspace &amp; Retry</button><button type="button" class="btn btn-ghost btn-xs btn-inline-settings" style="margin-left:6px;">Open Settings</button>`
+      ? `<button type="button" class="btn btn-primary btn-xs btn-inline-reindex" style="margin-left:8px;"><span class="general-only">Re-index Files &amp; Retry</span><span class="dev-only">Re-index Workspace &amp; Retry</span></button><button type="button" class="btn btn-ghost btn-xs btn-inline-settings dev-only" style="margin-left:6px;">Open Settings</button>`
       : looksOffline
         ? `<button type="button" class="btn btn-primary btn-xs btn-inline-reconnect" style="margin-left:8px;">${esc(reconnectLbl)}</button><button type="button" class="btn btn-ghost btn-xs btn-inline-hf" style="margin-left:6px;">${esc(hfBtnLbl)}</button>`
         : "";
@@ -2791,7 +2882,7 @@ export function registerChatView() {
   registerView({
     id: "chat",
     label: "Chat",
-    icon: "💬",
+    icon: "C",
     iconHtml: icon("chat"),
     order: 10,
     onActivate: () => {
@@ -2804,21 +2895,21 @@ export function registerChatView() {
       panel.innerHTML = `
         <header class="topbar">
           <div class="topbar-group">
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-threads" title="Saved Chats">${icon("sidebar")} Saved Chats</button>
-            <label class="inline-select"><span class="general-only">Project</span><span class="dev-only">Workspace</span> <select id="chat-ws-select"></select></label>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-threads" title="Saved Chats">${icon("sidebar")} <span class="general-only">Chats</span><span class="dev-only">Saved Chats</span></button>
+            <label class="inline-select dev-only">Workspace <select id="chat-ws-select"></select></label>
             <label class="inline-select">Model <select id="chat-model-select"></select></label>
           </div>
           <div class="topbar-group">
-            <div class="dropdown">
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-export-menu">${icon("download")} Export ▾</button>
+            <div class="dropdown dev-only">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-export-menu">${icon("download")} Export ${icon("chevronDown")}</button>
               <div class="dropdown-menu hidden" id="chat-export-menu">
                 <button type="button" class="dropdown-item" data-export-fmt="md">Markdown (.md)</button>
                 <button type="button" class="dropdown-item" data-export-fmt="docx">Word Document (.docx)</button>
                 <button type="button" class="dropdown-item" data-export-fmt="pdf">PDF Report (.pdf)</button>
               </div>
             </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-memory" title="Saved Preferences">
-              <span class="general-only">Preferences</span><span class="dev-only">Memory</span> <span class="badge hidden" id="memory-count-badge">0</span>
+            <button type="button" class="btn btn-ghost btn-sm dev-only" id="btn-toggle-memory" title="Saved Preferences">
+              Memory <span class="badge hidden" id="memory-count-badge">0</span>
             </button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-sources">
               Sources <span class="badge hidden" id="source-count-badge">0</span>
@@ -2849,7 +2940,7 @@ export function registerChatView() {
                   <button type="button" class="btn btn-ghost btn-xs" id="btn-scope-none" title="Unselect all files">None</button>
                 </div>
               </div>
-              <input type="file" id="scope-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv" hidden>
+              <input type="file" id="scope-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.geojson,.json,.xml,.cdl,.r" hidden>
               <div class="scope-doc-list" id="scope-doc-list"></div>
               <div class="scope-footer">
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-rerun-scoped" disabled>${icon("refresh")} Re-run with selected files</button>
@@ -2886,7 +2977,7 @@ export function registerChatView() {
             <div class="composer-shell">
               <form class="composer-box" id="chat-form">
                 <div class="chat-attachments-tray hidden" id="chat-attachments-tray"></div>
-                <textarea id="chat-input" rows="2" placeholder="Ask anything, drop files, or paste... (Enter to send)"></textarea>
+                <textarea id="chat-input" rows="2" placeholder="Ask anything or drop a file"></textarea>
                 <div class="composer-toolbar">
                   <div class="composer-controls">
                     <div class="mode-picker" id="mode-picker-wrap">
@@ -2930,7 +3021,7 @@ export function registerChatView() {
                       ${icon("paperclip")} <span>Attach</span>
                     </button>
                     <input type="file" id="chat-quick-upload" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.geojson,.json,.yaml,.yml,.xml,.cdl,.log,.py,.r,.rmd,.qml,.prj,.wkt,.js,.ts,.html,.css,.sql,.png,.jpg,.jpeg,.webp,.gif,.bmp" hidden>
-                    <label class="composer-pill composer-toggle-pill is-active" id="composer-think-pill" title="Enable extended reasoning">
+                    <label class="composer-pill composer-toggle-pill is-active dev-only" id="composer-think-pill" title="Enable extended reasoning">
                       <input type="checkbox" id="chat-think-check" checked>
                       <span>Thinking</span>
                     </label>
@@ -3222,7 +3313,7 @@ export function registerChatView() {
       const inputEl = $("chat-input");
       inputEl.addEventListener("input", () => autoSizeInput(inputEl));
       inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           if (appState.streaming) return;
           $("chat-form").requestSubmit();
@@ -3245,8 +3336,9 @@ export function registerChatView() {
 
       $("btn-chat-attach").addEventListener("click", () => $("chat-quick-upload").click());
       $("chat-quick-upload").addEventListener("change", (e) => {
-        void attachFilesToChat(e.target.files);
+        const files = Array.from(e.target.files || []);
         e.target.value = "";
+        if (files.length) void attachFilesToChat(files);
       });
 
       $("chat-attachments-tray")?.addEventListener("click", (e) => {
@@ -3313,9 +3405,10 @@ export function registerChatView() {
       panel.addEventListener("dragend", hideDropOverlay);
       panel.addEventListener("drop", (e) => {
         hideDropOverlay();
-        if (e.dataTransfer?.files?.length) {
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length) {
           e.preventDefault();
-          void attachFilesToChat(e.dataTransfer.files);
+          void attachFilesToChat(files);
         }
       });
 
@@ -3452,8 +3545,9 @@ export function registerChatView() {
       });
       $("btn-scope-upload")?.addEventListener("click", () => $("scope-quick-upload")?.click());
       $("scope-quick-upload")?.addEventListener("change", (e) => {
-        void uploadQuickFiles(e.target.files);
+        const files = Array.from(e.target.files || []);
         e.target.value = "";
+        if (files.length) void uploadQuickFiles(files);
       });
       $("btn-scope-all")?.addEventListener("click", () => {
         _docScopeDirty = false;
@@ -3790,6 +3884,13 @@ export function registerChatView() {
       });
 
       on("chat:clear", resetNewChat);
+      on("ui:mode-changed", () => {
+        _chatThinkUserPicked = false;
+        if (typeof appState.think === "boolean" && $("chat-think-check")) {
+          $("chat-think-check").checked = appState.think;
+          $("composer-think-pill")?.classList.toggle("is-active", Boolean(appState.think));
+        }
+      });
       on("geo:mode-changed", () => syncGeoChatChrome());
       on("geo:launch-prompt", (prompt) => {
         applyAssistantMode("general");

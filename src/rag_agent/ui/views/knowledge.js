@@ -4,10 +4,16 @@ import { appState, emit, on, registerView } from "../core/registry.js";
 
 let _allDocs = [];
 
+function activeKbWorkspace() {
+  return appState.uiMode !== "developer"
+    ? appState.workspace || "default"
+    : $("kb-ws-select")?.value || appState.workspace || "default";
+}
+
 function renderDocsTable(filterText = "") {
   const tbody = $("kb-docs-body");
   if (!tbody) return;
-  const ws = $("kb-ws-select").value || appState.workspace;
+  const ws = activeKbWorkspace();
   const q = filterText.trim().toLowerCase();
   const rows = q
     ? _allDocs.filter((d) => d.filename.toLowerCase().includes(q))
@@ -15,7 +21,8 @@ function renderDocsTable(filterText = "") {
 
   tbody.innerHTML = "";
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">No documents matching filter in '${esc(ws)}'.</td></tr>`;
+    const colSpan = appState.uiMode === "developer" ? 5 : 4;
+    tbody.innerHTML = `<tr><td colspan="${colSpan}" class="muted">No documents matching filter in '${esc(ws)}'.</td></tr>`;
     return;
   }
   rows.forEach((d) => {
@@ -33,7 +40,7 @@ function renderDocsTable(filterText = "") {
 }
 
 async function loadKnowledgeBase() {
-  const ws = $("kb-ws-select")?.value || appState.workspace;
+  const ws = activeKbWorkspace();
   try {
     const [docsData, watchData] = await Promise.all([
       apiJson(`/api/workspaces/${encodeURIComponent(ws)}/documents`),
@@ -60,37 +67,89 @@ async function loadKnowledgeBase() {
 }
 
 async function uploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
-  const ws = $("kb-ws-select").value || appState.workspace;
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  const ws = activeKbWorkspace();
   const formData = new FormData();
-  [...fileList].forEach((f) => formData.append("files", f));
+  files.forEach((f) => formData.append("files", f));
 
   const params = new URLSearchParams();
-  if ($("ingest-ocr").checked) params.set("ocr", "true");
-  if ($("ingest-vision").checked) params.set("vision", "true");
-  if ($("ingest-contextual").checked) params.set("contextual", "true");
+  if (appState.uiMode !== "developer" || $("ingest-ocr").checked) params.set("ocr", "true");
+  if (appState.uiMode === "developer" && $("ingest-vision").checked) params.set("vision", "true");
+  if (appState.uiMode === "developer" && $("ingest-contextual").checked) params.set("contextual", "true");
 
-  $("upload-status").textContent = `Uploading & indexing ${fileList.length} file(s)...`;
+  $("upload-status").textContent = `Uploading & indexing ${files.length} file(s)...`;
   try {
     const res = await apiJson(
       `/api/workspaces/${encodeURIComponent(ws)}/upload?${params.toString()}`,
       { method: "POST", body: formData }
     );
-    $("upload-status").textContent =
-      `Indexed=${res.sync.indexed}, Skipped=${res.sync.skipped}, Total chunks=${res.sync.total_chunks}`;
-    showToast(`Uploaded ${res.uploaded_files.length} file(s)`, "ok");
+    const sync = res.sync || {};
+    const failed = Array.isArray(sync.failed) ? sync.failed : [];
+    const uploadedCount = Array.isArray(res.uploaded_files) ? res.uploaded_files.length : 0;
+    if (failed.length) {
+      const failSummary = failed
+        .map((f) => `${f.filename || "file"}: ${f.error || "failed"}`)
+        .join("; ");
+      $("upload-status").textContent =
+        `Indexed=${sync.indexed || 0}, Skipped=${sync.skipped || 0}, Failed=${failed.length} (${failSummary})`;
+      showToast(
+        uploadedCount
+          ? `Uploaded ${uploadedCount} file(s), but ${failed.length} failed: ${failSummary}`
+          : `Upload failed: ${failSummary}`,
+        uploadedCount ? "warn" : "err",
+        6000
+      );
+    } else if (sync.ocr_warning) {
+      $("upload-status").textContent =
+        `Indexed=${sync.indexed || 0}, Skipped=${sync.skipped || 0}, Total chunks=${sync.total_chunks || 0} — ${sync.ocr_warning}`;
+      showToast(sync.ocr_warning, "warn", 5000);
+    } else if (
+      Number(sync.empty || 0) > 0 &&
+      Number(sync.indexed || 0) === 0 &&
+      Number(sync.skipped || 0) === 0
+    ) {
+      $("upload-status").textContent =
+        "Uploaded file contained no readable text (enable OCR for scanned PDFs).";
+      showToast("Uploaded file contained no readable text (enable OCR for scans).", "warn", 4500);
+    } else {
+      $("upload-status").textContent =
+        `Indexed=${sync.indexed || 0}, Skipped=${sync.skipped || 0}, Total chunks=${sync.total_chunks || 0}`;
+      showToast(`Uploaded ${uploadedCount} file(s)`, "ok");
+    }
     emit("app:refresh");
     await loadKnowledgeBase();
   } catch (err) {
-    $("upload-status").textContent = `Upload failed: ${err.message}`;
-    showToast(`Upload failed: ${err.message}`, "err");
+    const rawMsg = String(err?.message || "Upload failed");
+    const statusEl = $("upload-status");
+    const looksEmbedMismatch = /embedding|mismatch|dimension|re-index/i.test(rawMsg);
+    if (statusEl && looksEmbedMismatch) {
+      statusEl.innerHTML = `Upload failed: ${esc(rawMsg)} <button type="button" class="btn btn-primary btn-xs" id="btn-upload-reindex-retry" style="margin-left:8px;">Re-index Files &amp; Retry</button>`;
+      $("btn-upload-reindex-retry")?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "Re-indexing...";
+        try {
+          await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/reindex`, { method: "POST" });
+          showToast(`Re-indexed '${ws}', retrying upload...`, "ok");
+          await uploadFiles(files);
+        } catch (reErr) {
+          btn.disabled = false;
+          btn.textContent = "Re-index Files & Retry";
+          showToast(reErr.message || "Re-index failed", "err", 5000);
+        }
+      });
+    } else if (statusEl) {
+      statusEl.textContent = `Upload failed: ${rawMsg}`;
+    }
+    showToast(`Upload failed: ${rawMsg}`, "err");
   }
 }
 
 async function runDebugSearch() {
   const q = $("debug-search-input").value.trim();
   if (!q) return;
-  const ws = $("kb-ws-select").value || appState.workspace;
+  const ws = activeKbWorkspace();
   $("debug-search-timing").textContent = "Searching...";
   try {
     const data = await apiJson("/api/search", {
@@ -125,41 +184,44 @@ export function registerKnowledgeView() {
     id: "kb",
     label: "Knowledge Base",
     generalLabel: "My Files",
-    icon: "📚",
+    icon: "F",
     iconHtml: icon("kb"),
     order: 20,
     onActivate: () => loadKnowledgeBase(),
     render: (panel) => {
+      const isWinPlatform = /win/i.test(navigator.platform || navigator.userAgent || "");
+      const watchPlaceholder = isWinPlatform ? "C:\\path\\to\\documents" : "/home/user/documents";
       panel.innerHTML = `
         <header class="topbar">
           <h2><span class="general-only">My Files</span><span class="dev-only">Knowledge Base &amp; Retrieval Debugger</span></h2>
           <div class="topbar-group">
-            <button class="btn btn-ghost" id="btn-kb-reindex" title="Re-compute embeddings for all existing files using your current embedding model">${icon("refresh")} Re-index Files</button>
+            <button class="btn btn-ghost dev-only" id="btn-kb-reindex" title="Re-compute embeddings for all existing files using your current embedding model">${icon("refresh")} Re-index Files</button>
             <button class="btn btn-primary dev-only" id="btn-sync-now">Sync Watched Folders</button>
           </div>
         </header>
 
-        <div class="grid-2">
-          <div class="card">
-            <h3><span class="general-only">Projects</span><span class="dev-only">Workspaces</span></h3>
+        <div class="kb-top-grid">
+          <div class="card dev-only">
+            <h3>Workspaces</h3>
             <div class="row-gap">
               <select id="kb-ws-select"></select>
               <button class="btn btn-ghost" id="btn-ws-activate">Set Active</button>
               <button class="btn btn-danger" id="btn-ws-delete">Delete</button>
             </div>
             <div class="row-gap mt-sm">
-              <input type="text" id="kb-ws-new" placeholder="New project name (e.g. taxes)">
+              <input type="text" id="kb-ws-new" placeholder="New workspace name">
               <button class="btn btn-primary" id="btn-ws-create">Create</button>
             </div>
-            <div class="muted small mt-sm dev-only" id="kb-ws-meta">-</div>
+            <div class="muted small mt-sm" id="kb-ws-meta">-</div>
           </div>
 
           <div class="card">
             <h3><span class="general-only">Add Files</span><span class="dev-only">Upload Documents</span></h3>
             <div class="dropzone" id="dropzone">
               <div class="muted">${icon("upload")}</div>
-              <p style="margin:6px 0 4px;">Drop files or click to browse</p>
-              <div class="format-pills">
+              <p class="dropzone-title">Drop files here or browse</p>
+              <div class="muted small general-only">PDF, Word, PowerPoint, Excel, CSV, Markdown, or text — scanned PDFs read automatically</div>
+              <div class="format-pills dev-only">
                 <span class="ext-badge">PDF</span>
                 <span class="ext-badge">DOCX</span>
                 <span class="ext-badge">PPTX</span>
@@ -172,10 +234,10 @@ export function registerKnowledgeView() {
               <button type="button" class="btn btn-primary btn-sm" id="btn-browse-files">Browse Files</button>
               <input type="file" id="file-input" multiple accept=".pdf,.md,.txt,.docx,.pptx,.xlsx,.xlsm,.csv,.tsv,.geojson,.json,.xml,.cdl,.r" hidden>
             </div>
-            <div class="row-gap mt-sm wrap">
-              <label class="check-label"><input type="checkbox" id="ingest-ocr"> <span class="general-only">Read scanned PDFs &amp; images</span><span class="dev-only">OCR (Scanned PDFs)</span></label>
-              <label class="check-label dev-only"><input type="checkbox" id="ingest-vision"> Vision Diagrams</label>
-              <label class="check-label dev-only"><input type="checkbox" id="ingest-contextual"> Contextual Summaries</label>
+            <div class="row-gap mt-sm wrap dev-only">
+              <label class="check-label"><input type="checkbox" id="ingest-ocr"> OCR (Scanned PDFs)</label>
+              <label class="check-label"><input type="checkbox" id="ingest-vision"> Vision Diagrams</label>
+              <label class="check-label"><input type="checkbox" id="ingest-contextual"> Contextual Summaries</label>
             </div>
             <div class="muted small mt-sm" id="upload-status"></div>
           </div>
@@ -209,7 +271,7 @@ export function registerKnowledgeView() {
               <span class="badge" id="watcher-badge">Idle</span>
             </div>
             <div class="row-gap mt-sm">
-              <input type="text" id="watch-folder-input" placeholder="C:\\path\\to\\documents">
+              <input type="text" id="watch-folder-input" placeholder="${watchPlaceholder}">
               <button class="btn btn-primary" id="btn-add-watch">Watch</button>
             </div>
             <ul class="watch-list" id="watch-list"></ul>
@@ -293,8 +355,9 @@ export function registerKnowledgeView() {
       const dz = $("dropzone");
       $("btn-browse-files").addEventListener("click", () => $("file-input").click());
       $("file-input").addEventListener("change", (e) => {
-        uploadFiles(e.target.files);
+        const files = Array.from(e.target.files || []);
         e.target.value = "";
+        if (files.length) void uploadFiles(files);
       });
       dz.addEventListener("dragover", (e) => {
         e.preventDefault();
@@ -304,13 +367,14 @@ export function registerKnowledgeView() {
       dz.addEventListener("drop", (e) => {
         e.preventDefault();
         dz.classList.remove("dragover");
-        uploadFiles(e.dataTransfer.files);
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length) void uploadFiles(files);
       });
 
       $("kb-docs-body").addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-del-doc]");
         if (!btn) return;
-        const ws = $("kb-ws-select").value;
+        const ws = activeKbWorkspace();
         try {
           await apiJson(
             `/api/workspaces/${encodeURIComponent(ws)}/documents/${encodeURIComponent(btn.dataset.delDoc)}`,
@@ -325,7 +389,7 @@ export function registerKnowledgeView() {
       });
 
       $("btn-add-watch").addEventListener("click", async () => {
-        const ws = $("kb-ws-select").value;
+        const ws = activeKbWorkspace();
         const folder = $("watch-folder-input").value.trim();
         if (!folder) return;
         try {
@@ -345,7 +409,7 @@ export function registerKnowledgeView() {
       $("watch-list").addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-unwatch]");
         if (!btn) return;
-        const ws = $("kb-ws-select").value;
+        const ws = activeKbWorkspace();
         try {
           await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/watch`, {
             method: "DELETE",
@@ -360,7 +424,7 @@ export function registerKnowledgeView() {
       });
 
       $("btn-kb-reindex").addEventListener("click", async () => {
-        const ws = $("kb-ws-select").value || appState.workspace;
+        const ws = activeKbWorkspace();
         const btn = $("btn-kb-reindex");
         const prev = btn.innerHTML;
         btn.disabled = true;
@@ -384,7 +448,7 @@ export function registerKnowledgeView() {
       });
 
       $("btn-sync-now").addEventListener("click", async () => {
-        const ws = $("kb-ws-select").value;
+        const ws = activeKbWorkspace();
         $("upload-status").textContent = "Syncing watched folders...";
         try {
           const res = await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/sync`, {
@@ -429,6 +493,9 @@ export function registerKnowledgeView() {
         }
       });
       on("kb:sync-active", () => $("btn-sync-now")?.click());
+      on("ui:mode-changed", () => {
+        if (appState.activeView === "kb") void loadKnowledgeBase();
+      });
     },
   });
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import io
 import json
 import os
@@ -63,6 +64,7 @@ from rag_agent.citefix import (
     verify_citations,
 )
 from rag_agent.config import (
+    build_general_mode_defaults,
     is_packaged_windows_app,
     resolve_bundled_eval_dir,
     resolve_hf_models_dir,
@@ -84,6 +86,7 @@ from rag_agent.eval import (
 from rag_agent.export import export_thread_docx, export_thread_markdown, export_thread_pdf
 from rag_agent.extractor import batch_extract
 from rag_agent.finetune import build_finetune_bundle_zip, collect_training_data
+from rag_agent.geo_reference import format_lookup_block
 from rag_agent.ingestion import SUPPORTED_EXTENSIONS, extract_pages, sync_paths
 from rag_agent.duckdb_tool import list_workspace_tables
 from rag_agent.research import (
@@ -148,6 +151,8 @@ class ProviderTestRequest(BaseModel):
     ollama_host: str | None = None
     openai_base_url: str | None = None
     openai_api_key: str | None = None
+    magnitude_base_url: str | None = None
+    magnitude_api_key: str | None = None
 
 
 class ProviderReconnectRequest(BaseModel):
@@ -385,7 +390,7 @@ def _effective_settings_payload(runtime: ServerRuntime) -> dict[str, Any]:
     effective: dict[str, Any] = {}
     for key in SETTINGS_KEYS:
         val = getattr(cfg, key)
-        if key in {"openai_api_key", "hf_token", "license_key"} and val:
+        if key in {"openai_api_key", "magnitude_api_key", "hf_token", "license_key"} and val:
             effective[key] = "***set***"
         else:
             effective[key] = val
@@ -403,6 +408,7 @@ _VAULT_LOCKED_PREFIXES: tuple[str, ...] = (
     "/api/workspaces",
     "/api/onboarding/init-samples",
     "/api/onboarding/proof-tour",
+    "/api/onboarding/geo-samples",
     "/api/threads",
     "/api/bookmarks",
     "/api/messages",
@@ -437,6 +443,27 @@ _WINDOWS_RESERVED_NAMES: set[str] = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+_WINDOWS_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*]')
+
+
+def _validate_upload_filename(raw_filename: str | None, *, fallback: str = "") -> str:
+    """Extract basename and reject control, reserved, or Windows-invalid filename characters."""
+    normalized = str(raw_filename or "").replace("\\", "/")
+    name = Path(normalized).name or fallback
+    if not name:
+        return ""
+    if (
+        name in {".", ".."}
+        or any(ord(ch) < 32 for ch in name)
+        or _WINDOWS_INVALID_FILENAME_RE.search(name) is not None
+        or name.endswith((" ", "."))
+        or Path(name).stem.upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid or reserved filename '{name}'.",
+        )
+    return name
 
 
 def _extract_host_name(host_header: str) -> str:
@@ -447,13 +474,43 @@ def _extract_host_name(host_header: str) -> str:
     return raw.split(":", 1)[0]
 
 
-def _is_trusted_origin(origin: str) -> bool:
+def _extract_host_and_port(host_header: str) -> tuple[str, int | None]:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return "", None
+    if raw.startswith("["):
+        end = raw.find("]")
+        host = raw[: end + 1] if end != -1 else raw
+        rest = raw[end + 1 :] if end != -1 else ""
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, None
+    if ":" in raw:
+        h, p = raw.rsplit(":", 1)
+        if p.isdigit():
+            return h, int(p)
+    return raw, None
+
+
+def _is_trusted_origin(origin: str, request_host: str = "") -> bool:
     try:
         parsed = urlparse(origin.strip())
     except ValueError:
         return False
     host = (parsed.hostname or "").lower()
-    return parsed.scheme in {"http", "https", "tauri"} and host in _ALLOWED_ORIGIN_HOSTS
+    if parsed.scheme not in {"http", "https", "tauri"} or host not in _ALLOWED_ORIGIN_HOSTS:
+        return False
+    if host == "tauri.localhost":
+        return True
+    dev_cors = os.getenv("NULLIS_DEV_CORS", "").strip().lower() in {"1", "true", "yes"}
+    origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if dev_cors and origin_port in {3000, 5173}:
+        return True
+    req_host, req_port = _extract_host_and_port(request_host)
+    if not req_host or req_host == "testserver":
+        return origin_port in {8420, 80, 443}
+    effective_req_port = req_port or (443 if parsed.scheme == "https" else 80)
+    return origin_port == effective_req_port
 
 
 def _sanitize_export_slug(raw: str) -> str:
@@ -614,6 +671,10 @@ def create_app(
         finally:
             watcher.stop()
             try:
+                rt.close()
+            except Exception:
+                pass
+            try:
                 get_llama_server_manager().stop()
             except Exception:
                 pass
@@ -638,13 +699,25 @@ def create_app(
 
     @app.middleware("http")
     async def localhost_security_guard(request: Request, call_next):
-        host = request.headers.get("host")
-        if host and _extract_host_name(host) not in _ALLOWED_HOSTS:
+        api_token = (os.getenv("RAG_API_TOKEN") or os.getenv("NULLIS_API_TOKEN") or "").strip()
+        host = request.headers.get("host") or ""
+        if host and _extract_host_name(host) not in _ALLOWED_HOSTS and not api_token:
             return JSONResponse(status_code=403, content={"detail": "Forbidden Host header."})
+
+        if api_token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+            if request.method != "OPTIONS":
+                auth_hdr = (request.headers.get("authorization") or "").strip()
+                x_tok = (request.headers.get("x-nullis-token") or "").strip()
+                presented = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else x_tok
+                if not presented or not hmac.compare_digest(presented, api_token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Missing or invalid API token."},
+                    )
 
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = request.headers.get("origin")
-            if origin and not _is_trusted_origin(origin):
+            if origin and not _is_trusted_origin(origin, request_host=host):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Cross-origin mutating request blocked."},
@@ -677,19 +750,26 @@ def create_app(
                 )
         return await call_next(request)
 
+    cors_origins = [
+        "http://127.0.0.1:8420",
+        "http://localhost:8420",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+    if os.getenv("NULLIS_DEV_CORS", "").strip().lower() in {"1", "true", "yes"}:
+        cors_origins.extend(
+            [
+                "http://127.0.0.1:5173",
+                "http://localhost:5173",
+                "http://127.0.0.1:3000",
+                "http://localhost:3000",
+            ]
+        )
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:8420",
-            "http://localhost:8420",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:3000",
-            "http://localhost:3000",
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-        ],
+        allow_origins=cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -742,6 +822,7 @@ def create_app(
                 "think": cfg.think,
                 "enable_web_search": bool(cfg.enable_web_search),
                 "enable_nullis_geo": bool(cfg.enable_nullis_geo),
+                "geo_engine_mode": str(getattr(cfg, "geo_engine_mode", "auto") or "auto"),
                 "web_search_locked": ws_locked,
                 "vault_locked": True,
             }
@@ -777,6 +858,7 @@ def create_app(
             "think": cfg.think,
             "enable_web_search": bool(cfg.enable_web_search),
             "enable_nullis_geo": bool(cfg.enable_nullis_geo),
+            "geo_engine_mode": str(getattr(cfg, "geo_engine_mode", "auto") or "auto"),
             "web_search_locked": ws_locked,
             "vault_locked": False,
         }
@@ -805,8 +887,42 @@ def create_app(
             "license_tier": tier,
             "ui_mode": cfg.ui_mode,
             "enable_nullis_geo": bool(cfg.enable_nullis_geo),
+            "geo_engine_mode": str(getattr(cfg, "geo_engine_mode", "auto") or "auto"),
             "ui_modules": get_plugin_ui_modules(),
             "policy": get_active_policy_overrides(cfg),
+        }
+
+    @app.get("/api/geo/status")
+    def geo_status() -> dict[str, Any]:
+        cfg = rt.load_config()
+        return rt.get_geo_status(cfg)
+
+    @app.get("/api/geo/lookup")
+    def geo_lookup(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(3, ge=1, le=10),
+    ) -> dict[str, Any]:
+        cfg = rt.load_config()
+        ref_store = rt.get_geo_reference_store(cfg)
+        ready = ref_store.is_ready()
+        if not ready:
+            return {
+                "query": q,
+                "ready": False,
+                "db_path": str(ref_store.db_path),
+                "hits": [],
+                "latency_ms": 0.0,
+                "formatted": "",
+            }
+        res = ref_store.lookup_with_timing(q, limit=limit)
+        hits = list(res.get("hits") or [])
+        return {
+            "query": q,
+            "ready": True,
+            "db_path": str(ref_store.db_path),
+            "hits": hits,
+            "latency_ms": float(res.get("latency_ms") or 0.0),
+            "formatted": format_lookup_block(hits, max_chars=900),
         }
 
     @app.get("/api/onboarding")
@@ -823,12 +939,19 @@ def create_app(
 
         provider_ok = False
         model_names: list[str] = []
+        llm_provider = rt.create_provider(cfg)
         try:
-            llm_provider = rt.create_provider(cfg)
             model_names = [m.name for m in llm_provider.list_models(include_capabilities=False)]
             provider_ok = True
         except Exception:
             provider_ok = False
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         has_llm = _model_present(cfg.llm_model, model_names) if provider_ok else False
         using_onnx_embed = (
@@ -840,16 +963,22 @@ def create_app(
         elif cfg.provider == "ollama":
             has_embed = bool(provider_ok and _model_present(cfg.embed_model, model_names))
         elif cfg.embed_provider.strip().lower() == "ollama":
+            ollama_emb_prov = OllamaProvider(host=cfg.ollama_host)
             try:
                 ollama_names = [
                     m.name
-                    for m in OllamaProvider(host=cfg.ollama_host).list_models(
+                    for m in ollama_emb_prov.list_models(
                         include_capabilities=False
                     )
                 ]
                 has_embed = _model_present(cfg.embed_model, ollama_names)
             except Exception:
                 has_embed = False
+            finally:
+                try:
+                    ollama_emb_prov.close()
+                except Exception:
+                    pass
         else:
             has_embed = provider_ok
         reranker_cached = _hf_model_cached(cfg.reranker_model)
@@ -996,6 +1125,13 @@ def create_app(
                 status_code=502,
                 detail=f"Failed to query models from provider '{cfg.provider}': {exc}",
             ) from exc
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         return {
             "provider": cfg.provider,
             "active_model": cfg.llm_model,
@@ -1032,11 +1168,65 @@ def create_app(
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "error": str(exc),
             }
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    @app.get("/api/providers/magnitude/status")
+    def magnitude_provider_status() -> dict[str, Any]:
+        cfg = rt.load_config()
+        base_url = str(
+            getattr(cfg, "magnitude_base_url", "http://127.0.0.1:10100/inference/v1")
+            or "http://127.0.0.1:10100/inference/v1"
+        ).strip().rstrip("/")
+        api_key = str(getattr(cfg, "magnitude_api_key", "") or "")
+        active = str(cfg.provider or "").strip().lower() == "magnitude"
+        probe_url = base_url
+        parsed = urlparse(probe_url)
+        if (parsed.hostname or "").lower() == "localhost":
+            probe_url = probe_url.replace("://localhost", "://127.0.0.1", 1)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            with httpx.Client(timeout=0.6, trust_env=False, headers=headers) as client:
+                resp = client.get(f"{probe_url}/models")
+                resp.raise_for_status()
+                data = resp.json().get("data") or []
+                models = [
+                    str(entry.get("id") or "")
+                    for entry in data
+                    if isinstance(entry, dict) and str(entry.get("id") or "").strip()
+                ]
+            return {
+                "ok": True,
+                "active": active,
+                "base_url": base_url,
+                "has_api_key": bool(api_key),
+                "model_count": len(models),
+                "models": models[:25],
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "active": active,
+                "base_url": base_url,
+                "has_api_key": bool(api_key),
+                "model_count": 0,
+                "models": [],
+                "error": str(exc),
+            }
 
     @app.post("/api/providers/test")
     def test_provider(req: ProviderTestRequest) -> dict[str, Any]:
         for raw_url_label, raw_url_val in (
             ("openai_base_url", req.openai_base_url),
+            ("magnitude_base_url", req.magnitude_base_url),
             ("ollama_host", req.ollama_host),
         ):
             if raw_url_val is not None and str(raw_url_val).strip():
@@ -1046,6 +1236,12 @@ def create_app(
                         status_code=400,
                         detail=f"Invalid {raw_url_label}: must use http:// or https:// with a valid host.",
                     )
+                try:
+                    from rag_agent.settings import _validate_service_url
+
+                    _validate_service_url(raw_url_val, field_name=raw_url_label, allow_empty=True)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
         base_cfg = rt.load_config()
         effective_api_key = req.openai_api_key
         if (
@@ -1054,13 +1250,23 @@ def create_app(
             and req.openai_base_url.strip().rstrip("/") != base_cfg.openai_base_url.strip().rstrip("/")
         ):
             effective_api_key = ""
+        effective_magnitude_api_key = req.magnitude_api_key
+        if (
+            req.magnitude_base_url is not None
+            and req.magnitude_api_key is None
+            and req.magnitude_base_url.strip().rstrip("/") != base_cfg.magnitude_base_url.strip().rstrip("/")
+        ):
+            effective_magnitude_api_key = ""
         cfg = rt.load_config(
             provider=req.provider,
             ollama_host=req.ollama_host,
             openai_base_url=req.openai_base_url,
             openai_api_key=effective_api_key,
+            magnitude_base_url=req.magnitude_base_url,
+            magnitude_api_key=effective_magnitude_api_key,
         )
         t0 = time.perf_counter()
+        llm_provider = None
         try:
             llm_provider = (
                 rt.create_provider(cfg)
@@ -1068,6 +1274,8 @@ def create_app(
                 and req.ollama_host is None
                 and req.openai_base_url is None
                 and req.openai_api_key is None
+                and req.magnitude_base_url is None
+                and req.magnitude_api_key is None
                 else create_provider(cfg)
             )
             models = llm_provider.list_models(include_capabilities=False)
@@ -1088,6 +1296,13 @@ def create_app(
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "error": str(exc),
             }
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     @app.post("/api/providers/reconnect")
     def reconnect_provider(
@@ -1098,40 +1313,62 @@ def create_app(
         llm_provider = rt.create_provider(cfg)
         t0 = time.perf_counter()
         last_exc: Exception | None = None
+        try:
+            if cfg.provider == "huggingface":
+                models_dir = resolve_hf_models_dir(cfg)
+                runtime_dir = resolve_hf_runtime_dir()
+                mgr = get_llama_server_manager()
+                try:
+                    models = llm_provider.list_models(include_capabilities=False)
+                    if opts.auto_start:
+                        target_path = None
+                        if cfg.llm_model.lower().endswith(".gguf"):
+                            try:
+                                cand = safe_model_path(models_dir, cfg.llm_model)
+                                if cand.is_file():
+                                    target_path = cand
+                            except ValueError:
+                                target_path = None
+                        if target_path is None and models:
+                            target_path = models_dir / models[0].name
+                        if target_path is None:
+                            return {
+                                "ok": False,
+                                "provider": cfg.provider,
+                                "started_ollama": False,
+                                "model_count": 0,
+                                "models": [],
+                                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "error": "No Hugging Face .gguf models are installed yet.",
+                            }
+                        mgr.ensure_running(
+                            target_path,
+                            num_ctx=cfg.num_ctx,
+                            n_gpu_layers=cfg.hf_n_gpu_layers,
+                            runtime_dir=runtime_dir,
+                        )
+                    return {
+                        "ok": True,
+                        "provider": cfg.provider,
+                        "started_ollama": False,
+                        "model_count": len(models),
+                        "models": [m.name for m in models],
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "error": None,
+                    }
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "provider": cfg.provider,
+                        "started_ollama": False,
+                        "model_count": 0,
+                        "models": [],
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "error": str(exc),
+                    }
 
-        if cfg.provider == "huggingface":
-            models_dir = resolve_hf_models_dir(cfg)
-            runtime_dir = resolve_hf_runtime_dir()
-            mgr = get_llama_server_manager()
             try:
                 models = llm_provider.list_models(include_capabilities=False)
-                if opts.auto_start:
-                    target_path = None
-                    if cfg.llm_model.lower().endswith(".gguf"):
-                        try:
-                            cand = safe_model_path(models_dir, cfg.llm_model)
-                            if cand.is_file():
-                                target_path = cand
-                        except ValueError:
-                            target_path = None
-                    if target_path is None and models:
-                        target_path = models_dir / models[0].name
-                    if target_path is None:
-                        return {
-                            "ok": False,
-                            "provider": cfg.provider,
-                            "started_ollama": False,
-                            "model_count": 0,
-                            "models": [],
-                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                            "error": "No Hugging Face .gguf models are installed yet.",
-                        }
-                    mgr.ensure_running(
-                        target_path,
-                        num_ctx=cfg.num_ctx,
-                        n_gpu_layers=cfg.hf_n_gpu_layers,
-                        runtime_dir=runtime_dir,
-                    )
                 return {
                     "ok": True,
                     "provider": cfg.provider,
@@ -1142,71 +1379,56 @@ def create_app(
                     "error": None,
                 }
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "provider": cfg.provider,
-                    "started_ollama": False,
-                    "model_count": 0,
-                    "models": [],
-                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "error": str(exc),
-                }
+                last_exc = exc
 
-        try:
-            models = llm_provider.list_models(include_capabilities=False)
+            started = False
+            if cfg.provider == "ollama" and opts.auto_start:
+                started = launch_ollama_background()
+                tried_gui_fallback = False
+                if not started and os.name == "nt":
+                    tried_gui_fallback = True
+                    started = launch_ollama_background(prefer_gui=True)
+                if started:
+                    deadline = time.perf_counter() + float(opts.wait_seconds)
+                    halfway = time.perf_counter() + (float(opts.wait_seconds) / 2.0)
+                    while True:
+                        time.sleep(0.4)
+                        try:
+                            models = llm_provider.list_models(include_capabilities=False)
+                            return {
+                                "ok": True,
+                                "provider": cfg.provider,
+                                "started_ollama": True,
+                                "model_count": len(models),
+                                "models": [m.name for m in models],
+                                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "error": None,
+                            }
+                        except Exception as poll_exc:
+                            last_exc = poll_exc
+                        if os.name == "nt" and not tried_gui_fallback and time.perf_counter() >= halfway:
+                            tried_gui_fallback = True
+                            if launch_ollama_background(prefer_gui=True):
+                                started = True
+                        if time.perf_counter() >= deadline:
+                            break
+
             return {
-                "ok": True,
+                "ok": False,
                 "provider": cfg.provider,
-                "started_ollama": False,
-                "model_count": len(models),
-                "models": [m.name for m in models],
+                "started_ollama": started,
+                "model_count": 0,
+                "models": [],
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "error": None,
+                "error": str(last_exc) if last_exc is not None else "Provider unreachable.",
             }
-        except Exception as exc:
-            last_exc = exc
-
-        started = False
-        if cfg.provider == "ollama" and opts.auto_start:
-            started = launch_ollama_background()
-            tried_gui_fallback = False
-            if not started and os.name == "nt":
-                tried_gui_fallback = True
-                started = launch_ollama_background(prefer_gui=True)
-            if started:
-                deadline = time.perf_counter() + float(opts.wait_seconds)
-                halfway = time.perf_counter() + (float(opts.wait_seconds) / 2.0)
-                while True:
-                    time.sleep(0.4)
-                    try:
-                        models = llm_provider.list_models(include_capabilities=False)
-                        return {
-                            "ok": True,
-                            "provider": cfg.provider,
-                            "started_ollama": True,
-                            "model_count": len(models),
-                            "models": [m.name for m in models],
-                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                            "error": None,
-                        }
-                    except Exception as poll_exc:
-                        last_exc = poll_exc
-                    if os.name == "nt" and not tried_gui_fallback and time.perf_counter() >= halfway:
-                        tried_gui_fallback = True
-                        if launch_ollama_background(prefer_gui=True):
-                            started = True
-                    if time.perf_counter() >= deadline:
-                        break
-
-        return {
-            "ok": False,
-            "provider": cfg.provider,
-            "started_ollama": started,
-            "model_count": 0,
-            "models": [],
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "error": str(last_exc) if last_exc is not None else "Provider unreachable.",
-        }
+        finally:
+            close_fn = getattr(llm_provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     # ---- Built-in Hugging Face Model Hub & Managed llama-server ----
 
@@ -1414,6 +1636,11 @@ def create_app(
             match = next((m for m in catalog_items if m["id"] == model_id), None)
             if match is None:
                 raise HTTPException(status_code=404, detail=f"Unknown curated model id '{model_id}'.")
+            if match.get("status") == "in_training" or match.get("downloadable") is False:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model '{match.get('name', model_id)}' is currently in training and not yet available for download.",
+                )
             repo_id = match["repo_id"]
             filename = match["filename"]
             mmproj_filename = (match.get("mmproj_filename") or "").strip() or None
@@ -1504,11 +1731,17 @@ def create_app(
                     ws_chunks = 0
             if ws_chunks == 0:
                 ollama_ok = False
+                ollama_chk = OllamaProvider(host=cfg.ollama_host)
                 try:
-                    OllamaProvider(host=cfg.ollama_host).list_models(include_capabilities=False)
+                    ollama_chk.list_models(include_capabilities=False)
                     ollama_ok = True
                 except Exception:
                     ollama_ok = False
+                finally:
+                    try:
+                        ollama_chk.close()
+                    except Exception:
+                        pass
                 if not ollama_ok:
                     update_user_settings(
                         {"embed_provider": "onnx", "embed_model": DEFAULT_ONNX_EMBED_MODEL},
@@ -1574,6 +1807,7 @@ def create_app(
             ) from exc
         try:
             Path(str(target) + ".part").unlink(missing_ok=True)
+            Path(str(target) + ".mmproj").unlink(missing_ok=True)
         except OSError:
             pass
         _record_audit("hf_model_delete", details={"filename": target.name})
@@ -1581,9 +1815,74 @@ def create_app(
 
     # ---- Settings ----
 
+    def _apply_general_mode_defaults(
+        *,
+        overwrite: bool = True,
+        skip_keys: set[str] | None = None,
+    ) -> list[str]:
+        """Pre-configure all non-model settings for General Mode, leaving AI models to the user."""
+        cfg = rt.load_config()
+        cfg_path = cfg.config_file
+        policy = get_active_policy_overrides(cfg)
+        locked = policy["locked_settings"]
+        rec_ctx: int | None = None
+        try:
+            hw = inspect_hardware()
+            rec_ctx = int((hw.get("guidance") or {}).get("recommended_num_ctx") or 8192)
+        except Exception:
+            rec_ctx = 8192
+        defaults = build_general_mode_defaults(recommended_num_ctx=rec_ctx)
+
+        # Preserve existing embedding config if any workspace already has indexed chunks
+        # under a different embedding model (avoids EmbeddingMismatchError on upgrade).
+        preserve_embed = False
+        if not _is_vault_locked(cfg.index_dir):
+            try:
+                ws_mgr = WorkspaceManager(cfg.index_dir)
+                for ws_info in ws_mgr.list_workspaces():
+                    if int(ws_info.get("chunk_count") or 0) > 0:
+                        ws_embed = str(ws_info.get("embed_model") or "").strip()
+                        if ws_embed and ws_embed != str(defaults.get("embed_model") or ""):
+                            preserve_embed = True
+                            break
+            except Exception:
+                preserve_embed = False
+
+        skip = set(skip_keys or ())
+        if preserve_embed:
+            skip.update({"embed_provider", "embed_model", "embed_device"})
+
+        existing = load_user_settings(cfg_path)
+        to_write: dict[str, Any] = {}
+        for key, val in defaults.items():
+            if key in locked or key in skip:
+                continue
+            if not overwrite and key in existing:
+                continue
+            to_write[key] = val
+        if to_write:
+            update_user_settings(to_write, path=cfg_path)
+        return sorted(to_write.keys())
+
     @app.get("/api/settings")
     def get_settings() -> dict[str, Any]:
         return _effective_settings_payload(rt)
+
+    @app.post("/api/settings/general-defaults")
+    def apply_general_defaults_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        overwrite = bool(body.get("overwrite", True))
+        try:
+            applied_keys = _apply_general_mode_defaults(overwrite=overwrite)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if applied_keys:
+            _record_audit("general_defaults_applied", details={"keys": applied_keys, "overwrite": overwrite})
+        return {
+            "ok": True,
+            "applied_keys": applied_keys,
+            **_effective_settings_payload(rt),
+        }
 
     @app.patch("/api/settings")
     def patch_settings(updates: dict[str, Any]) -> dict[str, Any]:
@@ -1592,11 +1891,30 @@ def create_app(
         policy = get_active_policy_overrides(cfg)
         locked = policy["locked_settings"]
         allowed_models = policy["allowed_models"]
+        apply_general = bool(updates.get("apply_general_defaults", False))
         filtered: dict[str, Any] = {}
         for key, val in updates.items():
-            if key in {"openai_api_key", "hf_token", "license_key"} and val == "***set***":
+            if key == "apply_general_defaults":
+                continue
+            if key in {"openai_api_key", "magnitude_api_key", "hf_token", "license_key"} and val == "***set***":
                 continue
             filtered[key] = val
+
+        # Prevent exfiltration of stored API keys when base URL is changed to a different host
+        if (
+            "openai_base_url" in filtered
+            and "openai_api_key" not in filtered
+            and str(filtered["openai_base_url"] or "").strip().rstrip("/")
+            != str(cfg.openai_base_url or "").strip().rstrip("/")
+        ):
+            filtered["openai_api_key"] = ""
+        if (
+            "magnitude_base_url" in filtered
+            and "magnitude_api_key" not in filtered
+            and str(filtered["magnitude_base_url"] or "").strip().rstrip("/")
+            != str(cfg.magnitude_base_url or "").strip().rstrip("/")
+        ):
+            filtered["magnitude_api_key"] = ""
 
         for key, val in filtered.items():
             if key in locked and val != locked[key]:
@@ -1611,10 +1929,24 @@ def create_app(
                 )
         try:
             update_user_settings(filtered, path=cfg_path)
+            if apply_general and rt.load_config().ui_mode == "general":
+                _apply_general_mode_defaults(overwrite=True, skip_keys=set(filtered.keys()))
         except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if "watched_folders" in filtered and enable_watcher:
             watcher.reload(rt.load_config().watched_folders)
+        if any(
+            k in filtered
+            for k in (
+                "enable_nullis_geo",
+                "geo_engine_mode",
+                "geo_reference_db_path",
+                "apex_sidecar_url",
+            )
+        ):
+            next_cfg = rt.load_config()
+            if bool(getattr(next_cfg, "enable_nullis_geo", False)):
+                rt.warm_geo_runtime(next_cfg)
         _record_audit("settings_change", details={"keys": sorted(filtered.keys())})
         return _effective_settings_payload(rt)
 
@@ -1748,14 +2080,9 @@ def create_app(
 
         validated_files: list[tuple[UploadFile, str]] = []
         for uf in files:
-            raw_name = Path(uf.filename or "").name
+            raw_name = _validate_upload_filename(uf.filename)
             if not raw_name:
                 continue
-            if any(ord(ch) < 32 for ch in raw_name) or Path(raw_name).stem.upper() in _WINDOWS_RESERVED_NAMES:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid or reserved filename '{raw_name}'.",
-                )
             if Path(raw_name).suffix.lower() not in SUPPORTED_EXTENSIONS:
                 raise HTTPException(
                     status_code=400,
@@ -1767,10 +2094,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="No valid files uploaded.")
 
         saved_paths: list[Path] = []
+        newly_created: list[Path] = []
         current_dest: Path | None = None
+        current_was_new = False
         try:
             for uf, raw_name in validated_files:
                 dest = upload_dir / raw_name
+                current_was_new = not dest.exists()
                 current_dest = dest
                 total_read = 0
                 with dest.open("wb") as out_fh:
@@ -1786,13 +2116,37 @@ def create_app(
                             )
                         out_fh.write(chunk)
                 saved_paths.append(dest)
+                if current_was_new:
+                    newly_created.append(dest)
                 current_dest = None
-        except Exception:
-            if current_dest is not None:
+                current_was_new = False
+        except HTTPException:
+            if current_dest is not None and current_was_new:
                 current_dest.unlink(missing_ok=True)
-            for p in saved_paths:
+            for p in newly_created:
                 p.unlink(missing_ok=True)
             raise
+        except OSError as exc:
+            if current_dest is not None and current_was_new:
+                current_dest.unlink(missing_ok=True)
+            for p in newly_created:
+                p.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not save uploaded file to '{upload_dir}': {exc}",
+            ) from exc
+        except Exception:
+            if current_dest is not None and current_was_new:
+                current_dest.unlink(missing_ok=True)
+            for p in newly_created:
+                p.unlink(missing_ok=True)
+            raise
+
+        def _cleanup_new(targets: list[Path]) -> None:
+            new_set = set(newly_created)
+            for p in targets:
+                if p in new_set:
+                    p.unlink(missing_ok=True)
 
         try:
             res = await asyncio.to_thread(
@@ -1806,16 +2160,48 @@ def create_app(
                 enable_contextual_summaries=contextual,
             )
         except EmbeddingMismatchError as exc:
+            _cleanup_new(saved_paths)
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except _PROVIDER_EXC as exc:
+            _cleanup_new(saved_paths)
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not index uploaded file(s): {exc}",
+            ) from exc
+        except Exception as exc:
+            _cleanup_new(saved_paths)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Unexpected error while indexing uploaded file(s): {exc}",
+            ) from exc
 
+        failed_names = {item.get("filename", "") for item in (res.failed or [])}
+        if failed_names:
+            _cleanup_new([p for p in saved_paths if p.name in failed_names])
+            if res.indexed == 0 and res.skipped == 0 and res.empty == 0:
+                reasons = "; ".join(
+                    f"{item.get('filename', 'file')}: {item.get('error', 'parse error')}"
+                    for item in res.failed
+                )
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Failed to process uploaded file(s): {reasons}",
+                )
+
+        succeeded_files = [p.name for p in saved_paths if p.name not in failed_names]
         _record_audit(
             "upload",
             workspace=norm,
-            details={"files": [p.name for p in saved_paths], "indexed": res.indexed},
+            details={
+                "files": succeeded_files,
+                "indexed": res.indexed,
+                "failed": len(res.failed),
+            },
         )
         return {
             "workspace": norm,
-            "uploaded_files": [p.name for p in saved_paths],
+            "uploaded_files": succeeded_files,
+            "failed_files": list(res.failed),
             "sync": asdict(res),
         }
 
@@ -2172,9 +2558,7 @@ def create_app(
         staged: list[tuple[str, str, bytes]] = []
         allowed_all = CHAT_ATTACHMENT_IMG_EXTS | CHAT_ATTACHMENT_DOC_EXTS
         for uf in files:
-            raw_name = Path(uf.filename or "").name or "pasted_image.png"
-            if any(ord(ch) < 32 for ch in raw_name) or Path(raw_name).stem.upper() in _WINDOWS_RESERVED_NAMES:
-                raise HTTPException(status_code=400, detail=f"Invalid filename '{raw_name}'.")
+            raw_name = _validate_upload_filename(uf.filename, fallback="pasted_image.png")
             suffix = Path(raw_name).suffix.lower()
             if not suffix and (uf.content_type or "").startswith("image/"):
                 suffix = ".png"
@@ -2204,7 +2588,7 @@ def create_app(
 
         def _extract_sync() -> list[dict[str, Any]]:
             out_items: list[dict[str, Any]] = []
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 tmp_dir = Path(tmp)
                 for fname, suffix, raw_bytes in staged:
                     att_id = f"att_{uuid.uuid4().hex[:10]}"
@@ -2252,7 +2636,9 @@ def create_app(
                             }
                         )
                     else:
-                        tmp_path = tmp_dir / fname
+                        att_dir = tmp_dir / att_id
+                        att_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_path = att_dir / fname
                         tmp_path.write_bytes(raw_bytes)
                         page_count = 1
                         if suffix in SUPPORTED_EXTENSIONS:
@@ -2415,10 +2801,13 @@ def create_app(
             if callable(close_fn):
                 close_fn()
 
-        store = rt.open_store(cfg, cfg.active_workspace)
-        chat_store = rt.open_chat_store(cfg)
-        mem_store = rt.open_memory_store(cfg)
+        store = None
+        chat_store = None
+        mem_store = None
         try:
+            store = rt.open_store(cfg, cfg.active_workspace)
+            chat_store = rt.open_chat_store(cfg)
+            mem_store = rt.open_memory_store(cfg)
             has_direct_atts = bool(att_ctx or att_images)
             if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
                 raise HTTPException(
@@ -2510,6 +2899,10 @@ def create_app(
                 "auto_scoped": bool(getattr(res, "auto_scoped", False)),
                 "auto_attributed_count": int(getattr(res, "auto_attributed_count", 0)),
                 "web_sources": list(getattr(res, "web_sources", None) or []),
+                "geo_reference_hits": list(getattr(res, "geo_reference_hits", None) or []),
+                "geo_reference_latency_ms": round(float(getattr(res, "geo_reference_latency_ms", 0.0) or 0.0), 3),
+                "geo_qa_warnings": list(getattr(res, "geo_qa_warnings", None) or []),
+                "geo_tier_used": str(getattr(res, "geo_tier_used", "") or ""),
             }
         except EmbeddingMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2521,9 +2914,12 @@ def create_app(
             agent_close = getattr(getattr(locals().get("agent"), "provider", None), "close", None)
             if callable(agent_close):
                 agent_close()
-            mem_store.close()
-            chat_store.close()
-            store.close()
+            if mem_store is not None:
+                mem_store.close()
+            if chat_store is not None:
+                chat_store.close()
+            if store is not None:
+                store.close()
 
     @app.post("/api/chat/stream")
     def chat_stream_endpoint(req: ChatRequest) -> StreamingResponse:
@@ -2658,10 +3054,13 @@ def create_app(
                         yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
                     return
 
-                store = rt.open_store(cfg, cfg.active_workspace)
-                chat_store = rt.open_chat_store(cfg)
-                mem_store = rt.open_memory_store(cfg)
+                store = None
+                chat_store = None
+                mem_store = None
                 try:
+                    store = rt.open_store(cfg, cfg.active_workspace)
+                    chat_store = rt.open_chat_store(cfg)
+                    mem_store = rt.open_memory_store(cfg)
                     has_direct_atts = bool(att_ctx or att_images)
                     if a_mode == "rag" and store.total_chunks() == 0 and not has_direct_atts:
                         yield _sse_frame(
@@ -2754,6 +3153,12 @@ def create_app(
                                 "auto_scoped": bool(getattr(res, "auto_scoped", False)),
                                 "auto_attributed_count": int(getattr(res, "auto_attributed_count", 0)),
                                 "web_sources": list(getattr(res, "web_sources", None) or []),
+                                "geo_reference_hits": list(getattr(res, "geo_reference_hits", None) or []),
+                                "geo_reference_latency_ms": round(
+                                    float(getattr(res, "geo_reference_latency_ms", 0.0) or 0.0), 3
+                                ),
+                                "geo_qa_warnings": list(getattr(res, "geo_qa_warnings", None) or []),
+                                "geo_tier_used": str(getattr(res, "geo_tier_used", "") or ""),
                             }
                             yield _sse_frame("done", payload)
                             _record_audit(
@@ -2775,16 +3180,25 @@ def create_app(
                                 thread_event_sent = True
                                 yield _sse_frame("thread", {"thread_id": thread_id})
                 except EmbeddingMismatchError as exc:
+                    if not locals().get("thread_event_sent", True) and locals().get("thread_id"):
+                        thread_event_sent = True
+                        yield _sse_frame("thread", {"thread_id": thread_id})
                     yield _sse_frame("error", {"detail": str(exc)})
                 except Exception as exc:
+                    if not locals().get("thread_event_sent", True) and locals().get("thread_id"):
+                        thread_event_sent = True
+                        yield _sse_frame("thread", {"thread_id": thread_id})
                     yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
                 finally:
                     agent_close = getattr(getattr(locals().get("agent"), "provider", None), "close", None)
                     if callable(agent_close):
                         agent_close()
-                    mem_store.close()
-                    chat_store.close()
-                    store.close()
+                    if mem_store is not None:
+                        mem_store.close()
+                    if chat_store is not None:
+                        chat_store.close()
+                    if store is not None:
+                        store.close()
             finally:
                 close_fn = getattr(llm_provider, "close", None)
                 if callable(close_fn):
@@ -3012,11 +3426,11 @@ def create_app(
             )
 
         run_id = (req.run_id or "").strip() or uuid.uuid4().hex[:12]
-        cancel_event = register_research_run(run_id)
 
         def event_generator() -> Any:
             llm_provider = None
             agent = None
+            cancel_event = register_research_run(run_id)
             try:
                 llm_provider = rt.create_provider(cfg)
                 vision_ok = False
@@ -3083,10 +3497,13 @@ def create_app(
                         if sq.source_type in {"local", "data"}:
                             sq.source_type = "web"
 
-                store = _LockedNullStore() if vault_locked else rt.open_store(cfg, cfg.active_workspace)
-                chat_store = None if vault_locked else rt.open_chat_store(cfg)
-                mem_store = None if vault_locked else rt.open_memory_store(cfg)
+                store = None
+                chat_store = None
+                mem_store = None
                 try:
+                    store = _LockedNullStore() if vault_locked else rt.open_store(cfg, cfg.active_workspace)
+                    chat_store = None if vault_locked else rt.open_chat_store(cfg)
+                    mem_store = None if vault_locked else rt.open_memory_store(cfg)
                     thread_id = req.thread_id or ""
                     existing_thread = chat_store.get_thread(thread_id) if (chat_store is not None and thread_id) else None
                     effective_history = list(req.history or [])
@@ -3254,8 +3671,14 @@ def create_app(
                                 ev_type, {k: v for k, v in ev.items() if k != "type"}
                             )
                 except EmbeddingMismatchError as exc:
+                    if not locals().get("thread_event_sent", True) and locals().get("thread_id"):
+                        thread_event_sent = True
+                        yield _sse_frame("thread", {"thread_id": thread_id})
                     yield _sse_frame("error", {"detail": str(exc)})
                 except Exception as exc:
+                    if not locals().get("thread_event_sent", True) and locals().get("thread_id"):
+                        thread_event_sent = True
+                        yield _sse_frame("thread", {"thread_id": thread_id})
                     yield _sse_frame("error", {"detail": str(exc) or type(exc).__name__})
                 finally:
                     agent_close = getattr(getattr(agent, "provider", None), "close", None)
@@ -3265,7 +3688,8 @@ def create_app(
                         mem_store.close()
                     if chat_store is not None:
                         chat_store.close()
-                    store.close()
+                    if store is not None:
+                        store.close()
             finally:
                 clear_research_run(run_id)
                 close_fn = getattr(llm_provider, "close", None) if llm_provider is not None else None

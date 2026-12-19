@@ -2,50 +2,143 @@ import { $, apiJson, copyText, esc, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { appState, emit, navigate, on, registerView } from "../core/registry.js";
 
-const DEFAULT_APEX_PRESETS = [
-  {
-    id: "nullis-apex-geo-135m",
-    name: "Nullis Apex Geo 135M",
-    params: "135M · 15B tok",
-    default_base_url: "http://127.0.0.1:8088/v1",
-    focus: "Five-Pillar Env (32K Geo BPE, 2K ctx): CF-1.8/STAC 1.1, USGS -9999 QA/QC, env health, GDAL/GeoPandas.",
-    launch_cmd: "python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_135m/latest.pt --use-ema",
-  },
-  {
-    id: "nullis-apex-geo-500m",
-    name: "Nullis Apex Geo 500M",
-    params: "500M · 30-50B tok",
-    default_base_url: "http://127.0.0.1:8088/v1",
-    focus: "Multi-band raster pipelines, ISO 19115, PostGIS SQL, and environmental health QA/QC.",
-    launch_cmd: "python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_500m/latest.pt --use-ema",
-  },
-  {
-    id: "nullis-apex-geo-1.5b",
-    name: "Nullis Apex Geo 1.5B",
-    params: "1.5B · 60-100B tok",
-    default_base_url: "http://127.0.0.1:8088/v1",
-    focus: "Flagship solo model rivaling 4B generalists on NetCDF/Xarray, hydrology, and GIS wrangling.",
-    launch_cmd: "python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_1.5b/latest.pt --use-ema",
-  },
-  {
-    id: "nullis-apex-geo-4b",
-    name: "Nullis Apex Geo 4B",
-    params: "4B · Future",
-    default_base_url: "http://127.0.0.1:8088/v1",
-    focus: "Deep multi-step spatial planning & complex environmental pipelines.",
-    launch_cmd: "python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_4b/latest.pt --use-ema",
-  },
-];
-
 const GEO_EXTRACT_SCHEMA =
   "study_or_site_name, station_or_dataset_id, crs_or_epsg, variables_and_units, temporal_coverage, qaqc_flags_or_sentinels";
 
+const GEO_4B_FILENAME = "Nullis-Geo-4B-Q4_K_M.gguf";
+const GEO_4B_REPO = "siddhantrattu/Nullis-Geo-4B-GGUF";
+const ACTIVE_JOB_STATUSES = new Set(["queued", "downloading", "extracting"]);
+
+let _geoPollTimer = null;
+let _geoPollInFlight = false;
+
 let _geoState = {
-  apexPresets: [...DEFAULT_APEX_PRESETS],
   activeProvider: "",
   activeModel: "",
   openaiBaseUrl: "http://127.0.0.1:8088/v1",
+  activeJobId: "",
+  lastErrorJobId: "",
 };
+
+function stopGeoJobPolling() {
+  if (_geoPollTimer) {
+    clearInterval(_geoPollTimer);
+    _geoPollTimer = null;
+  }
+}
+
+function findGeo4bJob(jobs) {
+  return (jobs || []).find(
+    (j) =>
+      j.model_id === "nullis-geo-4b" ||
+      j.repo_id === GEO_4B_REPO ||
+      j.filename === GEO_4B_FILENAME
+  );
+}
+
+function formatMb(bytes) {
+  const mb = Number(bytes || 0) / (1024 * 1024);
+  return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+}
+
+function renderGeo4bDownloadUi(geoStatus, jobs) {
+  const installed = Boolean(geoStatus?.geo_4b?.installed);
+  const g4Badge = $("geo-badge-geo4b");
+  const dlBtn = $("btn-geo-install-4b");
+  const cancelBtn = $("btn-geo-cancel-4b");
+  const actBtn = $("btn-geo-activate-4b");
+  const activeSpan = $("geo-active-4b-badge");
+  const progEl = $("geo-4b-progress");
+
+  const prov = _geoState.activeProvider || appState.provider || "";
+  const mdl = _geoState.activeModel || appState.activeModel || "";
+  const isActive = installed && prov === "huggingface" && mdl === GEO_4B_FILENAME;
+
+  const job = findGeo4bJob(jobs);
+  const isRunning = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
+  _geoState.activeJobId = isRunning ? String(job.job_id || "") : "";
+
+  if (g4Badge) {
+    g4Badge.textContent = installed ? "Geo 4B: Ready" : "Geo 4B: Available (2.33 GB)";
+    g4Badge.className = `badge ${installed ? "badge-ok" : ""}`;
+  }
+  if (dlBtn) {
+    dlBtn.classList.toggle("hidden", installed || isRunning);
+    dlBtn.disabled = false;
+    dlBtn.textContent = "Download Geo 4B";
+  }
+  if (cancelBtn) {
+    cancelBtn.classList.toggle("hidden", !isRunning);
+    cancelBtn.disabled = false;
+  }
+  if (actBtn) {
+    actBtn.classList.toggle("hidden", !installed || isActive);
+    actBtn.disabled = false;
+    actBtn.textContent = "Use Geo 4B";
+  }
+  if (activeSpan) {
+    activeSpan.classList.toggle("hidden", !isActive);
+  }
+
+  if (progEl) {
+    if (isRunning && job) {
+      const pct = Math.min(100, Math.max(0, Number(job.progress_pct || 0)));
+      const totText = job.total_bytes
+        ? `${formatMb(job.downloaded_bytes)} / ${formatMb(job.total_bytes)}`
+        : `${formatMb(job.downloaded_bytes)}`;
+      progEl.classList.remove("hidden");
+      progEl.innerHTML = `
+        <div class="row-between small muted">
+          <span>${esc(job.status)} · ${esc(totText)}</span>
+          <span>${pct.toFixed(1)}%${job.speed_mb_s ? ` (${esc(job.speed_mb_s)} MB/s)` : ""}</span>
+        </div>
+        <div class="score-bar" style="margin-top:4px;"><div class="score-fill score-high" style="width:${pct}%;"></div></div>
+      `;
+    } else if (!installed && job && job.status === "failed" && job.error) {
+      progEl.classList.remove("hidden");
+      progEl.innerHTML = `<div class="small" style="color:var(--err, #ef4444);">Download failed: ${esc(job.error)}</div>`;
+      if (_geoState.lastErrorJobId !== job.job_id) {
+        _geoState.lastErrorJobId = String(job.job_id || "");
+        showToast(job.error, "err", 5500);
+      }
+    } else {
+      progEl.classList.add("hidden");
+      progEl.innerHTML = "";
+    }
+  }
+
+  const shouldPoll = isRunning && appState.activeView === "geo" && !document.hidden;
+  if (shouldPoll && !_geoPollTimer) {
+    _geoPollTimer = setInterval(async () => {
+      if (_geoPollInFlight || appState.activeView !== "geo" || document.hidden) {
+        if (appState.activeView !== "geo" || document.hidden) stopGeoJobPolling();
+        return;
+      }
+      _geoPollInFlight = true;
+      try {
+        const res = await apiJson("/api/hf/jobs");
+        const nextJobs = res.jobs || [];
+        const curJob = findGeo4bJob(nextJobs);
+        const stillRunning = Boolean(curJob && ACTIVE_JOB_STATUSES.has(curJob.status));
+        renderGeo4bDownloadUi({ geo_4b: { installed: curJob?.status === "completed" } }, nextJobs);
+        if (!stillRunning) {
+          stopGeoJobPolling();
+          if (curJob?.status === "completed") {
+            showToast(`Downloaded ${GEO_4B_FILENAME}`, "ok");
+          }
+          await loadGeoView();
+          emit("app:refresh");
+        }
+      } catch {
+        stopGeoJobPolling();
+      } finally {
+        _geoPollInFlight = false;
+      }
+    }, 1000);
+  } else if (!shouldPoll) {
+    stopGeoJobPolling();
+  }
+}
 
 function renderGeoToggleState(enabled) {
   const isOn = Boolean(enabled);
@@ -65,40 +158,12 @@ function renderGeoToggleState(enabled) {
 }
 
 function renderApexBridgeState() {
-  const sel = $("apex-preset-select");
-  const urlEl = $("apex-base-url");
-  const noteEl = $("apex-preset-note");
-  const cmdEl = $("apex-launch-cmd");
   const statusEl = $("apex-bridge-status");
-  const presets = _geoState.apexPresets.length ? _geoState.apexPresets : DEFAULT_APEX_PRESETS;
-
-  if (sel) {
-    const prev = sel.value;
-    sel.innerHTML = presets
-      .map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.params || "")})</option>`)
-      .join("");
-    if (presets.some((p) => p.id === prev)) {
-      sel.value = prev;
-    }
-    const chosen = presets.find((p) => p.id === sel.value) || presets[0];
-    if (chosen && noteEl) {
-      noteEl.textContent = chosen.focus || "";
-    }
-    if (chosen && cmdEl) {
-      cmdEl.textContent =
-        chosen.launch_cmd || "python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_135m/latest.pt --use-ema";
-    }
-  }
-
-  if (urlEl && !urlEl.value.trim()) {
-    urlEl.value = _geoState.openaiBaseUrl || "http://127.0.0.1:8088/v1";
-  }
-
   if (statusEl) {
     const prov = _geoState.activeProvider || appState.provider || "";
     const mdl = _geoState.activeModel || appState.activeModel || "";
     const isApex = prov === "openai_compatible" && String(mdl).toLowerCase().includes("apex");
-    statusEl.textContent = isApex ? `ACTIVE (${mdl})` : "Optional Local Bridge";
+    statusEl.textContent = isApex ? `ACTIVE (${mdl})` : "Optional";
     statusEl.className = `badge ${isApex ? "badge-ok" : ""}`;
   }
 }
@@ -106,10 +171,11 @@ function renderApexBridgeState() {
 async function loadGeoView() {
   renderGeoToggleState(appState.enableNullisGeo);
   try {
-    const [healthRes, catRes, settingsRes] = await Promise.allSettled([
+    const [healthRes, settingsRes, geoRes, jobsRes] = await Promise.allSettled([
       apiJson("/api/health"),
-      apiJson("/api/hf/catalog"),
       apiJson("/api/settings"),
+      apiJson("/api/geo/status"),
+      apiJson("/api/hf/jobs"),
     ]);
     if (healthRes.status === "fulfilled") {
       const h = healthRes.value || {};
@@ -119,14 +185,43 @@ async function loadGeoView() {
       _geoState.activeProvider = h.provider || appState.provider || "";
       _geoState.activeModel = h.llm_model || appState.activeModel || "";
     }
-    if (catRes.status === "fulfilled" && Array.isArray(catRes.value?.apex_presets) && catRes.value.apex_presets.length) {
-      _geoState.apexPresets = catRes.value.apex_presets;
-    }
     if (settingsRes.status === "fulfilled") {
-      const st = settingsRes.value?.settings || {};
-      if (st.openai_base_url && String(st.openai_base_url).includes("8088")) {
+      const st = settingsRes.value?.effective || settingsRes.value?.settings || {};
+      if (st.apex_sidecar_url) {
+        _geoState.openaiBaseUrl = st.apex_sidecar_url;
+      } else if (
+        st.openai_base_url &&
+        (st.provider === "openai_compatible" || String(st.openai_base_url).includes("8088"))
+      ) {
         _geoState.openaiBaseUrl = st.openai_base_url;
       }
+      if (st.geo_engine_mode) {
+        appState.geoEngineMode = st.geo_engine_mode;
+      }
+    }
+    if (geoRes.status === "fulfilled" && geoRes.value) {
+      const gs = geoRes.value;
+      const curEngine = gs.engine_mode || appState.geoEngineMode || "auto";
+      appState.geoEngineMode = curEngine;
+      document.querySelectorAll("#geo-workbench-panel .geo-engine-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.geoEngineMode === curEngine);
+      });
+      const refBadge = $("geo-badge-refdb");
+      if (refBadge) {
+        const ref = gs.reference_db || {};
+        refBadge.textContent = ref.ready
+          ? `Standards DB: ${Number(ref.row_count || 0).toLocaleString()} ready`
+          : "Standards DB: Optional";
+        refBadge.className = `badge ${ref.ready ? "badge-ok" : ""}`;
+      }
+      const apexBadge = $("geo-badge-apex");
+      if (apexBadge) {
+        const ax = gs.apex_135m || {};
+        apexBadge.textContent = ax.ready ? "Apex 135M: Ready" : "Apex 135M: In Training";
+        apexBadge.className = `badge ${ax.ready ? "badge-ok" : "badge-warn"}`;
+      }
+      const jobs = jobsRes.status === "fulfilled" ? (jobsRes.value?.jobs || []) : [];
+      renderGeo4bDownloadUi(gs, jobs);
     }
     renderApexBridgeState();
   } catch {
@@ -139,10 +234,12 @@ export function registerGeoView() {
     id: "geo",
     label: "Nullis Geo",
     generalLabel: "Nullis Geo",
-    icon: "🌐",
+    icon: "G",
     iconHtml: icon("globe"),
     order: 26,
+    showWhenGeo: true,
     onActivate: () => loadGeoView(),
+    onDeactivate: () => stopGeoJobPolling(),
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
@@ -168,33 +265,40 @@ export function registerGeoView() {
                   <span class="toggle-switch"><input type="checkbox" id="geo-enable-toggle"><span class="toggle-slider"></span></span>
                 </label>
               </div>
+              <div class="geo-workbench-panel" id="geo-workbench-panel">
+                <div class="row-between wrap" style="gap:8px;">
+                  <div>
+                    <strong class="small">Nullis Geo Workbench</strong>
+                  </div>
+                  <div class="geo-engine-pills" role="group" aria-label="Geo Engine Mode">
+                    <button type="button" class="followup-chip geo-engine-btn active" data-geo-engine-mode="auto">Auto (Apex + 4B)</button>
+                    <button type="button" class="followup-chip geo-engine-btn" data-geo-engine-mode="apex_instant">Apex Instant (135M)</button>
+                    <button type="button" class="followup-chip geo-engine-btn" data-geo-engine-mode="geo_4b_pro">Geo Pro (4B)</button>
+                  </div>
+                </div>
+                <div class="row-gap wrap mt-sm">
+                  <span class="badge" id="geo-badge-refdb">Standards DB: Optional</span>
+                  <span class="badge badge-warn" id="geo-badge-apex">Apex 135M: In Training</span>
+                  <span class="badge" id="geo-badge-geo4b">Geo 4B: Available (2.33 GB)</span>
+                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-install-4b">Download Geo 4B</button>
+                  <button type="button" class="btn btn-danger btn-xs hidden" id="btn-geo-cancel-4b">Cancel</button>
+                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-activate-4b">Use Geo 4B</button>
+                  <span class="badge badge-ok hidden" id="geo-active-4b-badge">ACTIVE IN CHAT</span>
+                </div>
+                <div id="geo-4b-progress" class="hidden mt-sm"></div>
+                <p class="muted small mt-sm" style="margin-bottom:0;">Nullis Geo 4B (2.33 GB) is ready for 1-click download in AI Models or above; Nullis Apex 135M is still in training.</p>
+              </div>
 
               <div class="card-divider"></div>
 
-              <div id="apex-bridge-card">
-                <div class="row-between mb-sm wrap">
-                  <div>
-                    <h3>Nullis Apex Geo (v0.3.7 · 15B Five-Pillar)</h3>
-                    <span class="muted small">Connect local PyTorch checkpoints via <code>serve_apex.py</code>, or use any GGUF/Ollama model.</span>
-                  </div>
-                  <span class="badge" id="apex-bridge-status">Optional Local Bridge</span>
+              <div id="apex-bridge-card" class="row-between wrap" style="gap:10px;">
+                <div>
+                  <h3>Local Apex Bridge</h3>
+                  <span class="muted small">One-click connect to local Apex server (<code>127.0.0.1:8088/v1</code>) when running.</span>
                 </div>
-                <div class="row-gap wrap">
-                  <select id="apex-preset-select" style="flex:1.2;min-width:190px;" aria-label="Nullis Apex Geo Model">
-                    <option value="nullis-apex-geo-135m">Nullis Apex Geo 135M (135M · 15B tok)</option>
-                    <option value="nullis-apex-geo-500m">Nullis Apex Geo 500M (500M · 30-50B tok)</option>
-                    <option value="nullis-apex-geo-1.5b">Nullis Apex Geo 1.5B (1.5B · 60-100B tok)</option>
-                    <option value="nullis-apex-geo-4b">Nullis Apex Geo 4B (4B · Future)</option>
-                  </select>
-                  <input type="text" id="apex-base-url" value="http://127.0.0.1:8088/v1" placeholder="http://127.0.0.1:8088/v1" style="flex:1.4;min-width:200px;" aria-label="Nullis Apex Local Server URL">
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-apex-connect">Connect</button>
-                </div>
-                <div class="row-between wrap mt-sm" style="gap:8px;">
-                  <span class="muted small" id="apex-preset-note" style="flex:1;">Five-Pillar Env (32K Geo BPE, 2K ctx): CF-1.8/STAC 1.1, USGS -9999 QA/QC, env health, GDAL/GeoPandas.</span>
-                </div>
-                <div class="row-between wrap mt-sm" style="gap:8px;">
-                  <code class="small" id="apex-launch-cmd" style="flex:1;overflow-x:auto;">python scripts/serve_apex.py --checkpoint checkpoints/nullis_apex_geo_135m/latest.pt --use-ema</code>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-apex-copy-cmd">Copy</button>
+                <div class="row-gap">
+                  <span class="badge" id="apex-bridge-status">Optional</span>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apex-connect">Connect Local Apex</button>
                 </div>
               </div>
             </div>
@@ -225,6 +329,12 @@ export function registerGeoView() {
                   <div class="starter-title">Student Step-by-Step</div>
                   <div class="starter-desc">Concepts, equations, worked code.</div>
                 </button>
+              </div>
+              <div class="geo-drawer-chips mt-sm">
+                <button type="button" class="followup-chip geo-quick-chip" data-geo-prompt="Check WHO and 2024 US EPA drinking water &amp; PM2.5 air quality limits for nitrate, arsenic, and PM2.5 with exact units:">Check WHO/EPA Limits</button>
+                <button type="button" class="followup-chip geo-quick-chip" data-geo-prompt="Write a reproducible GDAL / PostGIS command to reproject a raster or vector layer cleanly (confirm EPSG codes first and avoid overwriting sources):">GDAL / PostGIS Command</button>
+                <button type="button" class="followup-chip geo-quick-chip" data-geo-prompt="Validate this STAC v1.0.0 item / CF-1.8 NetCDF metadata / Darwin Core (dwc:*) schema and flag any missing required fields:">Validate STAC / CF-1.8 / DwC</button>
+                <button type="button" class="followup-chip geo-quick-chip" data-geo-prompt="Query my workspace sensor CSV/TSV with DuckDB (ignore -9999/-999/NaN sentinels) and summarize clean station statistics:">Query Sensor CSV (DuckDB)</button>
               </div>
             </div>
 
@@ -270,42 +380,122 @@ export function registerGeoView() {
         void setGeoEnabled(Boolean(e.target.checked));
       });
 
+      $("geo-workbench-panel")?.querySelectorAll(".geo-engine-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const mode = btn.dataset.geoEngineMode || "auto";
+          try {
+            await apiJson("/api/settings", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ geo_engine_mode: mode }),
+            });
+            appState.geoEngineMode = mode;
+            await loadGeoView();
+            emit("geo:mode-changed", appState.enableNullisGeo);
+            showToast(`Geo engine mode: ${mode}`, "ok", 1600);
+          } catch (err) {
+            showToast(err.message || "Failed to update Geo engine mode", "err");
+          }
+        });
+      });
+
+      $("btn-geo-install-4b")?.addEventListener("click", async () => {
+        const btn = $("btn-geo-install-4b");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Starting...";
+        }
+        try {
+          await apiJson("/api/hf/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model_id: "nullis-geo-4b" }),
+          });
+          showToast("Started Nullis Geo 4B download", "ok", 2200);
+          await loadGeoView();
+        } catch (err) {
+          showToast(err.message || "Failed to start Geo 4B download", "err");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Download Geo 4B";
+          }
+        }
+      });
+
+      $("btn-geo-cancel-4b")?.addEventListener("click", async () => {
+        if (!_geoState.activeJobId) return;
+        const btn = $("btn-geo-cancel-4b");
+        if (btn) btn.disabled = true;
+        try {
+          await apiJson(`/api/hf/jobs/${encodeURIComponent(_geoState.activeJobId)}`, {
+            method: "DELETE",
+          });
+          stopGeoJobPolling();
+          showToast("Cancelled Geo 4B download", "info");
+          await loadGeoView();
+        } catch (err) {
+          showToast(err.message || "Failed to cancel download", "err");
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      $("btn-geo-activate-4b")?.addEventListener("click", async () => {
+        const btn = $("btn-geo-activate-4b");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Activating...";
+        }
+        try {
+          const res = await apiJson("/api/hf/activate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: GEO_4B_FILENAME, start_server: true }),
+          });
+          if (res?.server_error) {
+            showToast(`Activated Geo 4B, but local engine failed to start: ${res.server_error}`, "warn", 5500);
+          } else {
+            showToast("Activated Nullis Geo 4B in Chat", "ok");
+          }
+          await loadGeoView();
+          emit("app:refresh");
+        } catch (err) {
+          showToast(err.message || "Failed to activate Geo 4B", "err");
+        } finally {
+          if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "Use Geo 4B";
+          }
+        }
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopGeoJobPolling();
+        } else if (appState.activeView === "geo") {
+          void loadGeoView();
+        }
+      });
+
       $("btn-geo-open-chat")?.addEventListener("click", () => navigate("chat"));
       $("btn-geo-open-extract")?.addEventListener("click", () => navigate("extract"));
 
-      $("apex-preset-select")?.addEventListener("change", () => {
-        const chosen = _geoState.apexPresets.find((p) => p.id === $("apex-preset-select")?.value);
-        if (chosen && $("apex-preset-note")) {
-          $("apex-preset-note").textContent = chosen.focus || "";
-        }
-        if (chosen && $("apex-launch-cmd")) {
-          $("apex-launch-cmd").textContent = chosen.launch_cmd || "";
-        }
-        if (chosen?.default_base_url && $("apex-base-url") && !$("apex-base-url").value.trim()) {
-          $("apex-base-url").value = chosen.default_base_url;
-        }
-      });
-
-      $("btn-apex-copy-cmd")?.addEventListener("click", async () => {
-        const cmd = ($("apex-launch-cmd")?.textContent || "").trim();
-        if (!cmd) return;
-        await copyText(cmd);
-        showToast("Copied command", "ok");
-      });
-
       $("btn-geo-copy-schema")?.addEventListener("click", async () => {
-        await copyText(GEO_EXTRACT_SCHEMA);
-        showToast("Copied Geo Extract fields", "ok");
+        await copyText(GEO_EXTRACT_SCHEMA, "Copied Geo Extract fields");
       });
 
       $("btn-apex-connect")?.addEventListener("click", async () => {
-        const modelId = ($("apex-preset-select")?.value || "nullis-apex-geo-135m").trim();
-        const baseUrl = ($("apex-base-url")?.value || "http://127.0.0.1:8088/v1").trim();
-        if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl)) {
-          showToast("Use a local loopback URL such as http://127.0.0.1:8088/v1.", "err");
-          return;
-        }
+        const modelId = "nullis-apex-geo-135m";
+        const baseUrl = _geoState.openaiBaseUrl || "http://127.0.0.1:8088/v1";
         try {
+          const probe = await apiJson("/api/providers/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: "openai_compatible", openai_base_url: baseUrl }),
+          }).catch(() => ({ ok: false, error: "Server not running yet" }));
+          if (!probe.ok) {
+            showToast(`Local Apex server not reachable at ${baseUrl}. Keeping active model unchanged.`, "info", 3800);
+            return;
+          }
           await apiJson("/api/settings", {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -315,20 +505,11 @@ export function registerGeoView() {
               llm_model: modelId,
             }),
           });
-          const probe = await apiJson("/api/providers/test", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ provider: "openai_compatible", openai_base_url: baseUrl }),
-          }).catch(() => ({ ok: false, error: "Server not running yet" }));
-          if (probe.ok) {
-            showToast(`Connected Nullis Apex Geo (${modelId})`, "ok");
-          } else {
-            showToast(`Configured (${baseUrl}). Start serve_apex.py before chatting.`, "info", 4500);
-          }
+          showToast(`Connected Local Apex (${modelId})`, "ok");
           await loadGeoView();
           emit("app:refresh");
         } catch (err) {
-          showToast(err.message || "Failed to configure Nullis Apex Geo", "err");
+          showToast(err.message || "Failed to connect Local Apex", "err");
         }
       });
 
@@ -356,7 +537,7 @@ export function registerGeoView() {
         }
       });
 
-      panel.querySelectorAll(".geo-workflow-card").forEach((card) => {
+      panel.querySelectorAll(".geo-workflow-card, .geo-quick-chip").forEach((card) => {
         card.addEventListener("click", async () => {
           const prompt = card.dataset.geoPrompt || "";
           if (!appState.enableNullisGeo) {

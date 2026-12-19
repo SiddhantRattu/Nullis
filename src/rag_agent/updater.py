@@ -134,18 +134,32 @@ def check_for_updates(
     if len(notes) > 1500:
         notes = notes[:1497].rstrip() + "..."
 
+    import sys as _sys
+
+    if _sys.platform == "darwin":
+        preferred_exts = (".dmg", ".pkg", ".tar.gz", ".zip")
+    elif _sys.platform.startswith("linux"):
+        preferred_exts = (".appimage", ".deb", ".rpm", ".tar.gz", ".zip")
+    else:
+        preferred_exts = (".msix", ".exe", ".msi", ".zip")
+
     asset_name = ""
     asset_url = ""
     sha256_url = ""
+    best_rank = len(preferred_exts) + 1
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
         lower = name.lower()
         if lower == "sha256sums.txt":
             sha256_url = url
-        elif not asset_url and (lower.endswith(".exe") or lower.endswith(".msi") or lower.endswith(".zip")):
-            asset_name = name
-            asset_url = url
+        else:
+            for rank, ext in enumerate(preferred_exts):
+                if lower.endswith(ext) and rank < best_rank:
+                    best_rank = rank
+                    asset_name = name
+                    asset_url = url
+                    break
 
     update_available = bool(latest and is_newer_version(latest, current_version))
     return {

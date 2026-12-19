@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 _SETTINGS_LOCK = threading.RLock()
 
@@ -22,8 +24,9 @@ def default_config_path() -> Path:
         preferred = appdata / "Nullis" / "config.json"
         legacy = appdata / "LocalRAG" / "config.json"
     else:
-        preferred = Path.home() / ".config" / "nullis" / "config.json"
-        legacy = Path.home() / ".config" / "localrag" / "config.json"
+        xdg_cfg = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        preferred = xdg_cfg / "nullis" / "config.json"
+        legacy = xdg_cfg / "localrag" / "config.json"
     if not preferred.exists() and legacy.exists():
         return legacy
     return preferred
@@ -47,8 +50,10 @@ def _coerce_str(value: Any) -> str:
 
 def _coerce_provider(value: Any) -> str:
     norm = str(value).strip().lower()
-    if norm not in {"ollama", "openai_compatible", "huggingface"}:
-        raise ValueError("provider must be 'ollama', 'openai_compatible', or 'huggingface'")
+    if norm not in {"ollama", "openai_compatible", "huggingface", "magnitude"}:
+        raise ValueError(
+            "provider must be 'ollama', 'openai_compatible', 'huggingface', or 'magnitude'"
+        )
     return norm
 
 
@@ -80,6 +85,57 @@ def _coerce_ui_mode(value: Any) -> str:
     if norm in {"developer", "dev"}:
         return "developer"
     raise ValueError("ui_mode must be 'general' or 'developer'")
+
+
+def _coerce_geo_engine_mode(value: Any) -> str:
+    norm = str(value).strip().lower()
+    if norm not in {"auto", "apex_instant", "geo_4b_pro"}:
+        raise ValueError("geo_engine_mode must be 'auto', 'apex_instant', or 'geo_4b_pro'")
+    return norm
+
+
+def _validate_service_url(value: Any, *, field_name: str, default: str = "", allow_empty: bool = False) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        return default
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{field_name} must be a valid http:// or https:// URL")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field_name} must not contain embedded URL credentials")
+    host = parsed.hostname.strip().lower().strip("[]")
+    if host in {"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"}:
+        raise ValueError(f"{field_name} cannot target cloud metadata endpoints")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"{field_name} cannot target link-local or unspecified IP addresses")
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
+    return cleaned.rstrip("/")
+
+
+def _coerce_ollama_host(value: Any) -> str:
+    return _validate_service_url(value, field_name="ollama_host", default="http://127.0.0.1:11434")
+
+
+def _coerce_openai_base_url(value: Any) -> str:
+    return _validate_service_url(value, field_name="openai_base_url", default="", allow_empty=True)
+
+
+def _coerce_apex_sidecar_url(value: Any) -> str:
+    return _validate_service_url(
+        value, field_name="apex_sidecar_url", default="http://127.0.0.1:8088/v1"
+    )
+
+
+def _coerce_magnitude_base_url(value: Any) -> str:
+    return _validate_service_url(
+        value, field_name="magnitude_base_url", default="http://127.0.0.1:10100/inference/v1"
+    )
 
 
 def _coerce_workspace(value: Any) -> str:
@@ -123,9 +179,11 @@ def _coerce_watched_folders(value: Any) -> dict[str, list[str]]:
 
 SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "provider": _coerce_provider,
-    "ollama_host": _coerce_str,
-    "openai_base_url": _coerce_str,
+    "ollama_host": _coerce_ollama_host,
+    "openai_base_url": _coerce_openai_base_url,
     "openai_api_key": _coerce_str,
+    "magnitude_base_url": _coerce_magnitude_base_url,
+    "magnitude_api_key": _coerce_str,
     "hf_token": _coerce_str,
     "hf_models_dir": _coerce_str,
     "hf_n_gpu_layers": int,
@@ -148,6 +206,10 @@ SETTINGS_COERCERS: dict[str, Callable[[Any], Any]] = {
     "enable_python_tool": _coerce_bool,
     "enable_web_search": _coerce_bool,
     "enable_nullis_geo": _coerce_bool,
+    "geo_engine_mode": _coerce_geo_engine_mode,
+    "geo_reference_db_path": _coerce_str,
+    "apex_sidecar_url": _coerce_apex_sidecar_url,
+    "geo_enable_apex_background": _coerce_bool,
     "github_repo": _coerce_str,
     "active_template": _coerce_str,
     "license_key": _coerce_str,
@@ -198,9 +260,23 @@ def save_user_settings(data: dict[str, Any], path: Path | None = None) -> Path:
     payload = json.dumps(sanitized, indent=2) + "\n"
     with _SETTINGS_LOCK:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(cfg_path.parent, 0o700)
+            except OSError:
+                pass
         tmp_path = cfg_path.with_name(f".{cfg_path.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp_path.write_text(payload, encoding="utf-8")
+            if os.name == "nt":
+                tmp_path.write_text(payload, encoding="utf-8")
+            else:
+                fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
             os.replace(tmp_path, cfg_path)
         finally:
             tmp_path.unlink(missing_ok=True)

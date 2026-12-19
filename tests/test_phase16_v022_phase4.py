@@ -304,7 +304,7 @@ class Phase4V022Tests(unittest.TestCase):
         self.assertIn("eval/results_performance.json", readme)
 
         guide_doc = (ROOT / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
-        self.assertIn("# Nullis User Guide (`v0.2.5`)", guide_doc)
+        self.assertIn("# Nullis User Guide (`v0.2.6`)", guide_doc)
         self.assertIn("Nullis Geo", guide_doc)
         self.assertIn("verify-export", guide_doc)
 

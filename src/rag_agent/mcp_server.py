@@ -193,6 +193,7 @@ class LocalMCPServer:
             if not query:
                 raise ValueError("query must be non-empty.")
             top_k = max(1, min(int(args.get("top_k") or 5), 12))
+            self.store.validate_embed_compatibility(self.config.embed_model)
             emb = self._get_embedder()
             rr = self._get_reranker()
             q_vec = emb.embed_query(query)
@@ -220,13 +221,19 @@ class LocalMCPServer:
 
         raise KeyError(name)
 
-    def handle_rpc(self, payload: dict[str, Any], *, actor: str = "mcp") -> dict[str, Any]:
-        """Handle one MCP JSON-RPC 2.0 request deterministically."""
+    def handle_rpc(self, payload: dict[str, Any], *, actor: str = "mcp") -> dict[str, Any] | None:
+        """Handle one MCP JSON-RPC 2.0 request deterministically (returns None for notifications)."""
+        has_id = "id" in payload
         rpc_id = payload.get("id")
         method = str(payload.get("method") or "")
         params = payload.get("params") or {}
         if not isinstance(params, dict):
             params = {}
+
+        # JSON-RPC 2.0 notifications (e.g. notifications/initialized, notifications/cancelled) have no "id"
+        # and MUST NOT receive a response frame.
+        if not has_id or method.startswith("notifications/"):
+            return None
 
         if method == "ping":
             return {"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}
@@ -319,6 +326,8 @@ class LocalMCPServer:
                     "id": None,
                     "error": {"code": -32700, "message": f"Parse error: {exc}"},
                 }
+            if resp is None:
+                continue
             out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out_stream.flush()
 
@@ -356,11 +365,16 @@ def create_mcp_http_app(
     async def post_mcp(
         request: Request,
         authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    ) -> Any:
+        from fastapi.responses import Response
+
         _check_auth(authorization)
         body = await request.json()
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="JSON-RPC payload must be a JSON object.")
-        return mcp_server.handle_rpc(body, actor="mcp_http")
+        result = mcp_server.handle_rpc(body, actor="mcp_http")
+        if result is None:
+            return Response(status_code=202)
+        return result
 
     return mcp_app

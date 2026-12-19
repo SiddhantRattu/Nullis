@@ -95,6 +95,34 @@ export async function copyText(text, successMsg = "Copied to clipboard") {
   return false;
 }
 
+export function isSafePluginModuleUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const resolved = new URL(rawUrl, window.location.origin);
+    if (resolved.origin !== window.location.origin) return false;
+    const p = resolved.pathname;
+    if (p.includes("..") || p.includes("\\") || !p.endsWith(".js")) return false;
+    return p.startsWith("/api/pro/") || p.startsWith("/static/");
+  } catch {
+    return false;
+  }
+}
+
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || "download";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 export function showToast(message, kind = "info", timeoutMs = 3600) {
   const stack = $("toast-container");
   if (!stack) return;
@@ -392,6 +420,7 @@ export function renderMarkdown(raw) {
           !/^[-*•]\s+/.test(lines[i].trim()) &&
           !/^\d+\.\s+/.test(lines[i].trim()) &&
           !/^\{\s*(?:"|$)/.test(lines[i].trim()) &&
+          !(lines[i].trim().startsWith("|") && i + 1 < lines.length && /^\|?[\s:-]+\|/.test(lines[i + 1].trim())) &&
           lines[i].trim() !== "@@CHARTPENDING@@" &&
           !/^@@CODEBLOCK_\d+@@$/.test(lines[i].trim())))
     ) {

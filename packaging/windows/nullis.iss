@@ -1,8 +1,8 @@
 ; Inno Setup 6 installer script for Nullis
-; Build with: iscc /DMyAppVersion=0.2.5 packaging\windows\nullis.iss
+; Build with: iscc /DMyAppVersion=0.2.6 packaging\windows\nullis.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.5"
+  #define MyAppVersion "0.2.6"
 #endif
 
 #define MyAppName "Nullis"

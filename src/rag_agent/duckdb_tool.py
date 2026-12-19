@@ -248,9 +248,15 @@ def _infer_duckdb_type(values: list[Any]) -> str:
     return "VARCHAR"
 
 
-def list_workspace_tables(store: HybridStore) -> list[dict[str, str]]:
-    """Return workspace tabular files (.csv/.xlsx/.xlsm) mapped to DuckDB table names."""
+def list_workspace_tables(
+    store: HybridStore,
+    doc_ids: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Return workspace tabular files (.csv/.tsv/.xlsx/.xlsm) mapped to DuckDB table names."""
     docs = store.list_documents()
+    if doc_ids is not None:
+        wanted = {str(d).strip() for d in doc_ids if str(d).strip()}
+        docs = [d for d in docs if str(d.get("doc_id") or "") in wanted]
     used_names: set[str] = set()
     tables: list[dict[str, str]] = []
 
@@ -382,16 +388,21 @@ def _register_tables(conn: Any, tables: list[dict[str, str]]) -> dict[str, list[
     return schemas
 
 
-def _apply_duckdb_security_locks(conn: Any) -> None:
-    """Apply defense-in-depth extension, filesystem, resource, and configuration locks."""
+def _apply_duckdb_pre_load_limits(conn: Any) -> None:
+    """Apply extension and resource limits BEFORE reading any workspace CSV/XLSX files."""
     conn.execute("SET autoload_known_extensions = false")
     conn.execute("SET autoinstall_known_extensions = false")
     conn.execute("SET allow_community_extensions = false")
-    conn.execute("SET enable_external_access = false")
-    conn.execute("SET disabled_filesystems = 'LocalFileSystem'")
     conn.execute("SET memory_limit = '512MB'")
     conn.execute("SET threads = 2")
     conn.execute("SET max_temp_directory_size = '0MB'")
+
+
+def _apply_duckdb_security_locks(conn: Any) -> None:
+    """Apply defense-in-depth extension, filesystem, resource, and configuration locks."""
+    _apply_duckdb_pre_load_limits(conn)
+    conn.execute("SET enable_external_access = false")
+    conn.execute("SET disabled_filesystems = 'LocalFileSystem'")
     conn.execute("SET lock_configuration = true")
 
 
@@ -401,6 +412,7 @@ def execute_table_query(
     max_rows: int = 100,
     timeout_seconds: float = 5.0,
     max_result_bytes: int = 2_000_000,
+    doc_ids: list[str] | None = None,
 ) -> str:
     """Execute a read-only SQL query against registered workspace CSV/XLSX files."""
     try:
@@ -408,7 +420,7 @@ def execute_table_query(
     except ImportError:
         return json.dumps({"error": "duckdb package is not installed."})
 
-    tables = list_workspace_tables(store)
+    tables = list_workspace_tables(store, doc_ids=doc_ids)
     if not tables:
         return json.dumps(
             {
@@ -437,27 +449,31 @@ def execute_table_query(
     capped_rows = max(1, min(int(max_rows or 100), 500))
     conn = duckdb.connect(database=":memory:")
     timer: threading.Timer | None = None
+    timed_out = False
+
+    def _interrupt() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            conn.interrupt()
+        except Exception:
+            pass
 
     try:
-        try:
-            schemas = _register_tables(conn, tables)
-        except Exception as exc:
-            return json.dumps({"error": f"Failed to load workspace tables: {exc}"})
-        _apply_duckdb_security_locks(conn)
-
-        timed_out = False
-
-        def _interrupt() -> None:
-            nonlocal timed_out
-            timed_out = True
-            try:
-                conn.interrupt()
-            except Exception:
-                pass
-
+        _apply_duckdb_pre_load_limits(conn)
         timer = threading.Timer(float(timeout_seconds), _interrupt)
         timer.daemon = True
         timer.start()
+
+        try:
+            schemas = _register_tables(conn, tables)
+        except Exception as exc:
+            if timed_out:
+                return json.dumps(
+                    {"error": f"Loading workspace tables timed out after {timeout_seconds:.1f}s."}
+                )
+            return json.dumps({"error": f"Failed to load workspace tables: {exc}"})
+        _apply_duckdb_security_locks(conn)
 
         try:
             cursor = conn.execute(cleaned_sql)

@@ -243,55 +243,100 @@ def export_thread_pdf(
         compliance_footer=compliance_footer,
         art50_footer=art50_footer,
     )
+    # Normalize non-Latin1 punctuation/symbols cleanly for PyMuPDF Base14 Helvetica rendering
+    _pdf_trans = str.maketrans(
+        {
+            "\u2605": "*",
+            "\u2014": "--",
+            "\u2013": "-",
+            "\u2018": "'",
+            "\u2019": "'",
+            "\u201c": '"',
+            "\u201d": '"',
+            "\u2022": "-",
+            "\u2026": "...",
+            "\u00a0": " ",
+            "\u2264": "<=",
+            "\u2265": ">=",
+            "\u2192": "->",
+        }
+    )
+    safe_md_text = md_text.translate(_pdf_trans)
+
     doc = pymupdf.open()
-    width, height = 612.0, 792.0
-    margin = 48.0
-    fontsize = 10.5
-    line_height = fontsize * 1.4
-    max_chars_per_line = 86
+    try:
+        width, height = 612.0, 792.0
+        margin = 48.0
+        fontsize = 10.5
+        line_height = fontsize * 1.4
+        max_chars_per_line = 82
 
-    wrapped_lines: list[str] = []
-    for raw_line in md_text.splitlines():
-        if not raw_line.strip():
-            wrapped_lines.append("")
-            continue
-        words = raw_line.split(" ")
-        cur = ""
-        for w in words:
-            cand = f"{cur} {w}".strip() if cur else w
-            if len(cand) <= max_chars_per_line:
-                cur = cand
+        wrapped_lines: list[str] = []
+        for raw_line in safe_md_text.splitlines():
+            if not raw_line.strip():
+                wrapped_lines.append("")
+                continue
+            words = raw_line.split(" ")
+            cur = ""
+            for w in words:
+                while len(w) > max_chars_per_line:
+                    if cur:
+                        wrapped_lines.append(cur)
+                        cur = ""
+                    wrapped_lines.append(w[:max_chars_per_line])
+                    w = w[max_chars_per_line:]
+                cand = f"{cur} {w}".strip() if cur else w
+                if len(cand) <= max_chars_per_line:
+                    cur = cand
+                else:
+                    if cur:
+                        wrapped_lines.append(cur)
+                    cur = w
+            if cur:
+                wrapped_lines.append(cur)
+
+        lines_per_page = max(1, int((height - 2 * margin) // line_height) - 1)
+        idx = 0
+        total_lines = len(wrapped_lines)
+        while idx < max(1, total_lines):
+            page = doc.new_page(width=width, height=height)
+            rect = pymupdf.Rect(margin, margin, width - margin, height - margin)
+            span = min(lines_per_page, max(1, total_lines - idx))
+            while span > 1:
+                chunk = "\n".join(wrapped_lines[idx : idx + span])
+                spare = page.insert_textbox(
+                    rect, chunk, fontsize=fontsize, fontname="helv", color=(0.1, 0.1, 0.1)
+                )
+                if spare >= 0:
+                    break
+                # Overflowed: clear page and fit fewer lines cleanly
+                doc.delete_page(-1)
+                page = doc.new_page(width=width, height=height)
+                span = max(1, span - 4)
             else:
-                if cur:
-                    wrapped_lines.append(cur)
-                cur = w
-        if cur:
-            wrapped_lines.append(cur)
+                chunk = "\n".join(wrapped_lines[idx : idx + span])
+                page.insert_textbox(
+                    rect, chunk, fontsize=fontsize, fontname="helv", color=(0.1, 0.1, 0.1)
+                )
+            idx += span
 
-    lines_per_page = int((height - 2 * margin) // line_height)
-    for start in range(0, max(1, len(wrapped_lines)), lines_per_page):
-        page = doc.new_page(width=width, height=height)
-        chunk = "\n".join(wrapped_lines[start : start + lines_per_page])
-        rect = pymupdf.Rect(margin, margin, width - margin, height - margin)
-        page.insert_textbox(rect, chunk, fontsize=fontsize, fontname="helv", color=(0.1, 0.1, 0.1))
+        if sign_provenance:
+            from rag_agent.provenance import PROVENANCE_PREFIX, sign_provenance_manifest
 
-    if sign_provenance:
-        from rag_agent.provenance import PROVENANCE_PREFIX, sign_provenance_manifest
+            pmeta = dict(provenance_meta or {})
+            body_text = "\n".join(page.get_text("text") for page in doc)
+            manifest = sign_provenance_manifest(
+                content_text=body_text,
+                workspace=str(pmeta.get("workspace") or thread.get("workspace") or "default"),
+                model=str(pmeta.get("model") or thread.get("model") or ""),
+                source_hashes=pmeta.get("source_hashes"),
+                citefix_support_rate=pmeta.get("citefix_support_rate"),
+                model_sha256=str(pmeta.get("model_sha256") or ""),
+                key_dir=key_dir,
+            )
+            compact = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False)
+            doc.set_metadata({"keywords": f"{PROVENANCE_PREFIX}{compact}", "producer": "Nullis"})
 
-        pmeta = dict(provenance_meta or {})
-        body_text = "\n".join(page.get_text("text") for page in doc)
-        manifest = sign_provenance_manifest(
-            content_text=body_text,
-            workspace=str(pmeta.get("workspace") or thread.get("workspace") or "default"),
-            model=str(pmeta.get("model") or thread.get("model") or ""),
-            source_hashes=pmeta.get("source_hashes"),
-            citefix_support_rate=pmeta.get("citefix_support_rate"),
-            model_sha256=str(pmeta.get("model_sha256") or ""),
-            key_dir=key_dir,
-        )
-        compact = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False)
-        doc.set_metadata({"keywords": f"{PROVENANCE_PREFIX}{compact}", "producer": "Nullis"})
-
-    pdf_bytes = doc.tobytes()
-    doc.close()
-    return pdf_bytes
+        return doc.tobytes()
+    finally:
+        doc.close()

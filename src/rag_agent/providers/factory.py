@@ -19,6 +19,12 @@ def create_provider(config: RagConfig) -> LLMProvider:
             base_url=config.openai_base_url,
             api_key=config.openai_api_key,
         )
+    if provider_name == "magnitude":
+        return OpenAICompatibleProvider(
+            base_url=config.magnitude_base_url,
+            api_key=config.magnitude_api_key,
+            provider_name="magnitude",
+        )
     if provider_name == "huggingface":
         return HFLocalProvider(
             models_dir=resolve_hf_models_dir(config),
@@ -28,5 +34,5 @@ def create_provider(config: RagConfig) -> LLMProvider:
             runtime_dir=resolve_hf_runtime_dir(),
         )
     raise ValueError(
-        f"Unsupported provider {config.provider!r}. Expected 'ollama', 'openai_compatible', or 'huggingface'."
+        f"Unsupported provider {config.provider!r}. Expected 'ollama', 'openai_compatible', 'huggingface', or 'magnitude'."
     )

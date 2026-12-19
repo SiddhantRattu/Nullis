@@ -2,7 +2,7 @@
 """PyInstaller spec for Nullis (pure ONNX stack, no PyTorch bloat)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent.parent
 
@@ -29,8 +29,19 @@ extra_hiddenimports = [
     "duckdb",
     "sqlite_vec",
     "pydantic_monty",
+    "python_multipart",
+    "multipart",
+    "pymupdf.layout",
+    "pymupdf4llm",
     "rag_agent.research",
+    "rag_agent.geo_reference",
 ]
+
+for submod_pkg in (
+    "pymupdf.layout",
+    "pymupdf4llm",
+):
+    extra_hiddenimports += collect_submodules(submod_pkg)
 
 for pkg_name in (
     "sqlite_vec",

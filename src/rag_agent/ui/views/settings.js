@@ -1,4 +1,4 @@
-import { $, apiJson, esc, showToast } from "../core/api.js";
+import { $, apiJson, esc, isSafePluginModuleUrl, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { appState, emit, navigate, on, registerView } from "../core/registry.js";
 
@@ -19,7 +19,7 @@ async function refreshPluginSettingsSlot() {
   const frag = document.createDocumentFragment();
   for (const mod of mods) {
     const url = mod?.module_url;
-    if (typeof url !== "string" || !(url.startsWith("/api/pro/") || url.startsWith("/static/"))) {
+    if (!isSafePluginModuleUrl(url)) {
       continue;
     }
     const cacheKey = `${url}::${mod.export_name || "render"}`;
@@ -59,8 +59,9 @@ function buildGeneralPresets(hw) {
       reranker_model: "cross-encoder/ettin-reranker-32m-v1",
       reranker_device: "cpu",
       rag_mode: "auto",
-      temperature: 0.1,
+      temperature: 0.15,
       chunk_size_chars: 1200,
+      chunk_overlap_chars: 200,
       num_ctx: recCtx,
       think: true,
       enable_ocr: true,
@@ -77,6 +78,7 @@ function buildGeneralPresets(hw) {
       rag_mode: "direct",
       temperature: 0.1,
       chunk_size_chars: 1000,
+      chunk_overlap_chars: 200,
       num_ctx: 4096,
       think: false,
       enable_ocr: false,
@@ -92,6 +94,7 @@ function buildGeneralPresets(hw) {
       rag_mode: "agent",
       temperature: 0.1,
       chunk_size_chars: 1400,
+      chunk_overlap_chars: 200,
       num_ctx: maxCtx,
       think: true,
       enable_ocr: true,
@@ -123,7 +126,7 @@ function syncModeChoiceButtons(mode) {
     btn.classList.toggle("active", active);
     const pill = btn.querySelector(".mode-choice-badge");
     if (pill) {
-      pill.textContent = active ? "ACTIVE" : "Select";
+      pill.textContent = active ? "Active" : "Switch";
       pill.className = `badge mode-choice-badge ${active ? "badge-ok" : ""}`;
     }
   });
@@ -224,7 +227,7 @@ async function loadSettingsAndHardware({ forceForm = false } = {}) {
       card.classList.toggle("active", isMatch);
       const badge = card.querySelector(".preset-active-badge");
       if (badge) {
-        badge.textContent = isMatch ? "ACTIVE" : "Apply";
+        badge.textContent = isMatch ? "Active" : "Apply";
         badge.className = `badge preset-active-badge ${isMatch ? "badge-ok" : ""}`;
       }
     });
@@ -262,7 +265,7 @@ async function loadSettingsAndHardware({ forceForm = false } = {}) {
       if (!el) return;
       if (shouldHydrateValues) {
         if (el.type === "checkbox") el.checked = Boolean(eff[key]);
-        else if ((key === "openai_api_key" || key === "hf_token") && eff[key] === "***set***") el.value = "";
+        else if ((key === "openai_api_key" || key === "magnitude_api_key" || key === "hf_token") && eff[key] === "***set***") el.value = "";
         else el.value = eff[key] ?? "";
       }
       el.disabled = locked.has(key);
@@ -275,6 +278,9 @@ async function loadSettingsAndHardware({ forceForm = false } = {}) {
   } catch (err) {
     const statusEl = $("settings-status");
     if (statusEl) statusEl.textContent = `Load error: ${err.message}`;
+    const genStatusEl = $("gen-conn-status");
+    if (genStatusEl) genStatusEl.textContent = `Load error: ${err.message}`;
+    showToast(`Failed to load settings: ${err.message}`, "err");
   }
 }
 
@@ -284,7 +290,7 @@ async function saveSettings() {
   for (const el of form.elements) {
     if (!el.name || el.disabled) continue;
     if (el.type === "checkbox") payload[el.name] = el.checked;
-    else if ((el.name === "openai_api_key" || el.name === "hf_token") && !el.value) continue;
+    else if ((el.name === "openai_api_key" || el.name === "magnitude_api_key" || el.name === "hf_token") && !el.value) continue;
     else if (el.type === "number") payload[el.name] = Number(el.value);
     else payload[el.name] = el.value;
   }
@@ -309,10 +315,14 @@ async function saveSettings() {
 async function switchExperienceMode(mode) {
   const norm = mode === "developer" ? "developer" : "general";
   try {
+    const payload =
+      norm === "general"
+        ? { ui_mode: norm, apply_general_defaults: true }
+        : { ui_mode: norm };
     await apiJson("/api/settings", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ui_mode: norm }),
+      body: JSON.stringify(payload),
     });
     appState.uiMode = norm;
     syncModeChoiceButtons(norm);
@@ -320,8 +330,8 @@ async function switchExperienceMode(mode) {
     emit("app:refresh");
     showToast(
       norm === "developer"
-        ? "Developer Mode enabled — all tools and manual parameters unlocked"
-        : "General Mode enabled — clean workspace with safe presets",
+        ? "Developer Mode enabled"
+        : "General Mode enabled — workspace configured automatically",
       "ok"
     );
   } catch (err) {
@@ -333,7 +343,7 @@ export function registerSettingsView() {
   registerView({
     id: "settings",
     label: "Settings",
-    icon: "⚙️",
+    icon: "S",
     iconHtml: icon("settings"),
     order: 30,
     onActivate: () => loadSettingsAndHardware({ forceForm: true }),
@@ -349,108 +359,67 @@ export function registerSettingsView() {
         </header>
 
         <div class="view-narrow">
-          <div class="card">
+          <div class="general-only">
+            <div class="card">
+              <div class="row-between mb-sm wrap">
+                <div>
+                  <h3>AI Model</h3>
+                  <div class="muted small">Choose which local model answers your chats</div>
+                </div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-gen-reconnect">Reconnect</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-gen-hf-models">Manage Models</button>
+                </div>
+              </div>
+              <div class="form-grid" style="grid-template-columns:1fr;">
+                <label>Active Model
+                  <select id="gen-llm-model"></select>
+                </label>
+              </div>
+              <div class="muted small mt-sm" id="gen-conn-status"></div>
+              <div class="card-divider"></div>
+              <div class="muted small">
+                Document search, OCR for scanned PDFs, embeddings, reasoning, and offline privacy are configured automatically.
+              </div>
+            </div>
+          </div>
+
+          <div class="card mt-md">
             <div class="row-between mb-sm">
-              <h3>Experience Mode</h3>
+              <h3>Workspace Mode</h3>
               <span class="muted small">Switch anytime</span>
             </div>
             <div class="mode-choice-grid">
               <button type="button" class="mode-choice-card" data-ui-mode="general">
                 <div class="mode-choice-head">
                   <strong>General Mode (Default)</strong>
-                  <span class="badge mode-choice-badge">ACTIVE</span>
+                  <span class="badge mode-choice-badge">Active</span>
                 </div>
-                <span class="small muted">Clean workspace with safe presets.</span>
+                <span class="small muted">Minimal workspace — everything except AI models is configured automatically</span>
               </button>
               <button type="button" class="mode-choice-card" data-ui-mode="developer">
                 <div class="mode-choice-head">
                   <strong>Developer Mode</strong>
-                  <span class="badge mode-choice-badge">Select</span>
+                  <span class="badge mode-choice-badge">Switch</span>
                 </div>
-                <span class="small muted">Full parameters, debugger, benchmarks &amp; tuning.</span>
+                <span class="small muted">Full providers, manual tuning, retrieval debugger, and benchmarks</span>
               </button>
             </div>
-
             <div class="general-only">
               <div class="card-divider"></div>
-              <div class="row-between mb-sm wrap">
-                <h3>System &amp; Presets</h3>
-                <div class="row-gap">
-                  <button type="button" class="btn btn-primary btn-sm hidden" id="btn-gen-enable-kv">Optimize GPU Memory</button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-hf-models">AI Models</button>
-                  <button type="button" class="btn btn-primary btn-xs" id="btn-gen-reconnect">Reconnect</button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-test-conn">Test</button>
-                </div>
-              </div>
-              <div id="gen-hw-summary" class="hw-grid">Checking hardware...</div>
-              <div class="muted small mt-sm" id="gen-conn-status"></div>
-
-              <div class="preset-grid mt-sm">
-                <button type="button" class="preset-card" data-preset="balanced">
-                  <div class="preset-head">
-                    <strong>Balanced</strong>
-                    <span class="badge preset-active-badge">Apply</span>
-                  </div>
-                  <span class="small muted">Everyday speed &amp; accuracy with OCR.</span>
-                </button>
-                <button type="button" class="preset-card" data-preset="fast">
-                  <div class="preset-head">
-                    <strong>Fast &amp; Lightweight</strong>
-                    <span class="badge preset-active-badge">Apply</span>
-                  </div>
-                  <span class="small muted">Low memory usage for laptops.</span>
-                </button>
-                <button type="button" class="preset-card" data-preset="research">
-                  <div class="preset-head">
-                    <strong>Deep Research</strong>
-                    <span class="badge preset-active-badge">Apply</span>
-                  </div>
-                  <span class="small muted">Maximum citation depth &amp; reasoning.</span>
-                </button>
+              <div class="row-gap wrap">
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-open-geo">Nullis Geo</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-open-privacy">Privacy Status</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-open-guide">User Guide</button>
               </div>
             </div>
           </div>
 
-          <div class="general-only">
-            <div class="card mt-md">
-              <h3>Preferences</h3>
-              <div class="form-grid">
-                <label>AI Model
-                  <select id="gen-llm-model"></select>
-                </label>
-                <label>Document Focus
-                  <select id="gen-active-template"></select>
-                </label>
-                <label class="toggle-row">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">Read Scanned PDFs (OCR)</span>
-                    <span class="toggle-desc">Extract text from scans &amp; images</span>
-                  </span>
-                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_ocr"><span class="toggle-slider"></span></span>
-                </label>
-                <label class="toggle-row">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">Deep Reasoning (Thinking)</span>
-                    <span class="toggle-desc">Step-by-step model reasoning</span>
-                  </span>
-                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="think"><span class="toggle-slider"></span></span>
-                </label>
-                <label class="toggle-row">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">Math &amp; Table Calculations</span>
-                    <span class="toggle-desc">Exact isolated Python calculations</span>
-                  </span>
-                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_python_tool"><span class="toggle-slider"></span></span>
-                </label>
-                <label class="toggle-row">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">Web Search Fallback</span>
-                    <span class="toggle-desc">Search online only when toggled</span>
-                  </span>
-                  <span class="toggle-switch"><input type="checkbox" data-gen-toggle="enable_web_search"><span class="toggle-slider"></span></span>
-                </label>
-              </div>
-            </div>
+          <div class="hidden" aria-hidden="true">
+            <button type="button" id="btn-gen-enable-kv"></button>
+            <button type="button" id="btn-gen-test-conn"></button>
+            <div id="gen-hw-summary"></div>
+            <select id="gen-active-template"></select>
           </div>
         </div>
 
@@ -489,11 +458,14 @@ export function registerSettingsView() {
                   <option value="ollama">ollama</option>
                   <option value="openai_compatible">openai_compatible</option>
                   <option value="huggingface">huggingface (Built-in llama.cpp GGUF)</option>
+                  <option value="magnitude">magnitude (Local VRAM + RAM + NVMe Engine)</option>
                 </select>
               </label>
               <label>Ollama Host <input type="text" name="ollama_host"></label>
               <label>OpenAI-Compatible Base URL <input type="text" name="openai_base_url"></label>
               <label>OpenAI API Key (optional) <input type="password" name="openai_api_key" placeholder="Leave blank if unchanged"></label>
+              <label>Magnitude Base URL <input type="text" name="magnitude_base_url" placeholder="http://127.0.0.1:10100/inference/v1"></label>
+              <label>Magnitude Network Key (optional) <input type="password" name="magnitude_api_key" placeholder="Leave blank if unchanged"></label>
               <label>Hugging Face Token (optional) <input type="password" name="hf_token" placeholder="Leave blank if unchanged"></label>
               <label>Default LLM Model <input type="text" name="llm_model"></label>
               <label>Embedding Provider (Zero VRAM Swap = onnx)
@@ -709,6 +681,9 @@ export function registerSettingsView() {
 
       $("btn-gen-enable-kv")?.addEventListener("click", provisionKv);
       $("btn-gen-hf-models")?.addEventListener("click", () => navigate("models"));
+      $("btn-gen-open-geo")?.addEventListener("click", () => navigate("geo"));
+      $("btn-gen-open-privacy")?.addEventListener("click", () => emit("privacy:open"));
+      $("btn-gen-open-guide")?.addEventListener("click", () => navigate("guide"));
       $("btn-enable-kv-cache")?.addEventListener("click", provisionKv);
 
       $("btn-gen-reconnect")?.addEventListener("click", async () => {
@@ -838,10 +813,15 @@ export function registerSettingsView() {
           provider: form.elements.namedItem("provider").value,
           ollama_host: form.elements.namedItem("ollama_host").value,
           openai_base_url: form.elements.namedItem("openai_base_url").value,
+          magnitude_base_url: form.elements.namedItem("magnitude_base_url").value,
         };
         const apiKeyVal = form.elements.namedItem("openai_api_key")?.value?.trim();
         if (apiKeyVal) {
           body.openai_api_key = apiKeyVal;
+        }
+        const magKeyVal = form.elements.namedItem("magnitude_api_key")?.value?.trim();
+        if (magKeyVal) {
+          body.magnitude_api_key = magKeyVal;
         }
         try {
           const res = await apiJson("/api/providers/test", {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -670,11 +671,29 @@ def serve(
     no_watch: Annotated[
         bool, typer.Option("--no-watch", help="Disable background Watchdog folder sync")
     ] = False,
+    allow_remote_unauth: Annotated[
+        bool,
+        typer.Option(
+            "--allow-remote-unauth",
+            help="Allow binding to a non-loopback host without RAG_API_TOKEN (not recommended)",
+        ),
+    ] = False,
 ) -> None:
     """Start the FastAPI local server on http://127.0.0.1:8420."""
     import uvicorn
 
     from rag_agent.server import create_app
+
+    norm_host = host.strip().lower().strip("[]")
+    is_loopback = norm_host in {"127.0.0.1", "localhost", "::1"}
+    api_token = (os.getenv("RAG_API_TOKEN") or os.getenv("NULLIS_API_TOKEN") or "").strip()
+    if not is_loopback and not api_token and not allow_remote_unauth:
+        console.print(
+            "[red]Refusing to bind to non-loopback host without authentication.[/red]\n"
+            "Set [cyan]RAG_API_TOKEN[/cyan] (or [cyan]NULLIS_API_TOKEN[/cyan]) in the environment, "
+            "or pass [yellow]--allow-remote-unauth[/yellow] if this is an isolated trusted network."
+        )
+        raise typer.Exit(code=2)
 
     console.print(
         Panel(
@@ -948,7 +967,7 @@ def config_show() -> None:
 
     for key in SETTINGS_KEYS:
         val = getattr(cfg, key)
-        if key in {"openai_api_key", "license_key"} and val:
+        if key in {"openai_api_key", "magnitude_api_key", "hf_token", "license_key"} and val:
             display = "***set***"
         elif isinstance(val, (dict, list)):
             display = json.dumps(val)
@@ -1199,7 +1218,17 @@ def license_keygen_cmd(
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "nullis_license_public.b64").write_text(pair["public_key"] + "\n", encoding="utf-8")
-        (out_dir / "nullis_license_private.b64").write_text(pair["private_key"] + "\n", encoding="utf-8")
+        priv_path = out_dir / "nullis_license_private.b64"
+        if os.name == "nt":
+            priv_path.write_text(pair["private_key"] + "\n", encoding="utf-8")
+        else:
+            fd = os.open(str(priv_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(pair["private_key"] + "\n")
+            try:
+                os.chmod(priv_path, 0o600)
+            except OSError:
+                pass
         console.print(f"[green]Wrote Ed25519 keypair into[/green] `{out_dir}`")
     console.print(f"[bold]Public Key (safe to embed):[/bold] {pair['public_key']}")
     console.print(
@@ -1285,7 +1314,7 @@ def mcp_cmd(
     ws_override = normalize_workspace_name(workspace) if workspace else None
     cfg = RagConfig.load(active_workspace=ws_override)
     ws_mgr = WorkspaceManager(cfg.index_dir)
-    store = HybridStore(ws_mgr.workspace_dir(cfg.active_workspace))
+    store = ws_mgr.open_store(cfg.active_workspace)
     audit_log = AuditLog(cfg.index_dir / "audit.db")
     try:
         mcp_srv = LocalMCPServer(

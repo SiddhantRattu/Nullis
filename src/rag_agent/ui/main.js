@@ -1,5 +1,5 @@
-import { $, apiJson, esc, showToast } from "./core/api.js";
-import { appState, emit, getViews, isViewVisible, navigate, on, registerView } from "./core/registry.js";
+import { $, apiJson, esc, isSafePluginModuleUrl, showToast } from "./core/api.js";
+import { appState, emit, getViews, isViewInSidebar, isViewVisible, navigate, on, registerView } from "./core/registry.js";
 import { registerBenchmarksView } from "./views/benchmarks.js";
 import { registerChatView } from "./views/chat.js";
 import { registerEnterpriseView } from "./views/enterprise.js";
@@ -43,6 +43,15 @@ function resolveViewLabel(view) {
   return view.label;
 }
 
+function updateSidebarModelDisplay() {
+  const modelEl = $("sidebar-model");
+  if (!modelEl) return;
+  modelEl.textContent =
+    appState.uiMode === "developer"
+      ? `Model: ${appState.activeModel || "-"}`
+      : appState.activeModel || "Choose AI Model";
+}
+
 function updateSidebarDocsDisplay() {
   const el = $("sidebar-docs");
   if (!el) return;
@@ -73,7 +82,7 @@ function applyUiModeAndVisibility(mode) {
   document.querySelectorAll("#sidebar-nav .nav-btn").forEach((btn) => {
     const view = byId.get(btn.dataset.view);
     if (!view) return;
-    const visible = isViewVisible(view);
+    const visible = isViewInSidebar(view);
     btn.classList.toggle("hidden", !visible);
     const lblText = resolveViewLabel(view);
     btn.title = lblText;
@@ -84,6 +93,7 @@ function applyUiModeAndVisibility(mode) {
   });
 
   updateSidebarDocsDisplay();
+  updateSidebarModelDisplay();
   if (typeof appState.providerConnected === "boolean") {
     applyProviderStatusUi(appState.providerConnected, appState._lastStatusProvider || appState.provider, appState._lastStatusErr || "");
   }
@@ -103,6 +113,11 @@ function applyNullisGeoState(enabled) {
   appState.enableNullisGeo = next;
   document.documentElement.dataset.nullisGeo = next ? "on" : "off";
   $("brand-geo-badge")?.classList.toggle("hidden", !next);
+  const byId = new Map(getViews().map((v) => [v.id, v]));
+  document.querySelectorAll("#sidebar-nav .nav-btn").forEach((btn) => {
+    const view = byId.get(btn.dataset.view);
+    if (view) btn.classList.toggle("hidden", !isViewInSidebar(view));
+  });
   if (prev !== next) {
     emit("geo:mode-changed", next);
   }
@@ -224,6 +239,9 @@ async function syncGlobalState() {
     if (typeof health.enable_nullis_geo === "boolean") {
       applyNullisGeoState(health.enable_nullis_geo);
     }
+    if (health.geo_engine_mode) {
+      appState.geoEngineMode = health.geo_engine_mode;
+    }
     appState.webSearchLocked = Boolean(health.web_search_locked);
     const shieldLbl = $("airgap-shield-label");
     if (shieldLbl) {
@@ -234,7 +252,7 @@ async function syncGlobalState() {
 
     $("vault-locked-banner")?.classList.toggle("hidden", !appState.vaultLocked);
     $("sidebar-ws").textContent = appState.workspace;
-    $("sidebar-model").textContent = `Model: ${health.llm_model}`;
+    updateSidebarModelDisplay();
 
     if (appState.vaultLocked) {
       appState.docCount = 0;
@@ -320,13 +338,16 @@ function setupCommandPalette() {
 
   const switchUiModeCmd = async (targetMode) => {
     try {
+      const payload =
+        targetMode === "general"
+          ? { ui_mode: targetMode, apply_general_defaults: true }
+          : { ui_mode: targetMode };
       await apiJson("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ui_mode: targetMode }),
+        body: JSON.stringify(payload),
       });
       applyUiModeAndVisibility(targetMode);
-      emit("ui:mode-changed", targetMode);
       emit("app:refresh");
       showToast(`Switched to ${targetMode === "developer" ? "Developer" : "General"} Mode`, "ok");
     } catch (err) {
@@ -334,82 +355,95 @@ function setupCommandPalette() {
     }
   };
 
-  const getCommands = () => [
-    ...getViews()
-      .filter(isViewVisible)
-      .map((v) => ({
-        label: `Go to ${resolveViewLabel(v)}`,
-        hint: "View",
-        run: () => navigate(v.id),
-      })),
-    ...(appState.workspaces || []).map((ws) => ({
-      label: `Switch Workspace: ${ws}`,
-      hint: ws === appState.workspace ? "Active" : "Workspace",
-      run: async () => {
-        await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/activate`, { method: "POST" });
-        await syncGlobalState();
-        showToast(`Workspace: ${ws}`, "ok");
+  const getCommands = () => {
+    const isDev = appState.uiMode === "developer";
+    return [
+      ...getViews()
+        .filter((v) => (isDev ? isViewVisible(v) : isViewInSidebar(v)))
+        .map((v) => ({
+          label: `Go to ${resolveViewLabel(v)}`,
+          hint: "View",
+          run: () => navigate(v.id),
+        })),
+      ...(isDev
+        ? (appState.workspaces || []).map((ws) => ({
+            label: `Switch Workspace: ${ws}`,
+            hint: ws === appState.workspace ? "Active" : "Workspace",
+            run: async () => {
+              await apiJson(`/api/workspaces/${encodeURIComponent(ws)}/activate`, { method: "POST" });
+              await syncGlobalState();
+              showToast(`Workspace: ${ws}`, "ok");
+            },
+          }))
+        : []),
+      {
+        label: "Switch to General Mode (Simple & Presets)",
+        hint: appState.uiMode === "general" ? "Active" : "Mode",
+        run: () => switchUiModeCmd("general"),
       },
-    })),
-    {
-      label: "Switch to General Mode (Simple & Presets)",
-      hint: appState.uiMode === "general" ? "Active" : "Mode",
-      run: () => switchUiModeCmd("general"),
-    },
-    {
-      label: "Open Nullis Geo (Scientific & Geospatial)",
-      hint: appState.enableNullisGeo ? "Active" : "Off",
-      run: () => navigate("geo"),
-    },
-    {
-      label: "Switch to Developer Mode (All Tools & Params)",
-      hint: appState.uiMode === "developer" ? "Active" : "Mode",
-      run: () => switchUiModeCmd("developer"),
-    },
-    {
-      label: "Theme: Dark Mode",
-      hint: "Theme",
-      run: () => setThemeMode("dark"),
-    },
-    {
-      label: "Theme: Light Mode",
-      hint: "Theme",
-      run: () => setThemeMode("light"),
-    },
-    {
-      label: "Theme: Auto (Match OS)",
-      hint: "Theme",
-      run: () => setThemeMode("auto"),
-    },
-    {
-      label: "New Chat Thread",
-      hint: "Action",
-      run: () => {
-        navigate("chat");
-        emit("chat:clear");
+      ...(isDev || appState.enableNullisGeo
+        ? [
+            {
+              label: "Open Nullis Geo (Scientific & Geospatial)",
+              hint: appState.enableNullisGeo ? "Active" : "Off",
+              run: () => navigate("geo"),
+            },
+          ]
+        : []),
+      {
+        label: "Switch to Developer Mode (All Tools & Params)",
+        hint: appState.uiMode === "developer" ? "Active" : "Mode",
+        run: () => switchUiModeCmd("developer"),
       },
-    },
-    {
-      label: "Sync Watched Folders",
-      hint: "Action",
-      run: () => emit("kb:sync-active"),
-    },
-    {
-      label: "Download / Manage Hugging Face Models",
-      hint: "Action",
-      run: () => navigate("models"),
-    },
-    {
-      label: "Reconnect / Start AI Provider",
-      hint: "Action",
-      run: () => reconnectProvider(),
-    },
-    {
-      label: "Refresh Provider & Models",
-      hint: "Action",
-      run: () => syncGlobalState(),
-    },
-  ];
+      {
+        label: "Theme: Dark Mode",
+        hint: "Theme",
+        run: () => setThemeMode("dark"),
+      },
+      {
+        label: "Theme: Light Mode",
+        hint: "Theme",
+        run: () => setThemeMode("light"),
+      },
+      {
+        label: "Theme: Auto (Match OS)",
+        hint: "Theme",
+        run: () => setThemeMode("auto"),
+      },
+      {
+        label: "New Chat Thread",
+        hint: "Action",
+        run: () => {
+          navigate("chat");
+          emit("chat:clear");
+        },
+      },
+      ...(isDev
+        ? [
+            {
+              label: "Sync Watched Folders",
+              hint: "Action",
+              run: () => emit("kb:sync-active"),
+            },
+          ]
+        : []),
+      {
+        label: isDev ? "Download / Manage Hugging Face Models" : "Choose or Download AI Models",
+        hint: "Action",
+        run: () => navigate("models"),
+      },
+      {
+        label: "Reconnect / Start AI Provider",
+        hint: "Action",
+        run: () => reconnectProvider(),
+      },
+      {
+        label: "Refresh Provider & Models",
+        hint: "Action",
+        run: () => syncGlobalState(),
+      },
+    ];
+  };
 
   const updateSelectionHighlight = () => {
     const btns = list.querySelectorAll(".cmd-item");
@@ -495,7 +529,7 @@ function setupCommandPalette() {
   });
 
   document.addEventListener("keydown", (e) => {
-    const mod = e.ctrlKey || e.metaKey;
+    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
     if (mod && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (modal.classList.contains("hidden")) openPalette();
@@ -573,7 +607,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     appState.policy = pluginMeta.policy || {};
     for (const mod of pluginMeta.ui_modules || []) {
       const url = mod?.module_url;
-      if (typeof url !== "string" || !(url.startsWith("/api/pro/") || url.startsWith("/static/"))) {
+      if (!isSafePluginModuleUrl(url)) {
         continue;
       }
       if (mod.slot === "settings") {
@@ -601,7 +635,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   vaultBanner.id = "vault-locked-banner";
   vaultBanner.className = "hidden";
   vaultBanner.style.cssText =
-    "background:var(--err-soft,rgba(239,68,68,.16));border-bottom:1px solid rgba(239,68,68,.38);padding:10px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
+    "flex-shrink:0;background:var(--err-soft,rgba(239,68,68,.16));border-bottom:1px solid rgba(239,68,68,.38);padding:10px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
   vaultBanner.innerHTML = `
     <div class="small">
       <strong>Encrypted Vault is Locked:</strong> Your workspaces, documents, and chats are safely encrypted on disk.
@@ -617,7 +651,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   providerBanner.id = "provider-offline-banner";
   providerBanner.className = "hidden";
   providerBanner.style.cssText =
-    "background:var(--warn-soft,rgba(245,158,11,.15));border-bottom:1px solid rgba(245,158,11,.38);padding:9px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
+    "flex-shrink:0;background:var(--warn-soft,rgba(245,158,11,.15));border-bottom:1px solid rgba(245,158,11,.38);padding:9px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;";
   providerBanner.innerHTML = `
     <div class="small">
       <strong>AI Provider Offline:</strong> <span id="provider-offline-msg">Unable to reach Ollama. Click Reconnect to start and connect automatically.</span>
@@ -643,7 +677,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const label = resolveViewLabel(v);
     btn.title = label;
     btn.innerHTML = `${iconHtml}<span class="nav-label">${esc(label)}</span>`;
-    if (!isViewVisible(v)) btn.classList.add("hidden");
+    if (!isViewInSidebar(v)) btn.classList.add("hidden");
     btn.addEventListener("click", () => navigate(v.id));
     nav.appendChild(btn);
 
@@ -657,6 +691,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   applyUiModeAndVisibility(appState.uiMode);
 
   $("sidebar-mode-pill")?.addEventListener("click", () => navigate("settings"));
+  $("sidebar-model")?.addEventListener("click", () => navigate("models"));
 
   const passportDlg = $("privacy-passport-dialog");
   const openPrivacyPassport = async () => {
@@ -706,18 +741,33 @@ document.addEventListener("DOMContentLoaded", async () => {
   passportDlg?.addEventListener("click", (e) => {
     if (e.target === passportDlg) closePrivacyPassport();
   });
+  on("privacy:open", () => void openPrivacyPassport());
 
   $("btn-collapse-sidebar").addEventListener("click", () => {
     document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
   });
 
-  on("ui:mode-changed", (mode) => applyUiModeAndVisibility(mode));
+  on("ui:mode-changed", (mode) => {
+    const norm = mode === "developer" ? "developer" : "general";
+    if (appState.uiMode !== norm) applyUiModeAndVisibility(norm);
+  });
   on("app:refresh", () => syncGlobalState());
   on("provider:reconnect", () => reconnectProvider());
   on("provider:check", () => checkProviderHeartbeat({ notify: false }));
   setupCommandPalette();
 
   navigate("chat");
+  if (appState.uiMode === "general") {
+    try {
+      await apiJson("/api/settings/general-defaults", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ overwrite: false }),
+      });
+    } catch {
+      // Non-fatal: continue startup with existing settings
+    }
+  }
   await syncGlobalState();
   setInterval(() => {
     if (!document.hidden) void checkProviderHeartbeat({ notify: true });
@@ -738,7 +788,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     appState.vaultLocked = true;
     $("vault-locked-banner")?.classList.remove("hidden");
     updateSidebarDocsDisplay();
-    showToast("Encrypted Vault is locked — unlock in Pro Suite", "warn", 4200);
+    showToast("Encrypted Vault is locked", "warn", 4200);
   });
-  showToast("Nullis ready · Ctrl+K to quick jump", "info", 2000);
 });

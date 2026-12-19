@@ -6,6 +6,8 @@ import ctypes
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -401,6 +403,66 @@ def compute_hardware_profile(ram_total_gb: float, gpus: list[dict[str, Any]] | N
     }
 
 
+def _query_non_nvidia_gpus_linux() -> list[dict[str, Any]]:
+    """Detect discrete AMD/Intel GPUs on Linux via /sys/class/drm when nvidia-smi is absent."""
+    if not sys.platform.startswith("linux"):
+        return []
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.is_dir():
+        return []
+    vendor_map = {"0x1002": ("amd", "AMD GPU"), "0x8086": ("intel", "Intel GPU")}
+    gpus: list[dict[str, Any]] = []
+    try:
+        cards = sorted(drm_root.glob("card[0-9]*"))
+    except OSError:
+        return []
+    for card in cards:
+        if "-" in card.name:
+            continue
+        dev_dir = card / "device"
+        vendor_file = dev_dir / "vendor"
+        if not vendor_file.is_file():
+            continue
+        try:
+            vendor_id = vendor_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+        except OSError:
+            continue
+        if vendor_id not in vendor_map:
+            continue
+        vendor_name, label = vendor_map[vendor_id]
+        vram_bytes = 0
+        for vram_fname in ("mem_info_vram_total", "lmem_total_bytes"):
+            vf = dev_dir / vram_fname
+            if vf.is_file():
+                try:
+                    vram_bytes = int(vf.read_text(encoding="utf-8", errors="replace").strip())
+                    break
+                except (OSError, ValueError):
+                    pass
+        vram_total_gb = round(vram_bytes / (1024.0**3), 2) if vram_bytes > 0 else 0.0
+        vram_used_gb = 0.0
+        used_file = dev_dir / "mem_info_vram_used"
+        if used_file.is_file():
+            try:
+                vram_used_gb = round(int(used_file.read_text(encoding="utf-8", errors="replace").strip()) / (1024.0**3), 2)
+            except (OSError, ValueError):
+                vram_used_gb = 0.0
+        vram_free_gb = max(0.0, round(vram_total_gb - vram_used_gb, 2)) if vram_total_gb > 0 else 0.0
+        is_discrete = vram_total_gb >= 2.0
+        if vram_total_gb > 0 or vendor_name == "amd":
+            gpus.append(
+                {
+                    "name": f"{label} ({card.name})",
+                    "vendor": vendor_name,
+                    "is_discrete": is_discrete,
+                    "vram_total_gb": vram_total_gb,
+                    "vram_used_gb": vram_used_gb,
+                    "vram_free_gb": vram_free_gb,
+                }
+            )
+    return gpus
+
+
 def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Inspect CPU, RAM, GPU, and Ollama KV-cache tuning, returning safe context guidance."""
     vm = psutil.virtual_memory()
@@ -414,7 +476,7 @@ def inspect_hardware(env: dict[str, str] | None = None) -> dict[str, Any]:
         g.setdefault("vendor", "nvidia")
         g.setdefault("is_discrete", True)
     if not gpus:
-        gpus = _query_non_nvidia_gpus_windows()
+        gpus = _query_non_nvidia_gpus_windows() if os.name == "nt" else _query_non_nvidia_gpus_linux()
     max_vram_gb = sum((float(g.get("vram_total_gb") or 0.0) for g in gpus)) if len(gpus) > 1 else max(
         (float(g.get("vram_total_gb") or 0.0) for g in gpus),
         default=0.0,
@@ -569,11 +631,21 @@ def provision_ollama_kv_cache(kv_cache_type: str = "q8_0") -> dict[str, Any]:
         except Exception:
             persisted_registry = False
 
+    note = ""
+    if os.name != "nt":
+        note = (
+            "Applied for the current process only. On Linux/macOS, persist for the Ollama service by running "
+            "`sudo systemctl edit ollama.service` and adding Environment=\"OLLAMA_FLASH_ATTENTION=1\" and "
+            f"Environment=\"OLLAMA_KV_CACHE_TYPE={norm_kv}\", then restarting Ollama."
+        )
+
     return {
         "ok": True,
         "kv_cache_type": norm_kv,
         "flash_attention": "1",
+        "persisted": persisted_registry,
         "persisted_registry": persisted_registry,
         "restart_required": True,
+        "note": note,
         "hardware": inspect_hardware(),
     }

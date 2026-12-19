@@ -431,7 +431,7 @@ class Phase11Phase3Tests(unittest.TestCase):
         self.assertEqual(_neutralize_csv_cell("+1-415-555-0199"), "'+1-415-555-0199")
         self.assertEqual(_neutralize_csv_cell("-42.5%"), "-42.5%")
 
-        upd = check_for_updates("0.2.5", "owner/repo/../../evil")
+        upd = check_for_updates("0.2.6", "owner/repo/../../evil")
         self.assertFalse(upd["configured"])
 
         fmt_blocked = run_sandboxed_python("print('{0}'.format(1))")

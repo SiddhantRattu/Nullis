@@ -1,6 +1,6 @@
 # Privacy Policy for Nullis
 
-**Effective Date:** November 29, 2026  
+**Effective Date:** December 19, 2026  
 **Publisher:** Siddhant Rattu  
 **Repository:** [https://github.com/SiddhantRattu/Nullis](https://github.com/SiddhantRattu/Nullis)
 
@@ -10,16 +10,16 @@
 
 **Nullis does not collect, store, track, sell, or transmit your personal information, documents, chat history, queries, or usage analytics to the developer or any third party.**
 
-Nullis operates strictly on your local Windows device. By default, inference runs locally against your own Ollama server (`http://127.0.0.1:11434`), and embeddings/reranking run locally via ONNX Runtime on your CPU or GPU.
+Nullis operates strictly on your local **Windows** or **Linux (Ubuntu)** device. By default, inference runs locally via the built-in Hugging Face GGUF `llama-server`, your own local Ollama server (`http://127.0.0.1:11434`), or a local Magnitude server (`http://127.0.0.1:10100/inference/v1`), and embeddings/reranking run locally via ONNX Runtime on your CPU or GPU.
 
 ---
 
 ## 2. Data Stored Locally on Your Device
 
 All data created or processed by Nullis remains exclusively on your computer:
-- **Document Indexes & Vector Stores (`store.db`):** Stored locally in your workspace index directory (`%LOCALAPPDATA%\Nullis\index` when installed as a Microsoft Store MSIX package).
-- **Chat Threads, Memory & Audit Logs (`chats.db`, `memory.db`, `audit.db`):** Stored locally in the same workspace index/logs directories (`%LOCALAPPDATA%\Nullis` for packaged Store installs).
-- **Application Settings (`config.json`):** Stored locally in `%APPDATA%\Nullis\config.json` (or `%LOCALAPPDATA%\Nullis`).
+- **Document Indexes & Vector Stores (`store.db`):** Stored locally in your workspace index directory (`%LOCALAPPDATA%\Nullis\index` for packaged Windows Store installs, `./index` for source installs, or `$XDG_DATA_HOME/nullis/index` / `~/.local/share/nullis/index` on Linux).
+- **Chat Threads, Memory & Audit Logs (`chats.db`, `memory.db`, `audit.db`):** Stored locally in the same workspace index/logs directories.
+- **Application Settings (`config.json`):** Stored locally in `%APPDATA%\Nullis\config.json` (Windows) or `~/.config/nullis/config.json` (Linux, written with owner-only `0600` permissions).
 
 Nullis does not include crash-reporting SDKs, advertising IDs, analytics trackers, or background telemetry services.
 
@@ -40,8 +40,8 @@ Any requests sent to those optional external services are governed by those serv
 ## 4. Data Control & Deletion
 
 You retain full control over all data stored by Nullis. To permanently delete all indexed documents, embeddings, chat threads, memories, logs, and settings, uninstall the application and delete:
-- `%LOCALAPPDATA%\Nullis`
-- `%APPDATA%\Nullis`
+- **Windows:** `%LOCALAPPDATA%\Nullis` and `%APPDATA%\Nullis` (plus local repo `index/`, `data/`, `logs/`, `models/` folders if running from source)
+- **Linux (Ubuntu):** `~/.config/nullis` and `~/.local/share/nullis` (plus local repo `index/`, `data/`, `logs/`, `models/` folders if running from source)
 
 ---
 

@@ -47,6 +47,7 @@ class HybridStore:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
+            self.conn.execute("PRAGMA busy_timeout=5000")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
         except Exception:
@@ -824,10 +825,13 @@ class HybridStore:
             )
 
         if kept_emb.size > 0:
-            tmp_emb = self.emb_path.with_suffix(".tmp.npy")
-            with open(tmp_emb, "wb") as fh:
-                np.save(fh, kept_emb)
-            os.replace(tmp_emb, self.emb_path)
+            tmp_emb = self.emb_path.with_name(f".{self.emb_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with open(tmp_emb, "wb") as fh:
+                    np.save(fh, kept_emb)
+                os.replace(tmp_emb, self.emb_path)
+            finally:
+                tmp_emb.unlink(missing_ok=True)
         elif self.emb_path.exists():
             self.emb_path.unlink()
 
@@ -1030,6 +1034,11 @@ class HybridStore:
                 "SELECT COALESCE(MAX(row_idx), -1) AS m FROM chunks"
             ).fetchone()
             base_idx = int(row["m"]) + 1
+            if existing_emb.size > 0 and existing_emb.shape[0] != base_idx:
+                if existing_emb.shape[0] > base_idx:
+                    existing_emb = existing_emb[:base_idx]
+                else:
+                    base_idx = int(existing_emb.shape[0])
 
             self._insert_doc_chunks_and_meta(
                 base_idx=base_idx,
@@ -1179,20 +1188,23 @@ class HybridStore:
 
         if self._fts5_enabled:
             self._ensure_fts_synced()
-            terms = list(dict.fromkeys(_TOKEN_RE.findall(query.lower()) + tokenize(query)))
+            terms = list(dict.fromkeys(_TOKEN_RE.findall(query.lower()) + tokenize(query)))[:48]
             if not terms:
                 return []
             match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
-            rows = self.conn.execute(
-                """
-                SELECT rowid AS row_idx, bm25(chunks_fts) AS rank_score
-                FROM chunks_fts
-                WHERE chunks_fts MATCH ?
-                ORDER BY rank_score ASC
-                LIMIT ?
-                """,
-                (match_expr, int(top_k)),
-            ).fetchall()
+            try:
+                rows = self.conn.execute(
+                    """
+                    SELECT rowid AS row_idx, bm25(chunks_fts) AS rank_score
+                    FROM chunks_fts
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """,
+                    (match_expr, int(top_k)),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
             results: list[dict[str, Any]] = []
             for rank, row in enumerate(rows, start=1):
                 chunk = self._get_chunk_by_row(int(row["row_idx"]))
@@ -1358,13 +1370,23 @@ class HybridStore:
         max_results: int = 5,
         doc_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Case-insensitive regex/substring search across raw chunk text."""
-        if not pattern.strip():
+        """Case-insensitive regex/substring search across raw chunk text (ReDoS-guarded)."""
+        cleaned = (pattern or "").strip()
+        if not cleaned:
             return []
-        try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-        except re.error:
-            compiled = re.compile(re.escape(pattern), re.IGNORECASE)
+        # Reject overly long patterns or nested quantifiers / backreferences prone to catastrophic backtracking
+        unsafe_regex = (
+            len(cleaned) > 200
+            or bool(re.search(r"\([^)]*[+*][^)]*\)\s*[+*{]", cleaned))
+            or bool(re.search(r"\\[1-9]", cleaned))
+        )
+        if unsafe_regex:
+            compiled = re.compile(re.escape(cleaned[:200]), re.IGNORECASE)
+        else:
+            try:
+                compiled = re.compile(cleaned, re.IGNORECASE)
+            except re.error:
+                compiled = re.compile(re.escape(cleaned), re.IGNORECASE)
 
         if doc_ids is not None:
             wanted = {str(d).strip() for d in doc_ids if str(d).strip()}

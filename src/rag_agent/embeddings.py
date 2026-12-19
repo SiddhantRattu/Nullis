@@ -216,16 +216,39 @@ class OnnxEmbedder:
             onnx_file = str(self.spec["onnx_file"])
             max_len = int(self.spec.get("max_length") or 512)
 
-            tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
-            model_path = hf_hub_download(repo_id=repo_id, filename=onnx_file)
+            def _download_or_cached(filename: str) -> str:
+                try:
+                    return hf_hub_download(repo_id=repo_id, filename=filename)
+                except Exception as net_exc:
+                    try:
+                        return hf_hub_download(
+                            repo_id=repo_id,
+                            filename=filename,
+                            local_files_only=True,
+                        )
+                    except Exception:
+                        raise RuntimeError(
+                            f"Failed to load ONNX embedding file '{filename}' from '{repo_id}'. "
+                            "Connect to the internet once to cache the embedding model or switch to Ollama embeddings in Settings."
+                        ) from net_exc
+
+            tok_path = _download_or_cached("tokenizer.json")
+            model_path = _download_or_cached(onnx_file)
 
             data_candidate = f"{onnx_file}_data"
             try:
                 repo_files = HfApi().list_repo_files(repo_id)
                 if data_candidate in repo_files:
-                    hf_hub_download(repo_id=repo_id, filename=data_candidate)
+                    _download_or_cached(data_candidate)
             except Exception:
-                pass
+                try:
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename=data_candidate,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    pass
 
             tokenizer = Tokenizer.from_file(str(Path(tok_path)))
             tokenizer.enable_truncation(max_length=max_len)

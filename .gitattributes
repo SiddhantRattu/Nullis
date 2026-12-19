@@ -1,2 +1,17 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep Linux shell scripts LF even when committed from Windows
+*.sh text eol=lf
+
+# Keep Windows scripts CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.pdf binary
+*.sqlite binary
+*.db binary

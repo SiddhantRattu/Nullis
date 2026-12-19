@@ -68,9 +68,27 @@ export function isViewVisible(view) {
   return true;
 }
 
+export function isViewInSidebar(view) {
+  if (!isViewVisible(view)) return false;
+  if (view.hideInGeneralSidebar && appState.uiMode !== "developer") return false;
+  if (view.showWhenGeo && appState.uiMode !== "developer" && !appState.enableNullisGeo) return false;
+  return true;
+}
+
 export function navigate(viewId) {
   const view = _views.find((v) => v.id === viewId);
   if (!view) return;
+  const prevId = appState.activeView;
+  if (prevId && prevId !== viewId) {
+    const prevView = _views.find((v) => v.id === prevId);
+    if (prevView && typeof prevView.onDeactivate === "function") {
+      try {
+        prevView.onDeactivate();
+      } catch (err) {
+        console.error(`[registry] onDeactivate error on ${prevId}:`, err);
+      }
+    }
+  }
   appState.activeView = viewId;
 
   document.querySelectorAll(".nav-btn").forEach((btn) => {

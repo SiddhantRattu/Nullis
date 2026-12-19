@@ -135,6 +135,32 @@ def _load_safetensors_numpy(path: Path) -> dict[str, np.ndarray]:
     return tensors
 
 
+def _hf_download_offline_safe(repo_id: str, filename: str) -> str:
+    """Download from HF Hub, falling back seamlessly to local cache when offline."""
+    try:
+        return hf_hub_download(repo_id=repo_id, filename=filename)
+    except Exception:
+        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+
+
+def _list_local_snapshot_files(cached_file_path: Path, filename: str) -> list[str]:
+    """Derive relative repo file paths from a cached HF snapshot directory when offline."""
+    rel_parts = len([p for p in filename.replace("\\", "/").split("/") if p])
+    snap_root = cached_file_path
+    for _ in range(rel_parts):
+        snap_root = snap_root.parent
+    if not snap_root.is_dir():
+        return []
+    out: list[str] = []
+    for p in snap_root.rglob("*"):
+        if p.is_file():
+            try:
+                out.append(p.relative_to(snap_root).as_posix())
+            except ValueError:
+                pass
+    return out
+
+
 def _load_st_cross_encoder_head(
     repo_id: str,
     repo_files: list[str],
@@ -142,7 +168,7 @@ def _load_st_cross_encoder_head(
     """Load SentenceTransformers modular CrossEncoder head (Pooling/Dense/LayerNorm)."""
     if "modules.json" not in repo_files:
         return None
-    modules_path = Path(hf_hub_download(repo_id=repo_id, filename="modules.json"))
+    modules_path = Path(_hf_download_offline_safe(repo_id, "modules.json"))
     modules = json.loads(modules_path.read_text(encoding="utf-8"))
     if not isinstance(modules, list):
         return None
@@ -162,7 +188,7 @@ def _load_st_cross_encoder_head(
             cfg_name = _rel("config.json")
             mode = "cls"
             if cfg_name in repo_files:
-                cfg_p = Path(hf_hub_download(repo_id=repo_id, filename=cfg_name))
+                cfg_p = Path(_hf_download_offline_safe(repo_id, cfg_name))
                 cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
                 mode = str(cfg.get("pooling_mode") or "cls").strip().lower()
             head_layers.append({"kind": "pooling", "mode": mode})
@@ -173,7 +199,7 @@ def _load_st_cross_encoder_head(
                 return None
             act = "identity"
             if cfg_name in repo_files:
-                cfg_p = Path(hf_hub_download(repo_id=repo_id, filename=cfg_name))
+                cfg_p = Path(_hf_download_offline_safe(repo_id, cfg_name))
                 cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
                 act_raw = str(cfg.get("activation_function") or "").lower()
                 if "gelu" in act_raw:
@@ -182,7 +208,7 @@ def _load_st_cross_encoder_head(
                     act = "tanh"
                 elif "relu" in act_raw:
                     act = "relu"
-            wt_p = Path(hf_hub_download(repo_id=repo_id, filename=wt_name))
+            wt_p = Path(_hf_download_offline_safe(repo_id, wt_name))
             tensors = _load_safetensors_numpy(wt_p)
             weight = tensors.get("linear.weight")
             if weight is None or weight.ndim != 2:
@@ -201,7 +227,7 @@ def _load_st_cross_encoder_head(
             wt_name = _rel("model.safetensors")
             if wt_name not in repo_files:
                 return None
-            wt_p = Path(hf_hub_download(repo_id=repo_id, filename=wt_name))
+            wt_p = Path(_hf_download_offline_safe(repo_id, wt_name))
             tensors = _load_safetensors_numpy(wt_p)
             head_layers.append(
                 {
@@ -310,17 +336,23 @@ class HfReranker:
             self._repo_id = repo_id
             self._onnx_file = onnx_file
 
-            tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json")
-            model_path = hf_hub_download(repo_id=repo_id, filename=onnx_file)
+            tok_path = _hf_download_offline_safe(repo_id, "tokenizer.json")
+            model_path = _hf_download_offline_safe(repo_id, onnx_file)
 
             repo_files: list[str] = []
             try:
                 repo_files = HfApi().list_repo_files(repo_id)
                 data_candidate = f"{onnx_file}_data"
                 if data_candidate in repo_files:
-                    hf_hub_download(repo_id=repo_id, filename=data_candidate)
+                    _hf_download_offline_safe(repo_id, data_candidate)
             except Exception:
-                pass
+                repo_files = _list_local_snapshot_files(Path(model_path), onnx_file)
+                data_candidate = f"{onnx_file}_data"
+                if data_candidate in repo_files:
+                    try:
+                        _hf_download_offline_safe(repo_id, data_candidate)
+                    except Exception:
+                        pass
 
             tokenizer = Tokenizer.from_file(str(Path(tok_path)))
             max_len = _resolve_reranker_max_length(self.config.reranker_model)

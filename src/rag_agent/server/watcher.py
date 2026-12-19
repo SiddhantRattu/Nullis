@@ -69,6 +69,8 @@ class FolderWatcherManager:
         self._timers: dict[str, threading.Timer] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self._last_sync: dict[str, dict[str, Any]] = {}
+        self._watch_errors: list[str] = []
+        self._generation = 0
         self._active = False
 
     def _compute_watched_hashes(self, watched: dict[str, list[str]]) -> dict[str, dict[str, str]]:
@@ -93,20 +95,35 @@ class FolderWatcherManager:
         seeded = self._compute_watched_hashes(normalized)
         with self._lock:
             self._stop_unlocked()
+            self._generation += 1
             self._watched = normalized
             self._file_hashes = seeded
             self._pending_hashes = {}
+            self._watch_errors = []
             has_targets = any(self._watched.values())
             if not has_targets:
                 self._active = False
                 return
 
             observer = Observer()
+            scheduled_any = False
             for ws, folders in self._watched.items():
                 handler = _WorkspaceEventHandler(ws, self._schedule_sync)
                 for folder in folders:
-                    observer.schedule(handler, folder, recursive=True)
-            observer.start()
+                    try:
+                        observer.schedule(handler, folder, recursive=True)
+                        scheduled_any = True
+                    except OSError as exc:
+                        self._watch_errors.append(f"{folder}: {exc}")
+            if not scheduled_any:
+                self._active = False
+                return
+            try:
+                observer.start()
+            except OSError as exc:
+                self._watch_errors.append(f"observer.start: {exc}")
+                self._active = False
+                return
             self._observer = observer
             self._active = True
 
@@ -114,6 +131,7 @@ class FolderWatcherManager:
         self.start(watched_folders)
 
     def _stop_unlocked(self) -> None:
+        self._generation += 1
         for timer in self._timers.values():
             timer.cancel()
         self._timers.clear()
@@ -176,15 +194,18 @@ class FolderWatcherManager:
             prev = self._timers.pop(workspace, None)
             if prev is not None:
                 prev.cancel()
+            gen = self._generation
             timer = threading.Timer(
-                self.debounce_seconds, self._run_sync, args=(workspace,)
+                self.debounce_seconds, self._run_sync, args=(workspace, gen)
             )
             timer.daemon = True
             self._timers[workspace] = timer
             timer.start()
 
-    def _run_sync(self, workspace: str) -> None:
+    def _run_sync(self, workspace: str, generation: int | None = None) -> None:
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             self._timers.pop(workspace, None)
             pending_batch = self._pending_hashes.pop(workspace, {})
             folders = [Path(f) for f in self._watched.get(workspace, [])]
@@ -193,25 +214,27 @@ class FolderWatcherManager:
         try:
             summary = self.sync_callback(workspace, folders)
             with self._lock:
-                if not summary.get("vault_locked"):
-                    ws_hashes = self._file_hashes.setdefault(workspace, {})
-                    for key, sha in pending_batch.items():
-                        if sha is None:
-                            ws_hashes.pop(key, None)
-                        else:
-                            ws_hashes[key] = sha
-                self._last_sync[workspace] = {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "ok": True,
-                    **summary,
-                }
+                if generation is None or generation == self._generation:
+                    if not summary.get("vault_locked"):
+                        ws_hashes = self._file_hashes.setdefault(workspace, {})
+                        for key, sha in pending_batch.items():
+                            if sha is None:
+                                ws_hashes.pop(key, None)
+                            else:
+                                ws_hashes[key] = sha
+                    self._last_sync[workspace] = {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "ok": True,
+                        **summary,
+                    }
         except Exception as exc:
             with self._lock:
-                self._last_sync[workspace] = {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "ok": False,
-                    "error": str(exc),
-                }
+                if generation is None or generation == self._generation:
+                    self._last_sync[workspace] = {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "ok": False,
+                        "error": str(exc),
+                    }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -222,4 +245,5 @@ class FolderWatcherManager:
                 "last_sync": dict(self._last_sync),
                 "skipped_events": self._skipped_events,
                 "tracked_files": {ws: len(h) for ws, h in self._file_hashes.items()},
+                "watch_errors": list(self._watch_errors),
             }

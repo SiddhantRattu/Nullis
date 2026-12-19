@@ -1,6 +1,6 @@
-# Architecture Overview — Nullis (`v0.2.5`)
+# Architecture Overview — Nullis (`v0.2.6`)
 
-**Nullis (`v0.2.5`)** separates document ingestion, quantized two-stage hybrid retrieval, structured spreadsheet SQL analytics, direct multimodal chat attachments, cryptographic provenance, local MCP interoperability, provider abstraction, HTTP streaming, and the desktop shell into clean layers so models, embeddings, vector storage, or frontends can swap independently.
+**Nullis (`v0.2.6`)** separates document ingestion, quantized two-stage hybrid retrieval, structured spreadsheet SQL analytics, direct multimodal chat attachments, cryptographic provenance, local MCP interoperability, provider abstraction (Built-in Hugging Face GGUF `llama-server`, Ollama, Magnitude, OpenAI-Compat), HTTP streaming, and the Windows/Linux desktop shell into clean layers so models, embeddings, vector storage, or frontends can swap independently.
 
 ## Data & Request Flow
 
@@ -15,10 +15,10 @@ flowchart LR
     Store -->|"Quantized Cascade + FTS5 RRF"| Rerank["Pure-ONNX Cross-Encoder (ettin-reranker-32m-v1 / bge-reranker-v2-m3)"]
     Rerank --> Agent["RagAgent (8-Tool Loop or Direct RAG)"]
     Agent -->|"query_table (SELECT/WITH/DESCRIBE)"| Duck
-    Agent --> Providers["Local Engines: Built-in HF llama-server + Ollama + OpenAI-Compat / Apex Geo"]
+    Agent --> Providers["Local Engines: Built-in HF llama-server + Ollama + Magnitude + OpenAI-Compat"]
     Providers --> Verify["CiteFix + Conformal Trust Score + PDF BBox Inspector + Art. 50 Ed25519 Provenance"]
-    Verify --> API["FastAPI SSE Server (127.0.0.1:8420)"]
-    API --> Shell["PyWebView Desktop Window + pystray Tray + Read-Only MCP"]
+    Verify --> API["FastAPI SSE Server (127.0.0.1:8420 · Origin Guard + Optional RAG_API_TOKEN)"]
+    API --> Shell["Windows PyWebView + Tray / Ubuntu Browser or GTK3-WebKit2 + Read-Only MCP"]
 ```
 
 ## Key Design Decisions
@@ -43,6 +43,6 @@ flowchart LR
 ## Open-Source Distribution & Packaging Architecture (Apache-2.0)
 
 * **100% Open-Source (`Apache-2.0`):** The complete Hybrid RAG engine, built-in Hugging Face GGUF hub, managed `llama-server`, DuckDB SQL tool, `sqlite-vec` + `FTS5` store, CPU ONNX stack, direct chat attachments, unlimited Extract to Table, toggleable **Nullis Geo** section, EU AI Act Art. 50 provenance, hardened local MCP server, templates (`general`, `engineering`), and SHA-256 hash-chained `audit.db` ship freely under Apache-2.0 with zero paid runtime APIs.
-* **Native Windows Installers & Sidecar Shell:**
-  * [`packaging/windows/nullis.spec`](../packaging/windows/nullis.spec) (bundling `duckdb`, `sqlite_vec`, `onnxruntime`, `tokenizers`, `rapidocr_onnxruntime`, `pydantic_monty`, and `eval/results_performance.json`, while explicitly excluding `torch` and `nullis_pro`) and [`packaging/windows/nullis.iss`](../packaging/windows/nullis.iss) build standalone Windows installers with optional Explorer `"Add to Nullis"` context menu and login autostart.
-  * [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) and [`scripts/build_msix.ps1`](../scripts/build_msix.ps1) produce Microsoft Store Policy 10.2.3–compliant MSIX packages with optional bundled Vulkan `llama-server`, while [`packaging/tauri/`](../packaging/tauri/README.md) wraps `http://127.0.0.1:8420` as a Tauri v2 sidecar binary ready for Azure Artifact Signing in [`.github/workflows/release.yml`](../.github/workflows/release.yml). See [Signing & Release Guide](SIGNING_AND_RELEASE.md).
+* **Windows & Linux (Ubuntu) Distribution & Packaging:**
+  * **Windows:** [`packaging/windows/nullis.spec`](../packaging/windows/nullis.spec) (bundling `duckdb`, `sqlite_vec`, `onnxruntime`, `tokenizers`, `rapidocr_onnxruntime`, `pydantic_monty`, and `eval/results_performance.json`, while explicitly excluding `torch` and `nullis_pro`) and [`packaging/windows/nullis.iss`](../packaging/windows/nullis.iss) build standalone Windows installers with optional Explorer `"Add to Nullis"` context menu and login autostart. [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) and [`scripts/build_msix.ps1`](../scripts/build_msix.ps1) produce Microsoft Store Policy 10.2.3–compliant MSIX packages with optional bundled Vulkan `llama-server`, while [`packaging/tauri/`](../packaging/tauri/README.md) wraps `http://127.0.0.1:8420` as a Tauri v2 sidecar binary ready for Azure Artifact Signing in [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+  * **Linux (Ubuntu / Debian):** [`scripts/install_linux.sh`](../scripts/install_linux.sh) and [`launch_linux.sh`](../launch_linux.sh) provide one-command Ubuntu setup (OpenCV/RapidOCR libs, optional GTK3/WebKit2GTK native window, XDG `.desktop` launcher) and single-instance launching, while [`.github/workflows/release.yml`](../.github/workflows/release.yml) publishes `nullis-<ver>-linux-ubuntu.tar.gz`, Python wheel (`.whl`), and `SHA256SUMS-linux.txt` alongside Windows installers. See [Signing & Release Guide](SIGNING_AND_RELEASE.md).

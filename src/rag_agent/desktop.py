@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
 import logging
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -13,6 +12,13 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+else:
+    ctypes = None  # type: ignore[assignment]
+    wintypes = None  # type: ignore[assignment]
 
 import httpx
 import uvicorn
@@ -60,7 +66,11 @@ def resolve_app_icon_path() -> Path | None:
             return cand
 
     try:
-        fallback = Path(tempfile.gettempdir()) / "nullis_app.ico"
+        from rag_agent.config import default_data_root
+
+        icon_dir = default_data_root() / "cache"
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        fallback = icon_dir / "nullis_app.ico"
         img = create_tray_image(256)
         img.save(
             str(fallback),
@@ -151,7 +161,7 @@ class _BackgroundServer:
     def wait_ready(self, timeout: float = 25.0) -> bool:
         deadline = time.monotonic() + timeout
         url = f"http://{self.host}:{self.port}/api/health"
-        with httpx.Client(timeout=1.5) as client:
+        with httpx.Client(timeout=1.5, trust_env=False) as client:
             while time.monotonic() < deadline:
                 if not self._thread.is_alive():
                     return False
@@ -175,7 +185,8 @@ def _resolve_webview_storage_dir() -> Path:
         base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         target = (Path(base) / "Nullis" / "webview2").resolve()
     else:
-        target = (Path.home() / ".cache" / "nullis" / "webview2").resolve()
+        xdg_cache = Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        target = (xdg_cache / "nullis" / "webview2").resolve()
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -255,9 +266,18 @@ class _SingleInstanceGuard:
 
         try:
             import fcntl
+            from rag_agent.config import default_data_root
 
-            lock_path = Path(tempfile.gettempdir()) / f"nullis_desktop_{self.port}.lock"
-            fh = open(lock_path, "a+", encoding="utf-8")
+            xdg_runtime = (os.getenv("XDG_RUNTIME_DIR") or "").strip()
+            lock_dir = (Path(xdg_runtime) / "nullis") if xdg_runtime else (default_data_root() / "run")
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(lock_dir, 0o700)
+            except OSError:
+                pass
+            lock_path = lock_dir / f"nullis_desktop_{self.port}.lock"
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            fh = os.fdopen(fd, "a+", encoding="utf-8")
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (BlockingIOError, OSError):
@@ -319,7 +339,7 @@ def _focus_existing_window(window_title: str = "Nullis") -> bool:
 
 def _server_already_healthy(host: str, port: int) -> bool:
     try:
-        with httpx.Client(timeout=1.0) as client:
+        with httpx.Client(timeout=1.0, trust_env=False) as client:
             r = client.get(f"http://{host}:{port}/api/health")
             return r.status_code == 200
     except Exception:
@@ -337,6 +357,15 @@ def run_desktop_app(
     """Launch the FastAPI backend, system tray icon, and native desktop window."""
     ensure_windowless_stdio()
     _apply_windows_app_id()
+    try:
+        from rag_agent.config import default_data_root, is_packaged_app
+
+        if is_packaged_app():
+            writable_root = default_data_root()
+            writable_root.mkdir(parents=True, exist_ok=True)
+            os.chdir(writable_root)
+    except OSError:
+        pass
 
     instance_guard = _SingleInstanceGuard(port)
     if not instance_guard.acquire():
@@ -356,10 +385,25 @@ def run_desktop_app(
             if not owned_server.wait_ready(timeout=25.0):
                 raise RuntimeError(f"Local API server failed to start on {url}")
 
-        import pystray
-
         quitting = threading.Event()
         window_ref: dict[str, Any] = {"window": None}
+
+        def _handle_term_signal(_signum: int, _frame: Any) -> None:
+            quitting.set()
+            win = window_ref["window"]
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+        for _sig_name in ("SIGTERM", "SIGINT"):
+            _sig = getattr(signal, _sig_name, None)
+            if _sig is not None:
+                try:
+                    signal.signal(_sig, _handle_term_signal)
+                except (OSError, ValueError):
+                    pass
 
         def _open_ui(_icon: Any = None, _item: Any = None) -> None:
             win = window_ref["window"]
@@ -378,7 +422,7 @@ def run_desktop_app(
         def _sync_watched(_icon: Any = None, _item: Any = None) -> None:
             def _worker() -> None:
                 try:
-                    with httpx.Client(timeout=120.0) as client:
+                    with httpx.Client(timeout=120.0, trust_env=False) as client:
                         h = client.get(f"{url}/api/health").json()
                         ws = h.get("active_workspace", "default")
                         client.post(f"{url}/api/workspaces/{ws}/sync", json={})
@@ -397,19 +441,21 @@ def run_desktop_app(
                     pass
             icon.stop()
 
-        tray = pystray.Icon(
-            "Nullis",
-            create_tray_image(),
-            "Nullis",
-            menu=pystray.Menu(
-                pystray.MenuItem("Open Nullis", _open_ui, default=True),
-                pystray.MenuItem("Sync Watched Folders", _sync_watched),
-                pystray.MenuItem("Open in Browser", _open_browser),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Quit", _quit),
-            ),
-        )
         try:
+            import pystray
+
+            tray = pystray.Icon(
+                "Nullis",
+                create_tray_image(),
+                "Nullis",
+                menu=pystray.Menu(
+                    pystray.MenuItem("Open Nullis", _open_ui, default=True),
+                    pystray.MenuItem("Sync Watched Folders", _sync_watched),
+                    pystray.MenuItem("Open in Browser", _open_browser),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Quit", _quit),
+                ),
+            )
             tray.run_detached()
         except Exception:
             tray = None
@@ -458,7 +504,7 @@ def run_desktop_app(
                     webview.start(
                         private_mode=False,
                         storage_path=str(webview_data_dir),
-                        icon=str(app_icon) if app_icon else None,
+                        icon=str(app_icon) if (app_icon and sys.platform == "win32") else None,
                     )
                 except Exception:
                     window_ref["window"] = None

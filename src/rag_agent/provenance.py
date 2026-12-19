@@ -62,11 +62,20 @@ def load_or_create_provenance_keypair(
             format=PrivateFormat.Raw,
             encryption_algorithm=NoEncryption(),
         )
-        key_path.write_bytes(raw_priv)
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
+        if os.name == "nt":
+            key_path.write_bytes(raw_priv)
+        else:
+            try:
+                os.chmod(base_dir, 0o700)
+            except OSError:
+                pass
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_priv)
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
 
     pub_raw = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw)
     return priv, base64.urlsafe_b64encode(pub_raw).decode("ascii").rstrip("=")

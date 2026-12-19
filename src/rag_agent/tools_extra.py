@@ -193,6 +193,43 @@ FORBIDDEN_ATTRS = {
     "popen",
     "Popen",
     "_sys",
+    # Module/reflection escape primitives
+    "sys",
+    "modules",
+    "builtins",
+    "operator",
+    "attrgetter",
+    "itemgetter",
+    "methodcaller",
+    "types",
+    "codecs",
+    "os",
+    "posix",
+    "nt",
+    "subprocess",
+    "importlib",
+    "inspect",
+    "ctypes",
+    "signal",
+    "resource",
+    "io",
+    "pathlib",
+    "shutil",
+    "socket",
+    "urllib",
+    "http",
+    "eval",
+    "exec",
+    "compile",
+    "open",
+    "input",
+    "breakpoint",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
 }
 
 
@@ -215,14 +252,24 @@ def validate_python_ast(code: str) -> str:
                 raise ValueError(f"Import from '{node.module}' is not allowed in sandbox.")
             for alias in node.names:
                 attr_name = unicodedata.normalize("NFKC", alias.name)
-                if attr_name == "*" or attr_name.startswith("_"):
+                if (
+                    attr_name == "*"
+                    or attr_name.startswith("_")
+                    or attr_name in FORBIDDEN_ATTRS
+                    or attr_name in FORBIDDEN_CALLS
+                ):
                     raise ValueError(f"Import of '{alias.name}' from '{mod}' is blocked.")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
                 raise ValueError(f"Call to '{node.func.id}()' is not allowed in sandbox.")
+            if (
+                isinstance(node.func, ast.Attribute)
+                and unicodedata.normalize("NFKC", node.func.attr) in FORBIDDEN_CALLS
+            ):
+                raise ValueError(f"Call to '.{node.func.attr}()' is not allowed in sandbox.")
         elif isinstance(node, ast.Attribute):
             attr_norm = unicodedata.normalize("NFKC", node.attr)
-            if attr_norm.startswith("__") or attr_norm in FORBIDDEN_ATTRS:
+            if attr_norm.startswith("_") or attr_norm in FORBIDDEN_ATTRS:
                 raise ValueError(f"Access to attribute '{node.attr}' is blocked.")
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
             raise ValueError(f"Statement '{type(node).__name__}' is not allowed in sandbox.")
@@ -346,16 +393,89 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
 
     wrapper = textwrap.dedent(
         """
-        import math, statistics, json, csv, re, datetime, decimal, fractions, itertools, collections, types
+        import math as _raw_math, statistics as _raw_statistics, json as _raw_json
+        import csv as _raw_csv, re as _raw_re, datetime as _raw_datetime
+        import decimal as _raw_decimal, fractions as _raw_fractions
+        import itertools as _raw_itertools, collections as _raw_collections
+        import types as _types
+
+        def _facade(_mod, _names):
+            return _types.SimpleNamespace(
+                **{k: getattr(_mod, k) for k in _names if hasattr(_mod, k)}
+            )
+
+        math = _types.SimpleNamespace(
+            **{
+                k: v
+                for k, v in vars(_raw_math).items()
+                if not k.startswith("_") and not isinstance(v, _types.ModuleType)
+            }
+        )
+        statistics = _facade(
+            _raw_statistics,
+            (
+                "mean", "fmean", "geometric_mean", "harmonic_mean", "median",
+                "median_low", "median_high", "median_grouped", "mode", "multimode",
+                "pstdev", "pvariance", "stdev", "variance", "quantiles",
+                "covariance", "correlation", "linear_regression", "NormalDist",
+                "StatisticsError",
+            ),
+        )
+        json = _facade(_raw_json, ("loads", "dumps", "JSONDecodeError"))
+        csv = _facade(
+            _raw_csv,
+            (
+                "reader", "writer", "DictReader", "DictWriter", "Sniffer",
+                "QUOTE_ALL", "QUOTE_MINIMAL", "QUOTE_NONNUMERIC", "QUOTE_NONE", "Error",
+            ),
+        )
+        re = _facade(
+            _raw_re,
+            (
+                "compile", "match", "search", "fullmatch", "findall", "finditer",
+                "sub", "subn", "split", "escape",
+                "IGNORECASE", "MULTILINE", "DOTALL", "VERBOSE", "ASCII",
+                "I", "M", "S", "X", "A", "error",
+            ),
+        )
+        datetime = _facade(
+            _raw_datetime,
+            ("date", "time", "datetime", "timedelta", "timezone", "MINYEAR", "MAXYEAR"),
+        )
+        decimal = _facade(
+            _raw_decimal,
+            (
+                "Decimal", "Context", "localcontext", "getcontext",
+                "ROUND_HALF_UP", "ROUND_HALF_EVEN", "ROUND_DOWN", "ROUND_UP",
+                "ROUND_CEILING", "ROUND_FLOOR", "InvalidOperation", "DivisionByZero",
+            ),
+        )
+        fractions = _facade(_raw_fractions, ("Fraction",))
+        itertools = _facade(
+            _raw_itertools,
+            (
+                "accumulate", "chain", "combinations", "combinations_with_replacement",
+                "compress", "count", "cycle", "dropwhile", "filterfalse", "groupby",
+                "islice", "pairwise", "permutations", "product", "repeat", "starmap",
+                "takewhile", "tee", "zip_longest",
+            ),
+        )
+        collections = _facade(
+            _raw_collections,
+            ("Counter", "defaultdict", "deque", "namedtuple", "OrderedDict", "ChainMap"),
+        )
+        del _raw_math, _raw_statistics, _raw_json, _raw_csv, _raw_re
+        del _raw_datetime, _raw_decimal, _raw_fractions, _raw_itertools, _raw_collections
+
         try:
             import numpy as _real_np
-            _safe_linalg = types.SimpleNamespace(
+            _safe_linalg = _types.SimpleNamespace(
                 norm=_real_np.linalg.norm,
                 solve=_real_np.linalg.solve,
                 det=_real_np.linalg.det,
                 inv=_real_np.linalg.inv,
             )
-            np = types.SimpleNamespace(
+            np = _types.SimpleNamespace(
                 array=_real_np.array, asarray=_real_np.asarray, arange=_real_np.arange,
                 linspace=_real_np.linspace, zeros=_real_np.zeros, ones=_real_np.ones,
                 mean=_real_np.mean, median=_real_np.median, std=_real_np.std, var=_real_np.var,
@@ -374,25 +494,45 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
         except Exception:
             np = None
 
-        ALLOWED = {
-            "math", "statistics", "json", "csv", "re", "datetime",
-            "decimal", "fractions", "itertools", "collections", "numpy",
+        try:
+            import resource as _resource
+            for _rname, _rval in (
+                ("RLIMIT_AS", 1024 * 1024 * 1024),
+                ("RLIMIT_FSIZE", 0),
+                ("RLIMIT_CORE", 0),
+                ("RLIMIT_CPU", max(2, int(SANDBOX_TIMEOUT_S) + 2)),
+            ):
+                _rconst = getattr(_resource, _rname, None)
+                if _rconst is not None:
+                    try:
+                        _soft, _hard = _resource.getrlimit(_rconst)
+                        _cap = _rval if _hard < 0 else min(_rval, _hard)
+                        _resource.setrlimit(_rconst, (_cap, _cap))
+                    except Exception:
+                        pass
+            del _resource
+        except Exception:
+            pass
+
+        del _types, _facade
+
+        SAFE_MODULES = {
+            "math": math, "statistics": statistics, "json": json,
+            "csv": csv, "re": re, "datetime": datetime,
+            "decimal": decimal, "fractions": fractions,
+            "itertools": itertools, "collections": collections,
+            "numpy": np,
         }
-        _real_import = __import__
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if level != 0 or "." in name or name not in ALLOWED:
+            if level != 0 or "." in name or name not in SAFE_MODULES:
                 raise ImportError(f"Import of '{name}' is not allowed in sandbox.")
+            mod = SAFE_MODULES[name]
+            if mod is None:
+                raise ImportError(f"{name} is unavailable in sandbox.")
             for attr in (fromlist or ()):
-                if attr == "*" or str(attr).startswith("_"):
+                if attr == "*" or str(attr).startswith("_") or not hasattr(mod, attr):
                     raise ImportError(f"Import of '{attr}' from '{name}' is blocked.")
-            if name == "numpy":
-                if np is None:
-                    raise ImportError("numpy is unavailable in sandbox.")
-                for attr in (fromlist or ()):
-                    if not hasattr(np, attr):
-                        raise ImportError(f"cannot import name '{attr}' from 'numpy'")
-                return np
-            return _real_import(name, globals, locals, fromlist, level)
+            return mod
 
         SAFE_BUILTINS = {
             "__import__": _safe_import,
@@ -414,7 +554,7 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
         exec(compile(USER_CODE, "<sandbox>", "exec"), ns, ns)
         """
     )
-    script = f"USER_CODE = {code!r}\n" + wrapper
+    script = f"USER_CODE = {code!r}\nSANDBOX_TIMEOUT_S = {float(timeout_s)!r}\n" + wrapper
 
     allowed_env_keys = (
         ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "PATH")
@@ -423,6 +563,10 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
     )
     safe_env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
     safe_env["PYTHONUTF8"] = "1"
+    safe_env["OPENBLAS_NUM_THREADS"] = "1"
+    safe_env["OMP_NUM_THREADS"] = "1"
+    safe_env["MKL_NUM_THREADS"] = "1"
+    safe_env["NUMEXPR_NUM_THREADS"] = "1"
 
     sub_kwargs: dict[str, Any] = {"env": safe_env}
     if os.name == "nt":
@@ -437,7 +581,19 @@ def run_sandboxed_python(code: str, timeout_s: float = 4.0) -> dict[str, Any]:
         )
 
     if getattr(sys, "frozen", False):
-        py_exe = shutil.which("python") or shutil.which("python3")
+        py_exe = None
+        for cand_name in ("python", "python3"):
+            for entry in os.environ.get("PATH", "").split(os.pathsep):
+                if not entry:
+                    continue
+                if os.name == "nt" and "windowsapps" in entry.lower():
+                    continue
+                found = shutil.which(cand_name, path=entry)
+                if found:
+                    py_exe = found
+                    break
+            if py_exe:
+                break
         if not py_exe:
             return {
                 "ok": False,

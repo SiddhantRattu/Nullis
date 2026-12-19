@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
 
-from rag_agent.config import is_packaged_windows_app
+from rag_agent.config import is_packaged_app, is_packaged_windows_app
 from rag_agent.desktop import ensure_windowless_stdio, run_desktop_app
 
 
 def _launch_desktop_with_optional_file(file_arg: Path | None = None) -> None:
+
     if file_arg is not None:
 
         def _ingest_after_boot() -> None:
@@ -33,8 +35,10 @@ def _launch_desktop_with_optional_file(file_arg: Path | None = None) -> None:
 
 
 def main() -> None:
-    ensure_windowless_stdio()
-    packaged = bool(getattr(sys, "frozen", False)) or is_packaged_windows_app()
+    multiprocessing.freeze_support()
+    packaged = is_packaged_app() or is_packaged_windows_app()
+    if packaged or sys.stdout is None or sys.stderr is None:
+        ensure_windowless_stdio()
     try:
         if packaged and len(sys.argv) <= 1:
             _launch_desktop_with_optional_file()

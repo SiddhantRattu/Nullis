@@ -1603,7 +1603,7 @@ class Phase28GeneralChatDefaultAndContextTests(unittest.TestCase):
             self.assertIn(f'label: "{lbl}"', chat_js)
         self.assertIn(".general-followup-bar", app_css)
         self.assertIn(".followup-chip", app_css)
-        self.assertIn("/static/app.css?v=0.2.5", index_html)
+        self.assertIn("/static/app.css?v=0.2.6", index_html)
 
     def test_background_multithread_streaming_sse_thread_event_and_ui(self) -> None:
         """Verify SSE emits early event: thread before event: done and UI detaches/reattaches per thread."""
@@ -1691,6 +1691,279 @@ class Phase28GeneralChatDefaultAndContextTests(unittest.TestCase):
         reset_head = chat_js[reset_idx : reset_idx + 120]
         self.assertIn("detachVisibleStreamUi()", reset_head)
         self.assertNotIn("cancelActiveStream()", reset_head)
+
+    def test_gemma3_strict_role_normalization_retry_vision_and_downloaded_models_section(self) -> None:
+        import json as _json
+
+        import httpx
+
+        from rag_agent.providers.base import ToolUnsupportedError
+        from rag_agent.providers.hf_local import HFLocalProvider
+        from rag_agent.providers.openai_compat import OpenAICompatibleProvider, _to_openai_messages
+
+        # 1. Message role normalization for strict Gemma-3 Jinja templates
+        raw_msgs = [
+            {"role": "assistant", "content": "Orphan greeting"},
+            {"role": "system", "content": "Sys A"},
+            {"role": "user", "content": "First question"},
+            {"role": "user", "content": "Extra detail"},
+            {"role": "system", "content": "Sys B"},
+            {"role": "assistant", "content": "Part 1"},
+            {"role": "assistant", "content": "Part 2"},
+            {"role": "user", "content": "Follow-up"},
+        ]
+        norm = _to_openai_messages(raw_msgs)
+        self.assertEqual([m["role"] for m in norm], ["system", "user", "assistant", "user"])
+        self.assertEqual(norm[0]["content"], "Sys A\n\nSys B")
+        self.assertEqual(norm[1]["content"], "First question\n\nExtra detail")
+        self.assertEqual(norm[2]["content"], "Part 1\n\nPart 2")
+        self.assertEqual(norm[3]["content"], "Follow-up")
+
+        # 2. 400 template error with tools raises ToolUnsupportedError; without tools retries with merged system->user
+        seen_payloads: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = _json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            roles = [m["role"] for m in body["messages"]]
+            if body.get("tools"):
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Conversation roles must alternate user/assistant"}},
+                )
+            if "system" in roles:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unable to generate parser for this template: system role not supported"}},
+                )
+            if body.get("stream"):
+                sse = 'data: {"choices":[{"delta":{"content":"Gemma streamed ok"}}]}\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, content=sse.encode("utf-8"), headers={"Content-Type": "text/event-stream"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Gemma chat ok"}}]})
+
+        prov = OpenAICompatibleProvider(
+            base_url="http://127.0.0.1:53628/v1",
+            transport=httpx.MockTransport(handler),
+            supports_thinking_toggle=True,
+        )
+        try:
+            with self.assertRaises(ToolUnsupportedError):
+                prov.chat(
+                    "gemma-3-270m",
+                    [{"role": "user", "content": "hi"}],
+                    tools=[{"type": "function", "function": {"name": "x"}}],
+                )
+            self.assertFalse(prov.get_capabilities("gemma-3-270m").tools)
+
+            chat_res = prov.chat(
+                "gemma-3-270m",
+                [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "hi"}],
+                tools=None,
+            )
+            self.assertEqual(chat_res.content, "Gemma chat ok")
+            self.assertEqual(seen_payloads[-1]["messages"], [{"role": "user", "content": "Be concise.\n\nhi"}])
+            self.assertNotIn("chat_template_kwargs", seen_payloads[-1])
+
+            stream_tokens = [
+                c.text
+                for c in prov.stream_chat(
+                    "gemma-3-270m",
+                    [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "hi"}],
+                    tools=None,
+                )
+                if c.kind == "token"
+            ]
+            self.assertEqual("".join(stream_tokens), "Gemma streamed ok")
+
+            # Non-template 400 exposes server JSON error detail rather than generic MDN URL
+            def bad_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(400, json={"error": {"message": "context length exceeded"}})
+
+            err_prov = OpenAICompatibleProvider(
+                base_url="http://127.0.0.1:53628/v1",
+                transport=httpx.MockTransport(bad_handler),
+            )
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    err_prov.chat("m", [{"role": "user", "content": "hi"}])
+                self.assertIn("context length exceeded", str(ctx.exception))
+                self.assertNotIn("developer.mozilla.org", str(ctx.exception))
+            finally:
+                err_prov.close()
+        finally:
+            prov.close()
+
+        # 3. gemma-3-270m without mmproj must not claim vision=True
+        with tempfile.TemporaryDirectory() as tmp:
+            hf = HFLocalProvider(models_dir=Path(tmp))
+            self.assertFalse(hf.get_capabilities("gemma-3-270m-it-UD-IQ2_XXS.gguf").vision)
+
+        # 4. Prominent Downloaded Models section appears above catalog grid in models.js
+        models_js = (ROOT / "src" / "rag_agent" / "ui" / "views" / "models.js").read_text(encoding="utf-8")
+        self.assertIn("hf-downloaded-section", models_js)
+        self.assertIn("hf-downloaded-count", models_js)
+        self.assertIn("btn-hf-jump-catalog", models_js)
+        self.assertLess(models_js.index('id="hf-downloaded-section"'), models_js.index('id="hf-catalog-grid"'))
+
+    def test_v026_backend_and_frontend_audit_bugfixes(self) -> None:
+        import json as _json
+        import os as _os
+        import threading
+        import time
+
+        import httpx
+        from fastapi.testclient import TestClient
+
+        from rag_agent.duckdb_tool import execute_table_query
+        from rag_agent.model_hub import HFDownloadManager, load_models_catalog_payload, refresh_catalog_from_url
+        from rag_agent.providers.base import ToolUnsupportedError
+        from rag_agent.providers.hf_local import HFLocalProvider
+        from rag_agent.providers.openai_compat import OpenAICompatibleProvider
+        from rag_agent.server.app import ServerRuntime, create_app
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            idx_dir = root / "index"
+            idx_dir.mkdir(parents=True, exist_ok=True)
+            cfg_file = root / "config.json"
+
+            # 1. /api/onboarding/geo-samples must return 423 when vault is locked
+            store = HybridStore(idx_dir / "default.db")
+            doc_a = root / "sales_a.csv"
+            doc_b = root / "sales_b.csv"
+            doc_a.write_text("item,val\nalpha,10\n", encoding="utf-8")
+            doc_b.write_text("item,val\nbeta,99\n", encoding="utf-8")
+            sync_paths([doc_a, doc_b], store, FakeEmbedder(), RagConfig(config_file=cfg_file, index_dir=idx_dir, logs_dir=root / "logs"))
+            docs = {d["filename"]: d["doc_id"] for d in store.list_documents()}
+
+            # 2. doc_ids enforcement in execute_table_query and read_surrounding_context
+            scoped_ok = _json.loads(
+                execute_table_query(store, "SELECT item, val FROM sales_a", max_rows=20, doc_ids=[docs["sales_a.csv"]])
+            )
+            self.assertEqual(scoped_ok.get("rows"), [{"item": "alpha", "val": 10}])
+            scoped_denied = _json.loads(
+                execute_table_query(store, "SELECT item, val FROM sales_b", max_rows=20, doc_ids=[docs["sales_a.csv"]])
+            )
+            self.assertIn("error", scoped_denied)
+
+            agent = RagAgent(
+                RagConfig(config_file=cfg_file, index_dir=idx_dir, logs_dir=root / "logs"),
+                store,
+                FakeEmbedder(),
+                FakeReranker(),
+                _CapturingGeneralProvider(),
+            )
+            out_scope_msg, _ = agent._execute_tool(
+                "read_surrounding_context",
+                {"doc_id": docs["sales_b.csv"], "chunk_index": 0},
+                seen_keys=set(),
+                collected_chunks=[],
+                doc_ids=[docs["sales_a.csv"]],
+            )
+            self.assertIn("outside the selected document scope", out_scope_msg.lower())
+            store.close()
+
+            (idx_dir / "vault_meta.json").write_text(
+                _json.dumps({"initialized": True, "locked": True, "sealed_files": ["chats.db", "default/store.db"]}),
+                encoding="utf-8",
+            )
+            (idx_dir / "chats.db.nlsv").write_bytes(b"sealed")
+            (idx_dir / "default").mkdir(parents=True, exist_ok=True)
+            (idx_dir / "default" / "store.db.nlsv").write_bytes(b"sealed")
+            with patch.dict(
+                _os.environ,
+                {
+                    "RAG_DISABLE_WATCHER": "1",
+                    "RAG_CONFIG_FILE": str(cfg_file),
+                    "RAG_INDEX_DIR": str(idx_dir),
+                    "RAG_LOGS_DIR": str(root / "logs"),
+                    "NULLIS_DISABLE_PRO_PLUGIN": "1",
+                },
+                clear=False,
+            ):
+                rt = ServerRuntime(
+                    config_path=cfg_file,
+                    embedder_factory=lambda _c: FakeEmbedder(),
+                    reranker_factory=lambda _c: FakeReranker(),
+                    provider_factory=lambda _c: _CapturingGeneralProvider(),
+                )
+                app = create_app(runtime=rt, enable_watcher=False)
+                with TestClient(app) as client:
+                    geo_locked = client.post("/api/onboarding/geo-samples")
+                    self.assertEqual(geo_locked.status_code, 423)
+
+            # 3. OpenAICompatibleProvider retries on 422/500 template errors & maps 'system role' with tools to ToolUnsupportedError
+            def handler(request: httpx.Request) -> httpx.Response:
+                body = _json.loads(request.content.decode("utf-8"))
+                roles = [m["role"] for m in body["messages"]]
+                if body.get("tools"):
+                    return httpx.Response(500, json={"error": {"message": "System role not supported"}})
+                if "system" in roles:
+                    return httpx.Response(422, json={"error": {"message": "chat template error: system role disallowed"}})
+                return httpx.Response(200, json={"choices": [{"message": {"content": "422 retry ok"}}]})
+
+            compat = OpenAICompatibleProvider(base_url="http://127.0.0.1:53628/v1", transport=httpx.MockTransport(handler))
+            try:
+                with self.assertRaises(ToolUnsupportedError):
+                    compat.chat("strict-mdl", [{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "t"}}])
+                res = compat.chat("strict-mdl", [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "hi"}], tools=None)
+                self.assertEqual(res.content, "422 retry ok")
+            finally:
+                compat.close()
+
+            # 4. HFLocalProvider vision requires mmproj even when filename has 'VL'
+            models_dir = root / "models"
+            models_dir.mkdir(exist_ok=True)
+            hf = HFLocalProvider(models_dir=models_dir)
+            self.assertFalse(hf.get_capabilities("Qwen2.5-VL-7B-Q4_K_M.gguf").vision)
+
+            # 5. refresh_catalog_from_url preserves apex_presets and start_runtime_install deduplicates 'extracting'
+            def cat_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={
+                        "schema_version": 2,
+                        "models": [
+                            {
+                                "id": "qwen3-4b",
+                                "name": "Qwen 3 4B",
+                                "repo_id": "Qwen/Qwen3-4B-GGUF",
+                                "filename": "Qwen3-4B-Q4_K_M.gguf",
+                            }
+                        ],
+                    },
+                )
+
+            real_httpx_client = httpx.Client
+            with patch("rag_agent.model_hub.httpx.Client", lambda **kw: real_httpx_client(transport=httpx.MockTransport(cat_handler))):
+                refresh_catalog_from_url(models_dir, "https://example.org/catalog.json")
+            payload = load_models_catalog_payload(models_dir)
+            self.assertTrue(len(payload.get("apex_presets", [])) >= 1)
+
+            dl = HFDownloadManager()
+            gate = threading.Event()
+            with patch.object(dl, "_run_runtime_install", side_effect=lambda jid, *a, **kw: gate.wait(2.0)):
+                j1 = dl.start_runtime_install(root / "rt")
+                dl._update_job(j1["job_id"], status="extracting")
+                j2 = dl.start_runtime_install(root / "rt")
+                self.assertEqual(j1["job_id"], j2["job_id"])
+                gate.set()
+                time.sleep(0.05)
+
+        # 6. Frontend v0.2.6 bugfix markers
+        ui_dir = ROOT / "src" / "rag_agent" / "ui"
+        chat_js = (ui_dir / "views" / "chat.js").read_text(encoding="utf-8")
+        geo_js = (ui_dir / "views" / "geo.js").read_text(encoding="utf-8")
+        api_js = (ui_dir / "core" / "api.js").read_text(encoding="utf-8")
+        css = (ui_dir / "app.css").read_text(encoding="utf-8")
+
+        self.assertIn("_activePopoverCtx = { btn, fname, page, src, msgId, msgSources }", chat_js)
+        self.assertIn("wasAttachedOnCancel", chat_js)
+        self.assertIn("settingsRes.value?.effective", geo_js)
+        self.assertIn('lines[i].trim().startsWith("|")', api_js)
+        base_bento_idx = css.index(".starter-bento {\n  display: grid;")
+        mobile_bento_idx = css.index(".empty-state .starter-bento,")
+        self.assertLess(base_bento_idx, mobile_bento_idx)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,11 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -207,6 +209,11 @@ class LlamaServerManager:
         self._ready: bool = False
         self._launch_gen: int = 0
         self._stderr_path: Path | None = None
+        self._api_key: str = ""
+
+    @property
+    def api_key(self) -> str:
+        return self._api_key
 
     def _cleanup_stderr_file(self) -> None:
         p = self._stderr_path
@@ -237,6 +244,7 @@ class LlamaServerManager:
         self._requested_ctx = None
         self._mmproj_path = None
         self._ready = False
+        self._api_key = ""
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -244,6 +252,7 @@ class LlamaServerManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=3.0)
                 except Exception:
                     pass
         self._cleanup_stderr_file()
@@ -299,6 +308,8 @@ class LlamaServerManager:
                 "port": self._port if running else None,
                 "loaded_model": self._model_path.name if (running and self._model_path) else None,
                 "loaded_model_path": str(self._model_path) if (running and self._model_path) else None,
+                "model_path": str(self._model_path) if (running and self._model_path) else None,
+                "mmproj_path": str(self._mmproj_path) if (running and self._mmproj_path) else None,
                 "effective_num_ctx": self._num_ctx if running else None,
                 "kv_cache_type": self._kv_cache_type if running else None,
                 "spec_type": self._spec_type if running else None,
@@ -409,11 +420,25 @@ class LlamaServerManager:
                     errors="replace",
                 )
                 stderr_path = Path(stderr_fh.name)
+                launch_api_key = secrets.token_urlsafe(24)
+                child_env = dict(os.environ)
+                child_env["LLAMA_API_KEY"] = launch_api_key
+                if sys.platform.startswith("linux"):
+                    prev_ld = child_env.get("LD_LIBRARY_PATH", "")
+                    child_env["LD_LIBRARY_PATH"] = (
+                        f"{binary.parent}{os.pathsep}{prev_ld}" if prev_ld else str(binary.parent)
+                    )
+                elif sys.platform == "darwin":
+                    prev_dyld = child_env.get("DYLD_LIBRARY_PATH", "")
+                    child_env["DYLD_LIBRARY_PATH"] = (
+                        f"{binary.parent}{os.pathsep}{prev_dyld}" if prev_dyld else str(binary.parent)
+                    )
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.DEVNULL,
                     "stderr": stderr_fh,
                     "cwd": str(binary.parent),
+                    "env": child_env,
                 }
                 if os.name == "nt":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
@@ -444,13 +469,14 @@ class LlamaServerManager:
                 self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else resolve_hf_runtime_dir()
                 self._ready = False
                 self._stderr_path = stderr_path
+                self._api_key = launch_api_key
 
         # Release self._lock during the 30s poll loop so /api/hf/catalog and stop() do not stall.
         assert proc is not None and port is not None
         health_url = f"http://127.0.0.1:{port}/health"
         deadline = time.perf_counter() + max(1.0, float(wait_seconds))
         last_err: str = ""
-        with httpx.Client(timeout=2.0) as client:
+        with httpx.Client(timeout=2.0, trust_env=False) as client:
             while time.perf_counter() < deadline:
                 with self._lock:
                     if self._launch_gen != launch_gen or self._proc is not proc:
@@ -530,7 +556,7 @@ class HFLocalProvider(LLMProvider):
         return ModelCapabilities(
             tools=(str(model or "") not in self._tools_unsupported),
             thinking=("qwen3" in low or "r1" in low or "thinking" in low),
-            vision=bool(has_mmproj or "vl" in low or "vision" in low or "gemma-3" in low),
+            vision=bool(has_mmproj),
             context_length=self.num_ctx,
         )
 
@@ -601,7 +627,12 @@ class HFLocalProvider(LLMProvider):
         if spec_type:
             ensure_kwargs["spec_type"] = spec_type
         base_url = self.server_manager.ensure_running(model_path, **ensure_kwargs)
-        if self._delegate is None or self._delegate_url != base_url:
+        eff_api_key = getattr(self.server_manager, "api_key", "") or "nullis-local"
+        if (
+            self._delegate is None
+            or self._delegate_url != base_url
+            or getattr(self._delegate, "api_key", "") != eff_api_key
+        ):
             if self._delegate is not None:
                 try:
                     self._delegate.client.close()
@@ -610,7 +641,7 @@ class HFLocalProvider(LLMProvider):
             self._delegate_url = base_url
             self._delegate = OpenAICompatibleProvider(
                 base_url=base_url,
-                api_key="nullis-local",
+                api_key=eff_api_key,
                 supports_thinking_toggle=True,
             )
         return model_path.name, self._delegate

@@ -1,4 +1,4 @@
-import { $, apiJson, esc, extractErrorDetail, showToast } from "../core/api.js";
+import { $, apiJson, downloadBlob, esc, extractErrorDetail, showToast } from "../core/api.js";
 import { icon } from "../core/icons.js";
 import { registerView } from "../core/registry.js";
 
@@ -125,12 +125,7 @@ export function registerFinetuneView() {
             throw new Error(extractErrorDetail(parsedErr, `HTTP ${resp.status}`));
           }
           const blob = await resp.blob();
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "nullis_unsloth_bundle.zip";
-          a.click();
-          URL.revokeObjectURL(url);
+          downloadBlob(blob, "nullis_unsloth_bundle.zip");
           showToast("Downloaded Unsloth Colab bundle (.zip)", "ok");
         } catch (err) {
           showToast(err.message, "err");

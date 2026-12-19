@@ -240,8 +240,10 @@ def quick_add_path(
     cfg = RagConfig.load(config_path=config_path, active_workspace=ws_override)
     if project_root is not None and not is_packaged_windows_app():
         resolved_root = Path(project_root).resolve()
-        cfg.index_dir = resolved_root / "index"
-        cfg.logs_dir = resolved_root / "logs"
+        if not os.getenv("RAG_INDEX_DIR"):
+            cfg.index_dir = resolved_root / "index"
+        if not os.getenv("RAG_LOGS_DIR"):
+            cfg.logs_dir = resolved_root / "logs"
     cfg.ensure_dirs()
     target_ws = cfg.active_workspace
 

@@ -1,13 +1,17 @@
 [project]
 name = "nullis"
-version = "0.2.5"
-description = "Nullis — Local Hybrid RAG (Ollama + BM25 + ONNX Cross-Encoder Reranker) with Agentic Tool Loop and Desktop App"
+version = "0.2.6"
+description = "Nullis — Local-First Agentic Hybrid RAG Desktop & CLI Suite (HF GGUF, Ollama, Magnitude, sqlite-vec, DuckDB, ONNX) for Windows & Linux"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Siddhant Rattu" }]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -37,6 +41,12 @@ dependencies = [
     "sqlite-vec>=0.1.6",
     "pydantic-monty>=1.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/SiddhantRattu/Nullis"
+Repository = "https://github.com/SiddhantRattu/Nullis"
+Issues = "https://github.com/SiddhantRattu/Nullis/issues"
+Changelog = "https://github.com/SiddhantRattu/Nullis/blob/main/CHANGELOG.md"
 
 [project.scripts]
 nullis = "rag_agent.cli:app"

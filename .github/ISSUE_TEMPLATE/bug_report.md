@@ -9,9 +9,10 @@ labels: bug
 A clear description of what happened and what you expected.
 
 ## Environment
-- OS: (e.g., Windows 11)
-- GPU / VRAM / RAM: (e.g., RTX 5060 8 GB, 16 GB RAM)
-- Provider & Model: (e.g., Ollama `qwen3.5:4b`, LM Studio, etc.)
+- OS: (e.g., Windows 11, Ubuntu 24.04 LTS, Ubuntu 22.04 LTS)
+- GPU / VRAM / RAM: (e.g., RTX 5060 8 GB, AMD Radeon Vulkan, CPU-only, 16 GB RAM)
+- Provider & Model: (e.g., Built-in HF GGUF `llama-server`, Ollama `qwen3.5:4b`, Magnitude, OpenAI-Compat)
+- UI Mode: (General Mode / Developer Mode)
 - Python version:
 
 ## Steps to reproduce

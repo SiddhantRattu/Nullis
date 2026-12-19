@@ -1,4 +1,4 @@
-"""Phase 2 (v0.2.5) tests: MSIX/WinGet packaging, CiteFix verifier & 4-pillar public benchmarks."""
+"""Phase 2 (v0.2.6) tests: MSIX/WinGet packaging, CiteFix verifier & 4-pillar public benchmarks."""
 
 from __future__ import annotations
 

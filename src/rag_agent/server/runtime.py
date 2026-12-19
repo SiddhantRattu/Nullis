@@ -5,12 +5,16 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
+
+import httpx
 
 from rag_agent.agent import RagAgent
 from rag_agent.chat_store import ChatStore
-from rag_agent.config import RagConfig
+from rag_agent.config import RagConfig, default_data_root, resolve_hf_models_dir
 from rag_agent.embeddings import create_embedder
 from rag_agent.enterprise import AuditLog
+from rag_agent.geo_reference import GeoReferenceStore, resolve_geo_reference_db_path
 from rag_agent.ingestion import SyncResult, sync_paths
 from rag_agent.memory import MemoryStore
 from rag_agent.plugins import apply_policy_overrides
@@ -47,6 +51,10 @@ class ServerRuntime:
 
         self._ws_locks_guard = threading.Lock()
         self._ws_locks: dict[str, threading.Lock] = {}
+
+        self._geo_ref_lock = threading.Lock()
+        self._geo_ref_store: GeoReferenceStore | None = None
+        self._geo_ref_path: Path | None = None
 
     def load_config(self, **overrides: Any) -> RagConfig:
         cfg = RagConfig.load(config_path=self.config_path, **overrides)
@@ -95,12 +103,101 @@ class ServerRuntime:
     def open_memory_store(self, cfg: RagConfig) -> MemoryStore:
         return MemoryStore(cfg.index_dir / "memory.db")
 
+    def get_geo_reference_store(self, cfg: RagConfig) -> GeoReferenceStore:
+        """Return a cached thread-safe GeoReferenceStore for the configured SQLite DB path."""
+        target = resolve_geo_reference_db_path(getattr(cfg, "geo_reference_db_path", ""))
+        with self._geo_ref_lock:
+            if self._geo_ref_store is None or self._geo_ref_path != target:
+                if self._geo_ref_store is not None:
+                    self._geo_ref_store.close()
+                self._geo_ref_store = GeoReferenceStore(target)
+                self._geo_ref_path = target
+            elif not self._geo_ref_store.is_ready() and target.is_file():
+                self._geo_ref_store.close()
+                self._geo_ref_store = GeoReferenceStore(target)
+            return self._geo_ref_store
+
+    @staticmethod
+    def _probe_apex_sidecar(endpoint: str, timeout_s: float = 0.35) -> bool:
+        raw = str(endpoint or "http://127.0.0.1:8088/v1").strip().rstrip("/")
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if host == "localhost":
+            raw = raw.replace("://localhost", "://127.0.0.1", 1)
+        try:
+            with httpx.Client(timeout=timeout_s, trust_env=False) as client:
+                resp = client.get(f"{raw}/models")
+                return resp.status_code == 200
+        except Exception:
+            return False
+
+    def get_geo_status(self, cfg: RagConfig, *, probe_apex: bool = True) -> dict[str, Any]:
+        """Return live readiness across Geo Reference DB, Apex-135M sidecar/GGUF, and Geo-4B."""
+        ref_store = self.get_geo_reference_store(cfg)
+        ref_ready = ref_store.is_ready()
+        ref_count = ref_store.row_count() if ref_ready else 0
+
+        models_dir = resolve_hf_models_dir(cfg)
+        apex_filename = "nullis-apex-geo-135m-q8_0.gguf"
+        apex_default_path = default_data_root() / "models" / apex_filename
+        apex_hf_path = models_dir / apex_filename
+        apex_gguf_path = apex_hf_path if apex_hf_path.is_file() else apex_default_path
+        apex_gguf_installed = apex_gguf_path.is_file()
+        endpoint = str(getattr(cfg, "apex_sidecar_url", "http://127.0.0.1:8088/v1") or "http://127.0.0.1:8088/v1").rstrip("/")
+        apex_sidecar_up = self._probe_apex_sidecar(endpoint) if (probe_apex and bool(cfg.enable_nullis_geo)) else False
+        apex_ready = apex_gguf_installed or apex_sidecar_up
+
+        geo4b_filename = "Nullis-Geo-4B-Q4_K_M.gguf"
+        geo4b_path = models_dir / geo4b_filename
+        geo4b_installed = geo4b_path.is_file()
+
+        return {
+            "enabled": bool(getattr(cfg, "enable_nullis_geo", False)),
+            "engine_mode": str(getattr(cfg, "geo_engine_mode", "auto") or "auto"),
+            "enable_apex_background": bool(getattr(cfg, "geo_enable_apex_background", True)),
+            "reference_db": {
+                "ready": ref_ready,
+                "path": str(ref_store.db_path),
+                "row_count": ref_count,
+            },
+            "apex_135m": {
+                "ready": apex_ready,
+                "status": "ready" if apex_ready else "in_training",
+                "endpoint": endpoint,
+                "gguf_installed": apex_gguf_installed,
+                "gguf_path": str(apex_gguf_path),
+                "sidecar_reachable": apex_sidecar_up,
+            },
+            "geo_4b": {
+                "installed": geo4b_installed,
+                "status": "ready" if geo4b_installed else "available",
+                "repo_id": "siddhantrattu/Nullis-Geo-4B-GGUF",
+                "filename": geo4b_filename,
+                "path": str(geo4b_path),
+            },
+        }
+
+    def warm_geo_runtime(self, cfg: RagConfig) -> dict[str, Any]:
+        """Lazily initialize GeoReferenceStore and check Apex-135M readiness with zero restart."""
+        return self.get_geo_status(cfg, probe_apex=True)
+
+    def close(self) -> None:
+        """Close cached runtime resources such as GeoReferenceStore."""
+        with self._geo_ref_lock:
+            if self._geo_ref_store is not None:
+                self._geo_ref_store.close()
+                self._geo_ref_store = None
+                self._geo_ref_path = None
+
     def create_agent(
         self,
         cfg: RagConfig,
         store: HybridStore,
         memory_store: MemoryStore | None = None,
     ) -> RagAgent:
+        geo_ref_store = self.get_geo_reference_store(cfg) if bool(getattr(cfg, "enable_nullis_geo", False)) else None
         return RagAgent(
             config=cfg,
             store=store,
@@ -108,6 +205,7 @@ class ServerRuntime:
             reranker=self.get_reranker(cfg),
             provider=self.create_provider(cfg),
             memory_store=memory_store,
+            geo_reference_store=geo_ref_store,
         )
 
     def sync_workspace(
@@ -142,15 +240,23 @@ class ServerRuntime:
                     )
                     else None
                 )
-                return sync_paths(
-                    paths,
-                    store,
-                    embedder,
-                    cfg,
-                    force=force,
-                    prune=prune,
-                    provider=provider,
-                )
+                try:
+                    return sync_paths(
+                        paths,
+                        store,
+                        embedder,
+                        cfg,
+                        force=force,
+                        prune=prune,
+                        provider=provider,
+                    )
+                finally:
+                    close_fn = getattr(provider, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
             finally:
                 store.close()
 

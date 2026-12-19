@@ -9,14 +9,21 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from rag_agent.citefix import attach_missing_citations
-from rag_agent.config import RagConfig
+from rag_agent.config import RagConfig, default_data_root, resolve_hf_models_dir
 from rag_agent.embeddings import OllamaEmbedder
 from rag_agent.duckdb_tool import execute_table_query, list_workspace_tables
 from rag_agent.enterprise import get_template
+from rag_agent.geo_reference import (
+    GeoReferenceStore,
+    format_lookup_block,
+    resolve_geo_reference_db_path,
+    validate_geo_output,
+)
 from rag_agent.memory import extract_durable_user_memories
 from rag_agent.plugins import run_before_llm_request
 from rag_agent.providers.base import LLMProvider, ToolCall, ToolCallParseError, ToolUnsupportedError
@@ -120,6 +127,125 @@ _STUDENT_EXPLAIN_INTENT_RE = re.compile(
     r"netcdf|stac|watershed|hydrology|kriging|variogram|lidar|sar|gis|remote\s+sensing|darwin\s+core))\b",
     re.IGNORECASE,
 )
+_GEO_EXACT_HINT_RE = re.compile(
+    r"\b(?:epsg\s*:\s*\d{3,6}|who_[a-z0-9_]+|epa_[a-z0-9_]+|dwc:[a-z_][a-z0-9_]*|stac_[a-z0-9_]+|sea_surface_temperature)\b",
+    re.IGNORECASE,
+)
+_GEO_MULTI_TABLE_RE = re.compile(
+    r"\b(?:join|across\s+(?:tables|files|stations)|multi[- ]table|correlat\w*|compare\s+.*\b(?:datasets?|tables?|stations?))\b",
+    re.IGNORECASE,
+)
+
+
+def matches_geo_intent(question: str) -> bool:
+    """Return True when the prompt matches any of the Nullis Geo intents or exact Geo codes."""
+    q = str(question or "")
+    return bool(
+        _GEO_METADATA_INTENT_RE.search(q)
+        or _GEO_SENSOR_QAQC_INTENT_RE.search(q)
+        or _GEO_ENV_HEALTH_INTENT_RE.search(q)
+        or _GEO_SCRIPT_INTENT_RE.search(q)
+        or _STUDENT_EXPLAIN_INTENT_RE.search(q)
+        or _GEO_EXACT_HINT_RE.search(q)
+    )
+
+
+def _select_geo_provider(
+    cfg: RagConfig,
+    user_msg: str,
+    history: list[dict[str, Any]] | None = None,
+    has_multi_doc_ctx: bool = False,
+    *,
+    think: bool | None = None,
+    assistant_mode: str = "general",
+    apex_available: bool | None = None,
+    geo_4b_available: bool | None = None,
+) -> dict[str, Any]:
+    """Select Tier-1 (Apex-135M) vs Tier-2 (Nullis-Geo-4B) for `auto | apex_instant | geo_4b_pro`."""
+    raw_mode = str(getattr(cfg, "geo_engine_mode", "auto") or "auto").strip().lower()
+    engine_mode = raw_mode if raw_mode in {"auto", "apex_instant", "geo_4b_pro"} else "auto"
+
+    if geo_4b_available is None:
+        try:
+            geo_4b_available = (resolve_hf_models_dir(cfg) / "Nullis-Geo-4B-Q4_K_M.gguf").is_file()
+        except Exception:
+            geo_4b_available = False
+
+    if apex_available is None:
+        try:
+            models_dir = resolve_hf_models_dir(cfg)
+            apex_gguf_default = default_data_root() / "models" / "nullis-apex-geo-135m-q8_0.gguf"
+            apex_gguf_hf = models_dir / "nullis-apex-geo-135m-q8_0.gguf"
+            apex_active = (
+                str(getattr(cfg, "provider", "") or "").lower() == "openai_compatible"
+                and "apex" in str(getattr(cfg, "llm_model", "") or "").lower()
+            )
+            apex_available = apex_gguf_default.is_file() or apex_gguf_hf.is_file() or apex_active
+        except Exception:
+            apex_available = False
+
+    eff_think = bool(getattr(cfg, "think", False) if think is None else think)
+    msg_str = str(user_msg or "")
+    turn_count_gt_4 = len(history or []) > 8
+    multi_table_duckdb = assistant_mode == "analyst" and bool(_GEO_MULTI_TABLE_RE.search(msg_str))
+    needs_tier2 = bool(has_multi_doc_ctx or turn_count_gt_4 or eff_think or multi_table_duckdb)
+
+    if engine_mode == "apex_instant":
+        return {
+            "tier": "apex_135m",
+            "engine_mode": engine_mode,
+            "model": "nullis-apex-geo-135m-q8_0.gguf",
+            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
+            "fallback": not bool(apex_available),
+            "reason": "Forced Tier-1 Instant mode (Apex-135M)",
+        }
+
+    if engine_mode == "geo_4b_pro":
+        if geo_4b_available:
+            return {
+                "tier": "geo_4b",
+                "engine_mode": engine_mode,
+                "model": "Nullis-Geo-4B-Q4_K_M.gguf",
+                "provider": "huggingface",
+                "fallback": False,
+                "reason": "Geo Pro (4B) selected",
+            }
+        return {
+            "tier": "apex_135m",
+            "engine_mode": engine_mode,
+            "model": "nullis-apex-geo-135m-q8_0.gguf",
+            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
+            "fallback": True,
+            "reason": "Nullis-Geo-4B not installed locally; falling back to Tier-1 Apex-135M",
+        }
+
+    if needs_tier2:
+        if geo_4b_available:
+            return {
+                "tier": "geo_4b",
+                "engine_mode": engine_mode,
+                "model": "Nullis-Geo-4B-Q4_K_M.gguf",
+                "provider": "huggingface",
+                "fallback": False,
+                "reason": "Auto routed deep/multi-doc/think query to Tier-2 Nullis-Geo-4B",
+            }
+        return {
+            "tier": "apex_135m",
+            "engine_mode": engine_mode,
+            "model": "nullis-apex-geo-135m-q8_0.gguf",
+            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
+            "fallback": True,
+            "reason": "Complex Geo query fell back to Tier-1 Apex-135M because Nullis-Geo-4B is not installed",
+        }
+
+    return {
+        "tier": "apex_135m",
+        "engine_mode": engine_mode,
+        "model": "nullis-apex-geo-135m-q8_0.gguf",
+        "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
+        "fallback": not bool(apex_available),
+        "reason": "Auto routed fast single-turn Geo lookup to Tier-1 Apex-135M",
+    }
 _MATH_CALC_HINT_RE = re.compile(
     r"(?:\d[\d,.]*\s*[-+*/^×÷]\s*\d|\d+(?:\.\d+)?%|\b(?:calculate|compute|solve|equation|formula|percentage|percent\s+of|convert\b.*\bto\b|compound\s+interest|mortgage|probability|ratio|square\s+root|factorial|sum\s+of|average\s+of|run\s+python)\b)",
     re.IGNORECASE,
@@ -1162,6 +1288,10 @@ class AgentResult:
     auto_scoped: bool = False
     auto_attributed_count: int = 0
     web_sources: list[dict[str, str]] = field(default_factory=list)
+    geo_reference_hits: list[dict[str, Any]] = field(default_factory=list)
+    geo_reference_latency_ms: float = 0.0
+    geo_qa_warnings: list[str] = field(default_factory=list)
+    geo_tier_used: str = ""
 
 
 def serialize_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1219,6 +1349,7 @@ class RagAgent:
         reranker: HfReranker,
         provider: LLMProvider,
         memory_store: Any | None = None,
+        geo_reference_store: GeoReferenceStore | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -1226,6 +1357,83 @@ class RagAgent:
         self.reranker = reranker
         self.provider = provider
         self.memory_store = memory_store
+        self._geo_ref_store = geo_reference_store
+
+    def _get_geo_ref_store(self) -> GeoReferenceStore | None:
+        if self._geo_ref_store is not None:
+            return self._geo_ref_store
+        if not bool(getattr(self.config, "enable_nullis_geo", False)):
+            return None
+        db_path = resolve_geo_reference_db_path(getattr(self.config, "geo_reference_db_path", ""))
+        self._geo_ref_store = GeoReferenceStore(db_path)
+        return self._geo_ref_store
+
+    def _lookup_geo_reference(
+        self,
+        question: str,
+        *,
+        limit: int = 3,
+    ) -> tuple[list[dict[str, Any]], float, str]:
+        if not bool(getattr(self.config, "enable_nullis_geo", False)):
+            return [], 0.0, ""
+        if not matches_geo_intent(question):
+            return [], 0.0, ""
+        ref_store = self._get_geo_ref_store()
+        if ref_store is None or not ref_store.is_ready():
+            return [], 0.0, ""
+        res = ref_store.lookup_with_timing(question, limit=limit)
+        hits = list(res.get("hits") or [])
+        latency_ms = float(res.get("latency_ms") or 0.0)
+        if not hits:
+            return [], latency_ms, ""
+        block = format_lookup_block(hits, max_chars=900)
+        if block:
+            block = (
+                f"{block}\n"
+                "[Grounding rule: Cite workspace excerpts as `[filename.pdf, p.X]`, quote exact "
+                "Nullis Reference Lookup codes/units/limits verbatim, and reply "
+                "'Not present in the provided context.' if a requested fact or threshold is absent.]"
+            )
+        return hits, latency_ms, block
+
+    def _finalize_geo_result(
+        self,
+        question: str,
+        result: AgentResult,
+        *,
+        history: list[dict[str, Any]] | None = None,
+        assistant_mode: str = "general",
+        geo_hits: list[dict[str, Any]] | None = None,
+        geo_latency_ms: float = 0.0,
+    ) -> AgentResult:
+        if not bool(getattr(self.config, "enable_nullis_geo", False)):
+            return result
+        if geo_hits:
+            result.geo_reference_hits = list(geo_hits)
+            result.geo_reference_latency_ms = round(float(geo_latency_ms or 0.0), 3)
+        elif not result.geo_reference_hits:
+            hits, lat_ms, _ = self._lookup_geo_reference(question)
+            result.geo_reference_hits = hits
+            result.geo_reference_latency_ms = round(float(lat_ms or 0.0), 3)
+
+        unique_docs = {
+            str(c.get("doc_id") or c.get("filename") or "")
+            for c in (result.retrieved_chunks or [])
+            if c.get("doc_id") or c.get("filename")
+        }
+        decision = _select_geo_provider(
+            self.config,
+            question,
+            history=history,
+            has_multi_doc_ctx=len(unique_docs) > 1 or len(result.retrieved_chunks or []) > 1,
+            assistant_mode=assistant_mode,
+        )
+        tier_label = str(decision.get("tier") or "")
+        if decision.get("fallback"):
+            tier_label = f"{tier_label} (fallback)"
+        result.geo_tier_used = result.geo_tier_used or tier_label
+        result.geo_qa_warnings = validate_geo_output(question, result.answer)
+        return result
 
     def retrieve_with_stages(
         self,
@@ -1553,7 +1761,10 @@ class RagAgent:
         )
         eff_temp = self._effective_temperature("general", intent)
         eff_think = self._effective_think("general", intent, question)
-        tainted = has_attachments
+        history_has_doc_sources = any(
+            isinstance(m, dict) and bool(m.get("sources")) for m in (history or [])
+        )
+        tainted = has_attachments or history_has_doc_sources
         steps: list[dict[str, Any]] = []
 
         web_hits: list[dict[str, str]] = []
@@ -1569,7 +1780,19 @@ class RagAgent:
             if ws_step is not None:
                 steps.append(ws_step)
 
-        self._maybe_capture_user_memory(question, tainted=tainted)
+        geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
+        if geo_hits:
+            steps.append(
+                _progress_step(
+                    "geo_ref",
+                    f"Matched {len(geo_hits)} verified Geo standard(s)",
+                    ms=geo_latency_ms,
+                    count=len(geo_hits),
+                )
+            )
+
+        web_tainted = bool(web_hits or web_ctx)
+        self._maybe_capture_user_memory(question, tainted=tainted or web_tainted)
         return {
             "intent": intent,
             "temperature": eff_temp,
@@ -1578,8 +1801,12 @@ class RagAgent:
             "local_ctx": "",
             "web_hits": web_hits,
             "web_ctx": web_ctx,
+            "geo_hits": geo_hits,
+            "geo_latency_ms": geo_latency_ms,
+            "geo_ctx": geo_ctx,
             "steps": steps,
             "tainted": tainted,
+            "web_tainted": web_tainted,
             "has_attachments": has_attachments,
         }
 
@@ -1762,6 +1989,10 @@ class RagAgent:
 
         if name == "read_surrounding_context":
             doc_id = str(args.get("doc_id") or "").strip()
+            if doc_ids is not None:
+                wanted = {str(d).strip() for d in doc_ids if str(d).strip()}
+                if doc_id not in wanted:
+                    return f"Document '{doc_id}' is outside the selected document scope.", 0.0
             chunk_index = _safe_int(args.get("chunk_index"), 0)
             window = min(max(_safe_int(args.get("window"), 2), 1), 4)
             hits = self.store.read_surrounding_context(doc_id, chunk_index, window=window)
@@ -1814,7 +2045,7 @@ class RagAgent:
         if name == "query_table":
             sql = str(args.get("sql") or "")
             max_rows = _safe_int(args.get("max_rows"), 100)
-            return execute_table_query(self.store, sql=sql, max_rows=max_rows), 0.0
+            return execute_table_query(self.store, sql=sql, max_rows=max_rows, doc_ids=doc_ids), 0.0
 
         if name == "run_python_calc":
             if not self.config.enable_python_tool:
@@ -1870,8 +2101,10 @@ class RagAgent:
         attachment_context: str = "",
         images: list[str] | None = None,
         has_direct_attachments: bool = False,
+        geo_context: str = "",
     ) -> list[dict[str, Any]]:
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        geo_section = f"{geo_context.strip()}\n\n" if str(geo_context or "").strip() else ""
         if hits:
             context_block = _format_chunks_for_tool(hits, include_score=True)
             if top_score < self.config.min_rerank_score:
@@ -1882,10 +2115,11 @@ class RagAgent:
                 )
             user_body = (
                 f"Retrieved Document Excerpts:\n{context_block}\n\n"
+                f"{geo_section}"
                 f"Question: {question}"
             )
         elif has_direct_attachments:
-            user_body = f"Question: {question}"
+            user_body = f"{geo_section}Question: {question}"
         else:
             context_block = (
                 "(no excerpts found)\n\n[LOW CONFIDENCE MATCH: retrieved excerpts scored below "
@@ -1894,6 +2128,7 @@ class RagAgent:
             )
             user_body = (
                 f"Retrieved Document Excerpts:\n{context_block}\n\n"
+                f"{geo_section}"
                 f"Question: {question}"
             )
 
@@ -1963,6 +2198,16 @@ class RagAgent:
                     )
                 )
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
+        if geo_hits:
+            steps.append(
+                _progress_step(
+                    "geo_ref",
+                    f"Matched {len(geo_hits)} verified Geo standard(s)",
+                    ms=geo_latency_ms,
+                    count=len(geo_hits),
+                )
+            )
         messages = self._build_direct_messages(
             question,
             history,
@@ -1970,6 +2215,7 @@ class RagAgent:
             attachment_context=attachment_context,
             images=images,
             has_direct_attachments=has_atts,
+            geo_context=geo_ctx,
         )
 
         pseudo_state: dict[str, Any] = {}
@@ -2006,19 +2252,28 @@ class RagAgent:
                     count=attr_count,
                 )
             )
-        return AgentResult(
-            answer=final_answer,
-            thinking=resp.thinking,
-            tool_calls=[],
-            retrieved_chunks=hits,
-            top_rerank_score=top_score,
-            latency_s=time.perf_counter() - start,
-            mode="direct",
-            provider=self.provider.name,
-            logprobs=list(getattr(resp, "logprobs", None) or []),
-            progress_steps=steps,
-            auto_scoped=auto_scoped,
-            auto_attributed_count=attr_count,
+        return self._finalize_geo_result(
+            question,
+            AgentResult(
+                answer=final_answer,
+                thinking=resp.thinking,
+                tool_calls=[],
+                retrieved_chunks=hits,
+                top_rerank_score=top_score,
+                latency_s=time.perf_counter() - start,
+                mode="direct",
+                provider=self.provider.name,
+                logprobs=list(getattr(resp, "logprobs", None) or []),
+                progress_steps=steps,
+                auto_scoped=auto_scoped,
+                auto_attributed_count=attr_count,
+                geo_reference_hits=geo_hits,
+                geo_reference_latency_ms=geo_latency_ms,
+            ),
+            history=history,
+            assistant_mode="rag",
+            geo_hits=geo_hits,
+            geo_latency_ms=geo_latency_ms,
         )
 
     def _build_non_rag_messages(
@@ -2031,6 +2286,7 @@ class RagAgent:
         images: list[str] | None = None,
         web_context: str = "",
         local_context: str = "",
+        geo_context: str = "",
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
             {
@@ -2060,6 +2316,7 @@ class RagAgent:
         combined_att = "\n\n".join(
             p
             for p in (
+                str(geo_context or "").strip(),
                 str(local_context or "").strip(),
                 str(web_context or "").strip(),
                 str(attachment_context or "").strip(),
@@ -2086,31 +2343,44 @@ class RagAgent:
         images: list[str] | None = None,
         doc_ids: list[str] | None = None,
         force_web_search: bool = False,
+        prepared_turn: dict[str, Any] | None = None,
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
         web_hits: list[dict[str, str]] = []
         web_ctx = ""
         local_hits: list[dict[str, Any]] = []
         local_ctx = ""
+        geo_hits: list[dict[str, Any]] = []
+        geo_latency_ms = 0.0
+        geo_ctx = ""
         steps: list[dict[str, Any]] = []
         eff_temp = self._effective_temperature(assistant_mode, "")
         eff_think = bool(self.config.think)
         if assistant_mode == "general":
-            turn = self._prepare_general_turn(
-                question,
-                history=history,
-                attachment_context=attachment_context,
-                images=images,
-                doc_ids=doc_ids,
-                force_web_search=force_web_search,
+            turn = (
+                prepared_turn
+                if prepared_turn
+                else self._prepare_general_turn(
+                    question,
+                    history=history,
+                    attachment_context=attachment_context,
+                    images=images,
+                    doc_ids=doc_ids,
+                    force_web_search=force_web_search,
+                )
             )
             local_hits = turn["local_hits"]
             local_ctx = turn["local_ctx"]
             web_hits = turn["web_hits"]
             web_ctx = turn["web_ctx"]
+            geo_hits = list(turn.get("geo_hits") or [])
+            geo_latency_ms = float(turn.get("geo_latency_ms") or 0.0)
+            geo_ctx = str(turn.get("geo_ctx") or "")
             steps.extend(turn["steps"])
             eff_temp = float(turn["temperature"])
             eff_think = bool(turn["think"])
+        else:
+            geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
         messages = self._build_non_rag_messages(
             question,
             history,
@@ -2119,6 +2389,7 @@ class RagAgent:
             images=images,
             web_context=web_ctx,
             local_context=local_ctx,
+            geo_context=geo_ctx,
         )
         pseudo_state: dict[str, Any] = {}
         resp = self.provider.chat(
@@ -2160,18 +2431,27 @@ class RagAgent:
                 )
             )
         top_score = max((float(h.get("rerank_score", 0.0)) for h in local_hits), default=0.0)
-        return AgentResult(
-            answer=ans_text,
-            thinking=resp.thinking,
-            tool_calls=[],
-            retrieved_chunks=local_hits,
-            top_rerank_score=top_score,
-            latency_s=time.perf_counter() - start,
-            mode=assistant_mode,
-            provider=self.provider.name,
-            progress_steps=steps,
-            auto_attributed_count=attr_count,
-            web_sources=web_hits,
+        return self._finalize_geo_result(
+            question,
+            AgentResult(
+                answer=ans_text,
+                thinking=resp.thinking,
+                tool_calls=[],
+                retrieved_chunks=local_hits,
+                top_rerank_score=top_score,
+                latency_s=time.perf_counter() - start,
+                mode=assistant_mode,
+                provider=self.provider.name,
+                progress_steps=steps,
+                auto_attributed_count=attr_count,
+                web_sources=web_hits,
+                geo_reference_hits=geo_hits,
+                geo_reference_latency_ms=geo_latency_ms,
+            ),
+            history=history,
+            assistant_mode=assistant_mode,
+            geo_hits=geo_hits,
+            geo_latency_ms=geo_latency_ms,
         )
 
     def _ask_agent(
@@ -2185,6 +2465,7 @@ class RagAgent:
         images: list[str] | None = None,
         doc_ids: list[str] | None = None,
         force_web_search: bool = False,
+        _turn_cache: dict[str, Any] | None = None,
     ) -> AgentResult:
         start = t0 if t0 is not None else time.perf_counter()
         a_mode = self._normalize_assistant_mode(assistant_mode)
@@ -2270,10 +2551,16 @@ class RagAgent:
         max_rerank_score = 0.0
         final_answer = ""
         final_logprobs: list[dict[str, Any]] = []
-        tainted_by_docs = has_atts
+        history_has_doc_sources = any(
+            isinstance(m, dict) and bool(m.get("sources")) for m in (history or [])
+        )
+        tainted_by_docs = has_atts or history_has_doc_sources
+        tainted_by_web = False
         eff_temp = self._effective_temperature(a_mode, "")
         eff_think = bool(self.config.think)
         pseudo_state: dict[str, Any] = {}
+        geo_hits: list[dict[str, Any]] = []
+        geo_latency_ms = 0.0
 
         if a_mode == "general":
             turn = self._prepare_general_turn(
@@ -2284,11 +2571,17 @@ class RagAgent:
                 doc_ids=doc_ids,
                 force_web_search=force_web_search,
             )
+            if _turn_cache is not None:
+                _turn_cache.update(turn)
             eff_temp = float(turn["temperature"])
             eff_think = bool(turn["think"])
             steps.extend(turn["steps"])
+            geo_hits = list(turn.get("geo_hits") or [])
+            geo_latency_ms = float(turn.get("geo_latency_ms") or 0.0)
             if turn["tainted"]:
                 tainted_by_docs = True
+            if turn.get("web_tainted"):
+                tainted_by_web = True
             for lh in turn["local_hits"]:
                 key = (lh["doc_id"], int(lh["chunk_index"]))
                 if key not in seen_keys:
@@ -2300,13 +2593,33 @@ class RagAgent:
             combined_ctx = "\n\n".join(
                 p
                 for p in (
+                    str(turn.get("geo_ctx") or "").strip(),
                     str(turn["local_ctx"] or "").strip(),
                     str(turn["web_ctx"] or "").strip(),
                     str(attachment_context or "").strip(),
                 )
                 if p
             )
-            if turn["local_ctx"] or turn["web_ctx"]:
+            if turn.get("geo_ctx") or turn["local_ctx"] or turn["web_ctx"]:
+                messages[-1] = _format_user_turn(
+                    question,
+                    attachment_context=combined_ctx,
+                    images=images,
+                )
+        else:
+            geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
+            if geo_ctx:
+                steps.append(
+                    _progress_step(
+                        "geo_ref",
+                        f"Matched {len(geo_hits)} verified Geo standard(s)",
+                        ms=geo_latency_ms,
+                        count=len(geo_hits),
+                    )
+                )
+                combined_ctx = "\n\n".join(
+                    p for p in (geo_ctx.strip(), str(attachment_context or "").strip()) if p
+                )
                 messages[-1] = _format_user_turn(
                     question,
                     attachment_context=combined_ctx,
@@ -2386,7 +2699,7 @@ class RagAgent:
                 if tc.name in _EGRESS_TOOLS and tainted_by_docs:
                     tool_output, score = _TAINT_BLOCK_MSG, 0.0
                     blocked = True
-                elif tc.name == "save_user_memory" and tainted_by_docs:
+                elif tc.name == "save_user_memory" and (tainted_by_docs or tainted_by_web):
                     tool_output, score = _TAINT_MEMORY_BLOCK_MSG, 0.0
                     blocked = True
                 elif tc.name == "web_search":
@@ -2414,6 +2727,8 @@ class RagAgent:
                                     except Exception:
                                         pass
                                 _record_web_hits(ws_hits)
+                                if ws_hits:
+                                    tainted_by_web = True
                                 if not ws_hits:
                                     tool_output = "No web results found."
                                 else:
@@ -2450,7 +2765,7 @@ class RagAgent:
                         collected_chunks,
                         seen_keys,
                         doc_ids=doc_ids,
-                        tainted=tainted_by_docs,
+                        tainted=tainted_by_docs or tainted_by_web,
                     )
                     tool_ms = (time.perf_counter() - t_tool) * 1000.0
                     step_label_map = {
@@ -2562,19 +2877,28 @@ class RagAgent:
         if not _user_requested_emojis(question):
             final_answer = strip_decorative_emojis(final_answer)
 
-        return AgentResult(
-            answer=final_answer,
-            thinking="\n\n".join(thinking_parts),
-            tool_calls=tool_logs,
-            retrieved_chunks=collected_chunks,
-            top_rerank_score=max_rerank_score,
-            latency_s=time.perf_counter() - start,
-            mode=a_mode if a_mode != "rag" else "agent",
-            provider=self.provider.name,
-            logprobs=final_logprobs,
-            progress_steps=steps,
-            auto_attributed_count=attr_count,
-            web_sources=web_sources,
+        return self._finalize_geo_result(
+            question,
+            AgentResult(
+                answer=final_answer,
+                thinking="\n\n".join(thinking_parts),
+                tool_calls=tool_logs,
+                retrieved_chunks=collected_chunks,
+                top_rerank_score=max_rerank_score,
+                latency_s=time.perf_counter() - start,
+                mode=a_mode if a_mode != "rag" else "agent",
+                provider=self.provider.name,
+                logprobs=final_logprobs,
+                progress_steps=steps,
+                auto_attributed_count=attr_count,
+                web_sources=web_sources,
+                geo_reference_hits=geo_hits,
+                geo_reference_latency_ms=geo_latency_ms,
+            ),
+            history=history,
+            assistant_mode=a_mode,
+            geo_hits=geo_hits,
+            geo_latency_ms=geo_latency_ms,
         )
 
     def ask(
@@ -2588,6 +2912,7 @@ class RagAgent:
         images: list[str] | None = None,
         doc_ids: list[str] | None = None,
         force_web_search: bool = False,
+        _turn_cache: dict[str, Any] | None = None,
     ) -> AgentResult:
         """Run agentic RAG, Data Analyst, or General Assistant mode."""
         t0 = time.perf_counter()
@@ -2625,6 +2950,7 @@ class RagAgent:
                     force_web_search=force_web_search,
                 )
             else:
+                turn_cache: dict[str, Any] = {}
                 try:
                     result = self._ask_agent(
                         question,
@@ -2635,6 +2961,7 @@ class RagAgent:
                         images=images,
                         doc_ids=doc_ids,
                         force_web_search=force_web_search,
+                        _turn_cache=turn_cache,
                     )
                 except (ToolUnsupportedError, ToolCallParseError):
                     result = self._ask_direct_non_rag(
@@ -2646,6 +2973,7 @@ class RagAgent:
                         images=images,
                         doc_ids=doc_ids,
                         force_web_search=force_web_search,
+                        prepared_turn=turn_cache or None,
                     )
         elif exec_mode == "direct" or (has_atts and self.store.total_chunks() == 0):
             result = self._ask_direct(
@@ -2762,6 +3090,16 @@ class RagAgent:
                     )
                 )
         top_score = max((float(h.get("rerank_score", 0.0)) for h in hits), default=0.0)
+        geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
+        if geo_hits:
+            steps.append(
+                _progress_step(
+                    "geo_ref",
+                    f"Matched {len(geo_hits)} verified Geo standard(s)",
+                    ms=geo_latency_ms,
+                    count=len(geo_hits),
+                )
+            )
         messages = self._build_direct_messages(
             question,
             history,
@@ -2769,6 +3107,7 @@ class RagAgent:
             attachment_context=attachment_context,
             images=images,
             has_direct_attachments=has_atts,
+            geo_context=geo_ctx,
         )
 
         yield {
@@ -2834,19 +3173,28 @@ class RagAgent:
                 "step": verify_step,
             }
 
-        result = AgentResult(
-            answer=final_answer,
-            thinking="".join(thinking_buf).strip(),
-            tool_calls=[],
-            retrieved_chunks=hits,
-            top_rerank_score=top_score,
-            latency_s=time.perf_counter() - t0,
-            mode="direct",
-            provider=self.provider.name,
-            logprobs=logprobs_buf,
-            progress_steps=steps,
-            auto_scoped=auto_scoped,
-            auto_attributed_count=attr_count,
+        result = self._finalize_geo_result(
+            question,
+            AgentResult(
+                answer=final_answer,
+                thinking="".join(thinking_buf).strip(),
+                tool_calls=[],
+                retrieved_chunks=hits,
+                top_rerank_score=top_score,
+                latency_s=time.perf_counter() - t0,
+                mode="direct",
+                provider=self.provider.name,
+                logprobs=logprobs_buf,
+                progress_steps=steps,
+                auto_scoped=auto_scoped,
+                auto_attributed_count=attr_count,
+                geo_reference_hits=geo_hits,
+                geo_reference_latency_ms=geo_latency_ms,
+            ),
+            history=history,
+            assistant_mode="rag",
+            geo_hits=geo_hits,
+            geo_latency_ms=geo_latency_ms,
         )
         yield {"type": "sources", "sources": serialize_sources(hits)}
         yield {"type": "done", "result": result}
@@ -2862,45 +3210,58 @@ class RagAgent:
         images: list[str] | None = None,
         doc_ids: list[str] | None = None,
         force_web_search: bool = False,
+        prepared_turn: dict[str, Any] | None = None,
     ) -> Iterator[dict[str, Any]]:
         yield {"type": "mode", "mode": assistant_mode}
         web_hits: list[dict[str, str]] = []
         web_ctx = ""
         local_hits: list[dict[str, Any]] = []
         local_ctx = ""
+        geo_hits: list[dict[str, Any]] = []
+        geo_latency_ms = 0.0
+        geo_ctx = ""
         steps: list[dict[str, Any]] = []
         eff_temp = self._effective_temperature(assistant_mode, "")
         eff_think = bool(self.config.think)
         if assistant_mode == "general":
             has_atts = bool((attachment_context or "").strip() or images)
-            if not has_atts and self.config.enable_web_search and should_prefetch_web(question, history=history, force=force_web_search):
-                yield {
-                    "type": "status",
-                    "stage": "searching",
-                    "text": "Searching the web...",
-                }
-            turn = self._prepare_general_turn(
-                question,
-                history=history,
-                attachment_context=attachment_context,
-                images=images,
-                doc_ids=doc_ids,
-                force_web_search=force_web_search,
-            )
+            if prepared_turn:
+                turn = prepared_turn
+            else:
+                if not has_atts and self.config.enable_web_search and should_prefetch_web(question, history=history, force=force_web_search):
+                    yield {
+                        "type": "status",
+                        "stage": "searching",
+                        "text": "Searching the web...",
+                    }
+                turn = self._prepare_general_turn(
+                    question,
+                    history=history,
+                    attachment_context=attachment_context,
+                    images=images,
+                    doc_ids=doc_ids,
+                    force_web_search=force_web_search,
+                )
             local_hits = turn["local_hits"]
             local_ctx = turn["local_ctx"]
             web_hits = turn["web_hits"]
             web_ctx = turn["web_ctx"]
+            geo_hits = list(turn.get("geo_hits") or [])
+            geo_latency_ms = float(turn.get("geo_latency_ms") or 0.0)
+            geo_ctx = str(turn.get("geo_ctx") or "")
             eff_temp = float(turn["temperature"])
             eff_think = bool(turn["think"])
             for st in turn["steps"]:
                 steps.append(st)
-                yield {
-                    "type": "status",
-                    "stage": "searching",
-                    "text": st["label"],
-                    "step": st,
-                }
+                if not prepared_turn:
+                    yield {
+                        "type": "status",
+                        "stage": "searching",
+                        "text": st["label"],
+                        "step": st,
+                    }
+        else:
+            geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
         messages = self._build_non_rag_messages(
             question,
             history,
@@ -2909,6 +3270,7 @@ class RagAgent:
             images=images,
             web_context=web_ctx,
             local_context=local_ctx,
+            geo_context=geo_ctx,
         )
         yield {
             "type": "status",
@@ -2974,18 +3336,27 @@ class RagAgent:
                 "step": verify_step,
             }
         top_score = max((float(h.get("rerank_score", 0.0)) for h in local_hits), default=0.0)
-        result = AgentResult(
-            answer=final_ans,
-            thinking="".join(thinking_buf).strip(),
-            tool_calls=[],
-            retrieved_chunks=local_hits,
-            top_rerank_score=top_score,
-            latency_s=time.perf_counter() - t0,
-            mode=assistant_mode,
-            provider=self.provider.name,
-            progress_steps=steps,
-            auto_attributed_count=attr_count,
-            web_sources=web_hits,
+        result = self._finalize_geo_result(
+            question,
+            AgentResult(
+                answer=final_ans,
+                thinking="".join(thinking_buf).strip(),
+                tool_calls=[],
+                retrieved_chunks=local_hits,
+                top_rerank_score=top_score,
+                latency_s=time.perf_counter() - t0,
+                mode=assistant_mode,
+                provider=self.provider.name,
+                progress_steps=steps,
+                auto_attributed_count=attr_count,
+                web_sources=web_hits,
+                geo_reference_hits=geo_hits,
+                geo_reference_latency_ms=geo_latency_ms,
+            ),
+            history=history,
+            assistant_mode=assistant_mode,
+            geo_hits=geo_hits,
+            geo_latency_ms=geo_latency_ms,
         )
         yield {"type": "sources", "sources": serialize_sources(local_hits)}
         yield {"type": "done", "result": result}
@@ -3119,15 +3490,26 @@ class RagAgent:
         max_rerank_score = 0.0
         final_answer = ""
         final_logprobs: list[dict[str, Any]] = []
-        tainted_by_docs = has_atts
+        history_has_doc_sources = any(
+            isinstance(m, dict) and bool(m.get("sources")) for m in (history or [])
+        )
+        tainted_by_docs = has_atts or history_has_doc_sources
+        tainted_by_web = False
         eff_temp = self._effective_temperature(a_mode, "")
         eff_think = bool(self.config.think)
         allow_emoji = _user_requested_emojis(question)
         pseudo_state: dict[str, Any] = {}
 
         general_intent = ""
+        prepared_general_turn: dict[str, Any] | None = None
+        geo_hits: list[dict[str, Any]] = []
+        geo_latency_ms = 0.0
         if a_mode == "general":
-            if not has_atts and self.config.enable_web_search and should_prefetch_web(question, history=history, force=force_web_search):
+            if (
+                not tainted_by_docs
+                and self.config.enable_web_search
+                and should_prefetch_web(question, history=history, force=force_web_search)
+            ):
                 yield {
                     "type": "status",
                     "stage": "searching",
@@ -3141,11 +3523,16 @@ class RagAgent:
                 doc_ids=doc_ids,
                 force_web_search=force_web_search,
             )
+            prepared_general_turn = turn
             general_intent = turn["intent"]
             eff_temp = float(turn["temperature"])
             eff_think = bool(turn["think"])
+            geo_hits = list(turn.get("geo_hits") or [])
+            geo_latency_ms = float(turn.get("geo_latency_ms") or 0.0)
             if turn["tainted"]:
                 tainted_by_docs = True
+            if turn.get("web_tainted"):
+                tainted_by_web = True
             for lh in turn["local_hits"]:
                 key = (lh["doc_id"], int(lh["chunk_index"]))
                 if key not in seen_keys:
@@ -3165,13 +3552,38 @@ class RagAgent:
             combined_ctx = "\n\n".join(
                 p
                 for p in (
+                    str(turn.get("geo_ctx") or "").strip(),
                     str(turn["local_ctx"] or "").strip(),
                     str(turn["web_ctx"] or "").strip(),
                     str(attachment_context or "").strip(),
                 )
                 if p
             )
-            if turn["local_ctx"] or turn["web_ctx"]:
+            if turn.get("geo_ctx") or turn["local_ctx"] or turn["web_ctx"]:
+                messages[-1] = _format_user_turn(
+                    question,
+                    attachment_context=combined_ctx,
+                    images=images,
+                )
+        else:
+            geo_hits, geo_latency_ms, geo_ctx = self._lookup_geo_reference(question)
+            if geo_ctx:
+                geo_step = _progress_step(
+                    "geo_ref",
+                    f"Matched {len(geo_hits)} verified Geo standard(s)",
+                    ms=geo_latency_ms,
+                    count=len(geo_hits),
+                )
+                steps.append(geo_step)
+                yield {
+                    "type": "status",
+                    "stage": "searching",
+                    "text": f"Matched {len(geo_hits)} verified Geo standard(s) ({geo_latency_ms:.1f} ms)",
+                    "step": geo_step,
+                }
+                combined_ctx = "\n\n".join(
+                    p for p in (geo_ctx.strip(), str(attachment_context or "").strip()) if p
+                )
                 messages[-1] = _format_user_turn(
                     question,
                     attachment_context=combined_ctx,
@@ -3306,7 +3718,7 @@ class RagAgent:
                     if tc.name in _EGRESS_TOOLS and tainted_by_docs:
                         tool_output, score = _TAINT_BLOCK_MSG, 0.0
                         blocked = True
-                    elif tc.name == "save_user_memory" and tainted_by_docs:
+                    elif tc.name == "save_user_memory" and (tainted_by_docs or tainted_by_web):
                         tool_output, score = _TAINT_MEMORY_BLOCK_MSG, 0.0
                         blocked = True
                     elif tc.name == "search_documents":
@@ -3404,6 +3816,8 @@ class RagAgent:
                                         except Exception:
                                             pass
                                     _record_stream_web_hits(ws_hits)
+                                    if ws_hits:
+                                        tainted_by_web = True
                                     if not ws_hits:
                                         tool_output = "No web results found."
                                     else:
@@ -3452,7 +3866,7 @@ class RagAgent:
                             collected_chunks,
                             seen_keys,
                             doc_ids=doc_ids,
-                            tainted=tainted_by_docs,
+                            tainted=tainted_by_docs or tainted_by_web,
                         )
                         tool_ms = (time.perf_counter() - t_tool) * 1000.0
                         if tc.name in {"query_table", "run_python_calc", "exact_text_search"}:
@@ -3595,19 +4009,28 @@ class RagAgent:
             if not allow_emoji:
                 final_answer = strip_decorative_emojis(final_answer)
 
-            result = AgentResult(
-                answer=final_answer,
-                thinking="\n\n".join(thinking_parts),
-                tool_calls=tool_logs,
-                retrieved_chunks=collected_chunks,
-                top_rerank_score=max_rerank_score,
-                latency_s=time.perf_counter() - t0,
-                mode=a_mode if a_mode != "rag" else "agent",
-                provider=self.provider.name,
-                logprobs=final_logprobs,
-                progress_steps=steps,
-                auto_attributed_count=attr_count,
-                web_sources=web_sources,
+            result = self._finalize_geo_result(
+                question,
+                AgentResult(
+                    answer=final_answer,
+                    thinking="\n\n".join(thinking_parts),
+                    tool_calls=tool_logs,
+                    retrieved_chunks=collected_chunks,
+                    top_rerank_score=max_rerank_score,
+                    latency_s=time.perf_counter() - t0,
+                    mode=a_mode if a_mode != "rag" else "agent",
+                    provider=self.provider.name,
+                    logprobs=final_logprobs,
+                    progress_steps=steps,
+                    auto_attributed_count=attr_count,
+                    web_sources=web_sources,
+                    geo_reference_hits=geo_hits,
+                    geo_reference_latency_ms=geo_latency_ms,
+                ),
+                history=history,
+                assistant_mode=a_mode,
+                geo_hits=geo_hits,
+                geo_latency_ms=geo_latency_ms,
             )
             if log_trace:
                 self._append_trace(question, result)
@@ -3631,6 +4054,7 @@ class RagAgent:
                     images=images,
                     doc_ids=doc_ids,
                     force_web_search=force_web_search,
+                    prepared_turn=prepared_general_turn,
                 )
                 if a_mode != "rag"
                 else self._stream_direct(

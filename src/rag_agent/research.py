@@ -29,6 +29,7 @@ from rag_agent.agent import (
     strip_decorative_emojis,
 )
 from rag_agent.duckdb_tool import execute_table_query, list_workspace_tables
+from rag_agent.store import EmbeddingMismatchError
 from rag_agent.tools_extra import enrich_web_results, search_research_web, search_web
 
 _DEFAULT_SEARCH_WEB = search_web
@@ -309,11 +310,17 @@ def generate_research_plan(
     if not allowed_sources:
         allowed_sources = ["local"]
 
+    # CaMeL isolation: local planner may see workspace/attached titles only (never document text),
+    # and omits prior chat history when web research is enabled so past doc excerpts cannot bleed into web queries.
     scope_desc = (
         f"Available sources: {', '.join(allowed_sources)}. "
-        f"Workspace/attached file names (titles only, do not invent contents): "
+        f"Workspace/attached file names (titles only, NEVER copy private filenames into web sub-questions): "
         f"{', '.join((att_list + doc_list)[:12]) or 'none'}."
     )
+    if effective_web:
+        plan_history: list[dict[str, Any]] = []
+    else:
+        plan_history = _pack_history_for_context(history, num_ctx=min(agent.config.num_ctx, 8192))[-4:]
     sys_msg = (
         "You are a precision Research Planner inside Nullis. Break the user's request into a clear, non-overlapping research plan. "
         "Return ONLY valid JSON matching this schema:\n"
@@ -323,7 +330,7 @@ def generate_research_plan(
         "Make web sub-questions keyword-rich and self-contained (never use pronouns like 'it' or 'they'). Do not use emojis."
     )
     msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
-    msgs.extend(_pack_history_for_context(history, num_ctx=min(agent.config.num_ctx, 8192))[-4:])
+    msgs.extend(plan_history)
     msgs.append(
         {
             "role": "user",
@@ -887,6 +894,7 @@ def run_research_stream(
 
             pool = ThreadPoolExecutor(max_workers=min(int(max_web_workers), len(batch_items)))
             cancelled_mid_batch = False
+            fut_map: dict[Any, Any] = {}
             try:
                 fut_map = {
                     pool.submit(
@@ -951,7 +959,12 @@ def run_research_stream(
                     yield _make_stopped()
                     return True
             finally:
-                pool.shutdown(wait=not cancelled_mid_batch, cancel_futures=cancelled_mid_batch)
+                has_unfinished = any(not f.done() for f in fut_map)
+                if cancelled_mid_batch or has_unfinished:
+                    cevent.set()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True, cancel_futures=False)
 
             _flush_ordered_records()
             return False
@@ -1037,6 +1050,8 @@ def run_research_stream(
                         top_k=min(5, agent.config.final_top_k),
                         doc_ids=doc_ids,
                     )
+                except EmbeddingMismatchError:
+                    raise
                 except Exception:
                     chunks = []
             table_summary = ""

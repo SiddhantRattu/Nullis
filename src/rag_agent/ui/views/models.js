@@ -32,6 +32,11 @@ function formatBytesMb(bytes) {
   return `${(b / 1024 ** 2).toFixed(1)} MB`;
 }
 
+function extractQuantBadge(filename) {
+  const match = String(filename || "").match(/(?:^|[-_.])(IQ\d+_[A-Z0-9]+|Q\d+_[A-Z0-9_]+|BF16|F16|MXFP4)(?:[.-]|$)/i);
+  return match ? match[1].toUpperCase() : "GGUF";
+}
+
 function activeJobFor(jobs, { kind, modelId, repoId, filename }) {
   return (jobs || []).find((j) => {
     if (!ACTIVE_STATUSES.has(j.status)) return false;
@@ -96,8 +101,9 @@ function renderSearchResults() {
         <tbody>
           ${_hfSearchResults
             .map((r) => {
+              const safeRepoUrl = `https://huggingface.co/${String(r.repo_id || "").split("/").map(encodeURIComponent).join("/")}`;
               const gatedHtml = r.gated
-                ? `<span class="badge badge-warn">Gated</span> <a href="https://huggingface.co/${esc(r.repo_id)}" target="_blank" rel="noopener" class="small">Accept License</a>`
+                ? `<span class="badge badge-warn">Gated</span> <a href="${esc(safeRepoUrl)}" target="_blank" rel="noopener noreferrer" class="small">Accept License</a>`
                 : '<span class="badge badge-ok">Open</span>';
               return `
                 <tr>
@@ -208,7 +214,9 @@ function renderCatalogAndInstalled(data) {
     const provLabel =
       activeProv === "huggingface"
         ? `Built-in Hugging Face (${activeModel || "none"})`
-        : `${activeProv} (${activeModel || "default"})`;
+        : activeProv === "magnitude"
+          ? `Magnitude (${activeModel || "default"})`
+          : `${activeProv} (${activeModel || "default"})`;
     const backendLabel = String(rt.backend || "installed").toUpperCase();
     const backendText = rt.binary_found
       ? `${rt.bundled ? "Bundled " : ""}${backendLabel}${rt.release_tag ? ` · ${rt.release_tag}` : ""}`
@@ -233,13 +241,18 @@ function renderCatalogAndInstalled(data) {
 
   const installBtn = $("btn-hf-install-runtime");
   if (installBtn) {
+    const hideInGeneralReady = Boolean(rt.binary_found && !rtJob);
     installBtn.classList.toggle("hidden", !downloadAllowed);
+    installBtn.classList.toggle("dev-only", hideInGeneralReady);
     installBtn.disabled = Boolean(rtJob) || !downloadAllowed;
-    installBtn.textContent = rtJob
-      ? `Installing (${Number(rtJob.progress_pct || 0).toFixed(0)}%)...`
-      : rt.binary_found
-        ? "Switch / Reinstall Engine"
-        : `Install Engine (${String(recBackend).toUpperCase()} rec.)`;
+    if (rtJob) {
+      installBtn.textContent = `Installing (${Number(rtJob.progress_pct || 0).toFixed(0)}%)...`;
+    } else if (rt.binary_found) {
+      installBtn.innerHTML =
+        '<span class="general-only">Engine Ready</span><span class="dev-only">Switch / Reinstall Engine</span>';
+    } else {
+      installBtn.innerHTML = `<span class="general-only">Prepare Engine</span><span class="dev-only">Install Engine (${esc(String(recBackend).toUpperCase())} rec.)</span>`;
+    }
   }
   $("btn-hf-stop-runtime")?.classList.toggle("hidden", !rt.running);
   $("btn-hf-use-ollama")?.classList.toggle("hidden", activeProv === "ollama");
@@ -299,6 +312,9 @@ function renderCatalogAndInstalled(data) {
         }
         if (item.active) return '<span class="badge badge-ok">ACTIVE IN CHAT</span>';
         if (item.installed) return `<button type="button" class="btn btn-primary btn-xs" data-hf-activate="${esc(item.filename)}">${esc(primaryLabel)}</button>`;
+        if (item.status === "in_training" || item.downloadable === false) {
+          return '<span class="badge badge-warn">In Training · Coming Soon</span>';
+        }
         return `<button type="button" class="btn btn-primary btn-xs" data-hf-download-id="${esc(item.id)}">Download (${esc(item.size_gb)} GB)</button>`;
       };
       const slots = [
@@ -373,6 +389,8 @@ function renderCatalogAndInstalled(data) {
             }
             <button type="button" class="btn btn-danger btn-xs" data-hf-delete="${esc(m.filename)}">Delete</button>
           `;
+        } else if (m.status === "in_training" || m.downloadable === false) {
+          actionsHtml = `<span class="badge badge-warn">In Training · Coming Soon</span>`;
         } else {
           actionsHtml = `<button type="button" class="btn btn-primary btn-xs" data-hf-download-id="${esc(m.id)}">Download (${esc(m.size_gb)} GB)</button>`;
         }
@@ -401,29 +419,47 @@ function renderCatalogAndInstalled(data) {
 
   renderQuantPanel();
 
+  const installed = data.installed_models || [];
+  const countBadge = $("hf-downloaded-count");
+  if (countBadge) {
+    const totalBytes = installed.reduce(
+      (sum, m) => sum + (Number(m.size_bytes || 0) || Math.round(Number(m.size_gb || 0) * 1024 ** 3)),
+      0
+    );
+    const label = `${installed.length} model${installed.length === 1 ? "" : "s"}`;
+    countBadge.textContent = installed.length && totalBytes ? `${label} · ${formatBytesMb(totalBytes)}` : label;
+    countBadge.className = `badge ${installed.length ? "badge-ok" : ""}`;
+  }
+
   const tbody = $("hf-installed-body");
   if (tbody) {
-    const installed = data.installed_models || [];
     if (!installed.length) {
+      const colSpan = appState.uiMode === "developer" ? 4 : 3;
       tbody.innerHTML =
-        '<tr><td colspan="4" class="muted small">No local .gguf models downloaded yet. Download one above to run offline even if Ollama stops.</td></tr>';
+        `<tr><td colspan="${colSpan}" class="muted small">No local .gguf models downloaded yet. Download one below to run offline even if Ollama stops.</td></tr>`;
     } else {
       tbody.innerHTML = installed
         .map((m) => {
           const isActive = activeProv === "huggingface" && activeModel === m.filename;
+          const quantTag = extractQuantBadge(m.filename);
+          const sizeLabel = m.size_bytes ? formatBytesMb(m.size_bytes) : `${esc(m.size_gb)} GB`;
           return `
             <tr>
-              <td><code>${esc(m.filename)}</code> ${isActive ? '<span class="badge badge-ok">ACTIVE</span>' : ""}</td>
-              <td>${esc(m.size_gb)} GB</td>
+              <td>
+                <code>${esc(m.filename)}</code>
+                <span class="badge">${esc(quantTag)}</span>
+                ${isActive ? '<span class="badge badge-ok">ACTIVE IN CHAT</span>' : ""}
+              </td>
+              <td>${esc(sizeLabel)}</td>
               <td class="muted small truncate dev-only" title="${esc(m.path)}">${esc(m.path)}</td>
-              <td class="row-gap">
+              <td><div class="row-gap">
                 ${
                   isActive
                     ? ""
-                    : `<button type="button" class="btn btn-primary btn-xs" data-hf-activate="${esc(m.filename)}">Use Model</button>`
+                    : `<button type="button" class="btn btn-primary btn-xs" data-hf-activate="${esc(m.filename)}">Use in Chat</button>`
                 }
                 <button type="button" class="btn btn-danger btn-xs" data-hf-delete="${esc(m.filename)}">Delete</button>
-              </td>
+              </div></td>
             </tr>
           `;
         })
@@ -477,7 +513,48 @@ function syncJobPolling(jobs) {
   }
 }
 
+async function refreshMagnitudeStatus() {
+  const badge = $("magnitude-status-badge");
+  const urlEl = $("magnitude-base-url");
+  const keyEl = $("magnitude-api-key");
+  const msgEl = $("magnitude-connect-msg");
+  if (!badge) return;
+  try {
+    const res = await apiJson("/api/providers/magnitude/status");
+    if (urlEl && !urlEl.dataset.dirty) {
+      urlEl.value = res.base_url || "http://127.0.0.1:10100/inference/v1";
+    }
+    if (keyEl) {
+      keyEl.placeholder = res.has_api_key
+        ? "Saved (leave blank to keep)"
+        : "Network Key (optional, from Magnitude)";
+    }
+    if (res.ok) {
+      const count = Number(res.model_count || 0);
+      badge.textContent = res.active ? `Active · ${count} models` : `Ready · ${count} models`;
+      badge.className = "badge badge-ok";
+      if (msgEl) {
+        const sample = (res.models || []).slice(0, 3).join(", ");
+        msgEl.textContent = count
+          ? `Magnitude server ready (${count} model${count === 1 ? "" : "s"}${sample ? `: ${sample}` : ""}).`
+          : "Magnitude server reachable (no models loaded yet).";
+      }
+    } else {
+      badge.textContent = res.active ? "Active · Offline" : "Offline (Optional)";
+      badge.className = `badge ${res.active ? "badge-warn" : ""}`.trim();
+      if (msgEl) {
+        msgEl.textContent =
+          "Optional external engine for running large / MoE models across VRAM + RAM + NVMe SSD.";
+      }
+    }
+  } catch {
+    badge.textContent = "Offline (Optional)";
+    badge.className = "badge";
+  }
+}
+
 async function loadHfModelsView() {
+  void refreshMagnitudeStatus();
   try {
     const data = await apiJson("/api/hf/catalog");
     renderCatalogAndInstalled(data);
@@ -492,14 +569,14 @@ export function registerModelsView() {
     id: "models",
     label: "Models (HF)",
     generalLabel: "AI Models",
-    icon: "📦",
+    icon: "M",
     iconHtml: icon("download"),
     order: 24,
     onActivate: () => loadHfModelsView(),
     render: (panel) => {
       panel.innerHTML = `
         <header class="topbar">
-          <h2><span class="general-only">Private AI Models</span><span class="dev-only">Built-in Hugging Face Models (GGUF)</span></h2>
+          <h2><span class="general-only">AI Models</span><span class="dev-only">Built-in Hugging Face Models (GGUF)</span></h2>
           <div class="topbar-group">
             <select id="hf-runtime-backend" class="dev-only" aria-label="Acceleration Backend" title="Choose GPU/CPU engine build">
               <option value="auto">Auto Backend</option>
@@ -507,23 +584,60 @@ export function registerModelsView() {
               <option value="vulkan">Vulkan (AMD / Intel / NVIDIA)</option>
               <option value="cpu">CPU Only</option>
             </select>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-hf-install-runtime"><span class="general-only">Prepare AI Engine</span><span class="dev-only">Install Engine</span></button>
-            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-stop-runtime"><span class="general-only">Pause AI Engine</span><span class="dev-only">Stop Engine (Free VRAM)</span></button>
-            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-use-ollama"><span class="general-only">Use Ollama Instead</span><span class="dev-only">Switch Back to Ollama</span></button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-hf-install-runtime"><span class="general-only">Prepare Engine</span><span class="dev-only">Install Engine</span></button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-stop-runtime"><span class="general-only">Pause Engine</span><span class="dev-only">Stop Engine (Free VRAM)</span></button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-hf-use-ollama">Switch Back to Ollama</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-hf-refresh">${icon("refresh")} Refresh</button>
           </div>
         </header>
 
         <div class="view-scroll">
           <div id="hf-active-jobs" class="hidden"></div>
+          <div id="hf-runtime-progress" class="card hidden mb-sm"></div>
 
-          <div class="card">
+          <div class="card dev-only mb-sm">
             <div class="row-between mb-sm">
-              <h3><span class="general-only">AI Engine</span><span class="dev-only">Local Engine &amp; Active Provider</span></h3>
-              <span class="muted small"><span class="general-only">Offline on your PC</span><span class="dev-only">Local llama-server or Ollama</span></span>
+              <h3>Local Engine &amp; Active Provider</h3>
+              <span class="muted small">Local llama-server or Ollama</span>
             </div>
             <div id="hf-runtime-summary" class="hw-grid">Loading runtime status...</div>
-            <div id="hf-runtime-progress" class="hidden mt-sm"></div>
+          </div>
+
+          <div class="card mt-md dev-only" id="magnitude-connect-card">
+            <div class="row-between mb-sm wrap">
+              <div>
+                <h3>Magnitude Local Engine</h3>
+                <span class="muted small">Run large / MoE models across GPU VRAM + RAM + NVMe SSD (optional external local engine)</span>
+              </div>
+              <span class="badge" id="magnitude-status-badge">Checking...</span>
+            </div>
+            <form id="magnitude-connect-form" class="row-gap" style="flex-wrap:wrap;">
+              <input type="text" id="magnitude-base-url" placeholder="http://127.0.0.1:10100/inference/v1" value="http://127.0.0.1:10100/inference/v1" style="flex:2;min-width:230px;" required>
+              <input type="password" id="magnitude-api-key" placeholder="Network Key (optional, from Magnitude)" style="flex:1.5;min-width:200px;">
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-magnitude-connect">Connect Magnitude</button>
+            </form>
+            <div id="magnitude-connect-msg" class="muted small mt-xs">Optional external engine for running large / MoE models across VRAM + RAM + NVMe SSD.</div>
+          </div>
+
+          <div class="card" id="hf-downloaded-section">
+            <div class="row-between mb-sm wrap">
+              <div class="row-gap" style="align-items:center;">
+                <h3><span class="general-only">Your Models</span><span class="dev-only">Downloaded Local Models</span></h3>
+                <span class="badge" id="hf-downloaded-count">0 models</span>
+              </div>
+              <div class="row-gap" style="align-items:center;">
+                <span class="muted small">Stored offline on this device</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-hf-jump-catalog">Browse Catalog</button>
+              </div>
+            </div>
+            <div class="table-wrap mt-sm">
+              <table class="data-table">
+                <thead>
+                  <tr><th><span class="general-only">Model</span><span class="dev-only">Filename</span></th><th>Size</th><th class="dev-only">Path</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="hf-installed-body"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="card mt-md dev-only">
@@ -541,13 +655,13 @@ export function registerModelsView() {
             </form>
           </div>
 
-          <div class="card mt-md">
+          <div class="card mt-md" id="hf-catalog-section">
             <div class="row-between mb-sm wrap">
               <div>
-                <h3>Recommended Models for Your PC</h3>
-                <span class="muted small"><span class="general-only">Matched to your RAM/VRAM — offline after download.</span><span class="dev-only">Auto-fit 8-tier GGUF catalog (multi-GPU &amp; MoE offload)</span></span>
+                <h3>Recommended Models</h3>
+                <span class="muted small"><span class="general-only">Matched to your hardware and private offline after download</span><span class="dev-only">Auto-fit 8-tier GGUF catalog (multi-GPU &amp; MoE offload)</span></span>
               </div>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-hf-check-catalog">${icon("refresh")} Check Catalog Updates</button>
+              <button type="button" class="btn btn-ghost btn-xs dev-only" id="btn-hf-check-catalog">${icon("refresh")} Check Catalog Updates</button>
             </div>
             <div id="hf-catalog-grid" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;"></div>
             <div class="row-between mt-sm general-only">
@@ -573,18 +687,6 @@ export function registerModelsView() {
               <button type="submit" class="btn btn-primary">Download GGUF</button>
             </form>
             <div id="hf-quant-panel" class="hidden"></div>
-          </div>
-
-          <div class="card mt-md">
-            <h3><span class="general-only">Downloaded Models</span><span class="dev-only">Downloaded Local Models</span></h3>
-            <div class="table-wrap mt-sm">
-              <table class="data-table">
-                <thead>
-                  <tr><th><span class="general-only">Model</span><span class="dev-only">Filename</span></th><th>Size</th><th class="dev-only">Path</th><th>Actions</th></tr>
-                </thead>
-                <tbody id="hf-installed-body"></tbody>
-              </table>
-            </div>
           </div>
         </div>
       `;
@@ -685,6 +787,9 @@ export function registerModelsView() {
         }
       });
       $("btn-models-open-dev")?.addEventListener("click", () => navigate("settings"));
+      $("btn-hf-jump-catalog")?.addEventListener("click", () => {
+        $("hf-catalog-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
 
       $("btn-hf-install-runtime")?.addEventListener("click", async () => {
         const backend = $("hf-runtime-backend")?.value || "auto";
@@ -721,11 +826,11 @@ export function registerModelsView() {
           await apiJson("/api/hf/runtime/stop", { method: "POST" }).catch(() => null);
           const patchPayload = { provider: "ollama" };
           const curModel = String(_hfLatestState?.active_model || appState.activeModel || "");
-          if (curModel.toLowerCase().endsWith(".gguf")) {
-            const ollamaRes = await apiJson(
-              "/api/models?provider=ollama&include_capabilities=false"
-            ).catch(() => ({ models: [] }));
-            const available = (ollamaRes.models || []).map((m) => m.name).filter(Boolean);
+          const ollamaRes = await apiJson(
+            "/api/models?provider=ollama&include_capabilities=false"
+          ).catch(() => ({ models: [] }));
+          const available = (ollamaRes.models || []).map((m) => m.name).filter(Boolean);
+          if (!curModel || !available.includes(curModel)) {
             const nonEmbed = available.find((n) => !/embed|bge|minilm/i.test(n));
             patchPayload.llm_model = nonEmbed || available[0] || "qwen3.5:4b";
           }
@@ -739,6 +844,75 @@ export function registerModelsView() {
           emit("app:refresh");
         } catch (err) {
           showToast(err.message || "Could not switch back to Ollama", "err");
+        }
+      });
+
+      $("magnitude-base-url")?.addEventListener("input", () => {
+        const urlEl = $("magnitude-base-url");
+        if (urlEl) urlEl.dataset.dirty = "1";
+      });
+
+      $("magnitude-connect-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const urlEl = $("magnitude-base-url");
+        const keyEl = $("magnitude-api-key");
+        const btn = $("btn-magnitude-connect");
+        const msgEl = $("magnitude-connect-msg");
+        const baseUrl = (urlEl?.value || "http://127.0.0.1:10100/inference/v1").trim();
+        const apiKey = keyEl?.value?.trim() || "";
+        if (!baseUrl) {
+          showToast("Enter the Magnitude OpenAI-compatible Base URL first.", "err");
+          return;
+        }
+        const prevText = btn?.textContent || "Connect Magnitude";
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Probing...";
+        }
+        try {
+          const testBody = {
+            provider: "magnitude",
+            magnitude_base_url: baseUrl,
+          };
+          if (apiKey) testBody.magnitude_api_key = apiKey;
+          const res = await apiJson("/api/providers/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(testBody),
+          });
+          if (!res.ok) {
+            const reason = res.error || "Connection refused";
+            if (msgEl) {
+              msgEl.textContent = `Magnitude server not reachable at ${baseUrl}. Start Magnitude locally and try again (${reason}).`;
+            }
+            showToast(`Magnitude server not reachable at ${baseUrl}.`, "err", 4500);
+            return;
+          }
+          const patchPayload = {
+            provider: "magnitude",
+            magnitude_base_url: baseUrl,
+          };
+          if (apiKey) patchPayload.magnitude_api_key = apiKey;
+          if (Array.isArray(res.models) && res.models.length && res.models[0]) {
+            patchPayload.llm_model = res.models[0];
+          }
+          await apiJson("/api/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patchPayload),
+          });
+          if (keyEl) keyEl.value = "";
+          if (urlEl) delete urlEl.dataset.dirty;
+          showToast("Connected to Magnitude", "ok");
+          emit("app:refresh");
+          await loadHfModelsView();
+        } catch (err) {
+          showToast(err.message || "Failed to connect to Magnitude", "err");
+        } finally {
+          if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = prevText;
+          }
         }
       });
 

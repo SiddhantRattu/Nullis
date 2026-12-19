@@ -3,3 +3,14 @@ Copyright 2026 Siddhant Rattu
 
 This product includes software developed by Siddhant Rattu.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Model & Standards Attributions:
+- Nullis Geo 4B (`siddhantrattu/Nullis-Geo-4B-GGUF`) is fine-tuned from Qwen/Qwen3-4B
+  developed by the Qwen Team / Alibaba Cloud and licensed under the Apache License, Version 2.0.
+- Nullis Apex Geo 135M (`siddhantrattu/nullis-apex-geo-135m`) and the offline Geo reference store
+  (`siddhantrattu/nullis-apex-geo-15b`) incorporate public-domain / open-standards definitions from
+  EPSG/PROJ, CF-Conventions 1.8, TDWG Darwin Core (`dwc:*`), STAC v1.0.0, WHO Drinking-Water
+  Guidelines, and 2024 US EPA Standards.
+- Optional Local Engine Interoperability: Nullis supports connecting to external local Magnitude
+  inference servers (https://github.com/magnitudedev/magnitude, Apache License, Version 2.0)
+  via OpenAI-compatible HTTP endpoints (`http://127.0.0.1:10100/inference/v1`).

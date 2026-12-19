@@ -41,9 +41,9 @@ const GUIDE_SECTIONS = [
     title: "General Mode vs. Developer Mode",
     summary: "Keep the interface clean by default, or unlock engineering controls whenever you want them.",
     bullets: [
-      "General Mode (Default): Plain-English labels and one-click presets for everyday reading, writing, spreadsheets, and document Q&A.",
-      "Developer Mode: Unlocks Benchmarks & Ablation, Self-Improve (GRPO/SEAL), Retrieval Debugger, Custom Hugging Face Repo/Quant pickers, and Templates & Admin.",
-      "Switch anytime in Settings or press Ctrl+K.",
+      "General Mode (Default): Automatically pre-configures everything except your AI model (CPU ONNX embeddings & reranking, scanned-PDF OCR, safe context size, and local privacy) with a clean minimal sidebar.",
+      "Developer Mode: Unlocks Benchmarks & Ablation, Self-Improve (GRPO/SEAL), Retrieval Debugger, Magnitude & Custom Hugging Face Repo/Quant pickers, and Templates & Admin.",
+      "Switch anytime in Settings or press Ctrl+K. Switching back to General Mode restores optimal non-model defaults while keeping your chosen AI model.",
     ],
     actions: [{ label: "Open Settings", view: "settings" }],
   },
@@ -119,8 +119,25 @@ const GUIDE_SECTIONS = [
     summary: "Download once and run 100% offline with zero subscriptions or cloud data sharing.",
     bullets: [
       "Follow the Fit Badge: Nullis checks your computer's graphics card and memory and labels each option so you pick one that runs smoothly.",
-      "Use Built-In AI or Ollama: Start right inside AI Models with zero separate setup, or switch to Ollama anytime.",
-      "Low Memory? Choose a smaller recommended model in AI Models or switch to 'Fast & Lightweight' in Settings.",
+      "Use Built-In AI, Ollama, or Magnitude: Start right inside AI Models with zero separate setup, switch to Ollama anytime, or connect an external Magnitude server for large/MoE models.",
+      "Low Memory? Choose a smaller recommended model in AI Models, try Magnitude for VRAM+RAM+SSD offloading, or switch to 'Fast & Lightweight' in Settings.",
+    ],
+    actions: [
+      { label: "Open AI Models", view: "models" },
+      { label: "Open Settings", view: "settings" },
+    ],
+  },
+  {
+    id: "magnitude-engine",
+    category: "models",
+    mode: "both",
+    badge: "VRAM + RAM + SSD",
+    title: "Magnitude Local Engine (Large & MoE Models)",
+    summary: "Optional external local inference engine for spreading large dense and MoE models across GPU VRAM, system RAM, and NVMe SSD.",
+    bullets: [
+      "What Magnitude Does: Runs oversized or MoE open-weight models locally without requiring all weights to fit strictly inside GPU VRAM.",
+      "How to Connect: Start Magnitude locally, then open AI Models -> Magnitude Local Engine (default URL http://127.0.0.1:10100/inference/v1) or select provider 'magnitude' in Settings with your optional Network Key.",
+      "Safe Probe-First Switching: Clicking Connect Magnitude checks /models before updating your active provider, keeping your current engine untouched if Magnitude is offline.",
     ],
     actions: [
       { label: "Open AI Models", view: "models" },
@@ -146,11 +163,11 @@ const GUIDE_SECTIONS = [
     category: "models",
     mode: "dev",
     badge: "8 GB VRAM",
-    title: "Built-In HF GGUF Models, Ollama & VRAM Tuning",
-    summary: "Run GGUF models directly with managed llama-server or Ollama while keeping GPU VRAM headroom.",
+    title: "Built-In HF GGUF Models, Ollama, Magnitude & VRAM Tuning",
+    summary: "Run GGUF models directly with managed llama-server, Ollama, or Magnitude while keeping GPU VRAM headroom.",
     bullets: [
-      "Built-In HF Hub: Search Hugging Face GGUF repos, inspect quants vs GPU VRAM / RAM, pause/resume downloads, set HF_TOKEN for gated models, and switch back to Ollama in one click.",
-      "CPU Pure-ONNX Offload: Embeddings and cross-encoder/ettin-reranker-32m-v1 run on CPU RAM so your chat LLM remains pinned in 8 GB GPU VRAM.",
+      "Built-In HF Hub: Search Hugging Face GGUF repos, inspect quants vs GPU VRAM / RAM, pause/resume downloads, set HF_TOKEN for gated models, and switch cleanly between Built-in HF, Ollama, and Magnitude (http://127.0.0.1:10100/inference/v1).",
+      "CPU Pure-ONNX Offload: Embeddings and cross-encoder/ettin-reranker-32m-v1 run on CPU RAM so your chat LLM stays pinned in 8 GB GPU VRAM.",
       "Ollama KV Cache Provisioning: Enable OLLAMA_FLASH_ATTENTION=1 and q8_0/q4_0 KV cache quantization from Settings to unlock 16K-32K context windows safely on 8 GB GPUs.",
     ],
     actions: [
@@ -179,12 +196,13 @@ const GUIDE_SECTIONS = [
     id: "compliance-mcp",
     category: "compliance",
     mode: "dev",
-    badge: "v0.2.5",
-    title: "EU AI Act Art. 50 Provenance, Local MCP & GRPO",
-    summary: "Cryptographic export signatures, read-only local MCP access, and restraint-safe fine-tuning.",
+    badge: "v0.2.6",
+    title: "EU AI Act Art. 50 Provenance, Local MCP & Security",
+    summary: "Cryptographic export signatures, read-only local MCP access, loopback hardening, and GRPO exports.",
     bullets: [
       "EU AI Act Art. 50 Provenance: Sign Markdown, DOCX (customXml OPC part), and PDF exports with Ed25519 keys and verify offline via nullis verify-export.",
       "Hardened Read-Only Local MCP Server: Start nullis mcp --transport stdio or HTTP on 127.0.0.1 with SHA-256 tool schema pins, Bearer token verification, and OWASP MCP08 audit logging.",
+      "Windows & Ubuntu Security Hardening: Loopback Origin guards, optional RAG_API_TOKEN auth, DuckDB pre-load lock, POSIX RLIMIT / sandboxed Python calc, and SSRF-checked downloads.",
       "Restraint-Safe GRPO & SEAL: Self-Improvement defaults to verifiable-reward GRPO with SEAL study edits, automatic PII scrubbing, and eval prompt hash decontamination.",
     ],
     cmd: "nullis verify-export report.docx && nullis mcp --transport stdio --workspace default",
@@ -200,6 +218,8 @@ const GUIDE_SECTIONS = [
       "Ctrl+K — Open Command Palette (jump to views, switch workspaces, toggle General/Developer mode, reconnect AI provider).",
       "Ctrl+B — Collapse or expand the left navigation sidebar.",
       "Ctrl+Shift+L — Cycle color theme (Auto -> Light -> Dark).",
+      "Windows Launch: .\\.venv\\Scripts\\python.exe -m rag_agent desktop (or .\\launch_app.ps1).",
+      "Ubuntu Linux Launch: ./launch_linux.sh (Browser UI at 127.0.0.1:8420) or ./launch_linux.sh --native (GTK/WebKit2).",
       "CLI Commands: desktop, serve, status, ingest, sync, search, query, chat, extract, verify-export, mcp, eval, benchmark-pillars, finetune-export, audit, workspace, config.",
     ],
     cmd: ".\\.venv\\Scripts\\python.exe -m rag_agent desktop",
@@ -222,13 +242,13 @@ const GUIDE_SECTIONS = [
     category: "troubleshooting",
     mode: "dev",
     badge: "Developer Help",
-    title: "Developer Troubleshooting",
-    summary: "Quick fixes for Windows permissions, vault locks, embedder switches, and VRAM stability.",
+    title: "Developer Troubleshooting (Windows & Ubuntu Linux)",
+    summary: "Quick fixes for Windows permissions, Ubuntu libraries, embedder switches, and VRAM stability.",
     bullets: [
-      "Smart App Control (os error 4551): Always invoke CLI commands via .\\.venv\\Scripts\\python.exe -m rag_agent ... with the leading backslash instead of .venv\\Scripts\\*.exe shims.",
-      "HTTP 423 Vault Locked: Unlock your encrypted workspace in Pro Suite before indexing documents, deleting files, or creating Review Matrix / Reconcile runs.",
+      "Windows Smart App Control (os error 4551): Always invoke CLI commands via .\\.venv\\Scripts\\python.exe -m rag_agent ... with the leading backslash instead of .venv\\Scripts\\*.exe shims.",
+      "Ubuntu Linux OpenCV / GTK libraries: Run bash scripts/install_linux.sh (adds libgl1/libglib2.0-0) and use ./launch_linux.sh (--browser) on headless/Wayland setups.",
       "EmbeddingMismatchError: After changing embed_provider or embed_model, rebuild the workspace once with ingest --workspace <name> --force.",
-      "AI Provider Offline Banner: Click Reconnect in the top banner or open Models (HF) to use built-in local GGUF inference.",
+      "AI Provider Offline Banner: Click Reconnect in the top banner or open Models (HF) to use built-in local GGUF inference or Magnitude.",
     ],
     cmd: ".\\.venv\\Scripts\\python.exe -m rag_agent ingest --workspace default --force",
   },
@@ -341,9 +361,10 @@ export function registerGuideView() {
   registerView({
     id: "guide",
     label: "User Guide",
-    icon: "📖",
+    icon: "?",
     iconHtml: icon("guide"),
     order: 90,
+    hideInGeneralSidebar: true,
     onActivate: () => {
       renderCategoryTabs();
       renderGuideCards();
@@ -352,7 +373,7 @@ export function registerGuideView() {
       panel.innerHTML = `
         <header class="topbar">
           <div>
-            <h2><span class="general-only">How to Use Nullis</span><span class="dev-only">Nullis User Guide (v0.2.5)</span></h2>
+            <h2><span class="general-only">How to Use Nullis</span><span class="dev-only">Nullis User Guide (v0.2.6)</span></h2>
             <div class="muted small" id="guide-count">${visibleSections().length} topics</div>
           </div>
           <div class="topbar-group">

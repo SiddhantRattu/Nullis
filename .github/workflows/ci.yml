@@ -34,8 +34,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
 
+      - name: Check Linux shell scripts syntax & LF endings
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/install_linux.sh launch_linux.sh
+          python3 -c "
+          from pathlib import Path
+          for p in ('scripts/install_linux.sh', 'launch_linux.sh'):
+              data = Path(p).read_bytes()
+              assert b'\r\n' not in data, f'CRLF found in {p}'
+          print('LINUX_SCRIPTS_OK')
+          "
+
       - name: Install dependencies
         run: uv sync --python ${{ matrix.python-version }}
+
+      - name: Byte-compile source and tests
+        run: uv run --no-sync python -m compileall -q src tests
 
       - name: Verify core imports
         run: uv run --no-sync python -c "import cv2, rapidocr_onnxruntime, onnxruntime, rag_agent; print('CORE_IMPORTS_OK')"

@@ -2,13 +2,13 @@
   <img src="assets/nullis-icon.svg" alt="Nullis" width="56" height="56">
 </p>
 
-# Nullis User Guide (`v0.2.5`)
+# Nullis User Guide (`v0.2.6`)
 
-Welcome to **Nullis (`v0.2.5`)** — a 100% free, open-source (`Apache-2.0`), local-first agentic Hybrid RAG desktop workbench and CLI suite built by **Siddhant Rattu**. Run completely offline using either the **built-in Hugging Face GGUF Model Hub (`llama-server`)** or **Ollama** (or connect **Nullis Apex Geo** in the toggleable **Nullis Geo** section), backed by single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, read-only embedded DuckDB SQL analytics, pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`), **CiteFix** + conformal **Trust Score** verification, **4 specialized Chat Modes** (**General Chat** with Quick Replies, **Ask My Files**, **Spreadsheets & Charts**, and **Deep Research** with an editable human-in-the-loop plan checkpoint), deterministic anti-hallucination URL/citation guards, EU AI Act Art. 50 Ed25519 export provenance, a hardened read-only local MCP server, and clickable PDF page previews (`[filename, p.X]`).
+Welcome to **Nullis (`v0.2.6`)** — a 100% free, open-source (`Apache-2.0`), local-first agentic Hybrid RAG desktop workbench and CLI suite built by **Siddhant Rattu**. Run completely offline using the **built-in Hugging Face GGUF Model Hub (`llama-server`)**, **Ollama**, or **Magnitude** (`http://127.0.0.1:10100/inference/v1` for large/MoE models spread across VRAM + RAM + NVMe SSD; plus **Nullis Apex Geo** in the toggleable **Nullis Geo** section), backed by single-file `sqlite-vec` + `FTS5` / quantized shortlist cascade retrieval, read-only embedded DuckDB SQL analytics, pure-ONNX cross-encoder reranking (`cross-encoder/ettin-reranker-32m-v1`), **CiteFix** + conformal **Trust Score** verification, **4 specialized Chat Modes** (**General Chat** with Quick Replies, **Ask My Files**, **Spreadsheets & Charts**, and **Deep Research** with an editable human-in-the-loop plan checkpoint), deterministic anti-hallucination URL/citation guards, EU AI Act Art. 50 Ed25519 export provenance, a hardened read-only local MCP server, and clickable PDF page previews (`[filename, p.X]`).
 
 > **In-App User Guide:** Every installation also includes an interactive **User Guide** view inside the desktop/web sidebar (available in both **General** and **Developer** modes) with instant topic search, category filters, one-click navigation buttons, and copyable CLI snippets.
 
-> **Windows command convention:** Invoke the Python CLI from the repository root with a leading `.\` (e.g., `.\.venv\Scripts\python.exe -m rag_agent ...`). This prevents PowerShell module lookup confusion and avoids Windows Smart App Control `os error 4551` on unsigned `.venv\Scripts\*.exe` shims.
+> **Platform command convention:** On **Windows PowerShell**, invoke the Python CLI from the repository root with a leading `.\` (e.g., `.\.venv\Scripts\python.exe -m rag_agent ...`) to avoid PowerShell module confusion and Windows Smart App Control `os error 4551` on unsigned `.venv\Scripts\*.exe` shims. On **Ubuntu / Linux**, use `uv run --no-sync python -m rag_agent ...` or `./.venv/bin/python -m rag_agent ...`.
 
 ---
 
@@ -29,20 +29,20 @@ Welcome to **Nullis (`v0.2.5`)** — a 100% free, open-source (`Apache-2.0`), lo
 ## 1. Prerequisites, Installation & First Launch
 
 ### System Prerequisites
-- **Operating System:** Windows 11 (recommended for Desktop, MSIX Store package, Explorer right-click integration & DPAPI Vault) or Linux (`ubuntu-latest` verified; install `libgl1` and `libglib2.0-0` on headless Ubuntu/Debian if RapidOCR OpenCV is used).
+- **Operating System:** **Windows 11** (Desktop app, Inno Setup installer, MSIX Store package, Explorer right-click integration) or **Linux — Ubuntu 22.04 / 24.04 LTS & Debian** (`ubuntu-latest` CI verified; `./scripts/install_linux.sh` installs `libgl1`, `libglib2.0-0`, `libsm6`, `libxext6`, `libxrender1` for OpenCV / RapidOCR and optional GTK3/WebKit2GTK libs).
 - **Python:** System **Python 3.12+** (tested on Python 3.12 and 3.14).
-- **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`).
-- **Core Runtime Stack (installed automatically via `uv sync`):** `duckdb>=1.2.0`, `sqlite-vec>=0.1.6`, `onnxruntime`, `tokenizers`, `huggingface-hub`, `rapidocr-onnxruntime`, `pymupdf4llm`, `openpyxl`, `python-docx`, `python-pptx`, `rank-bm25`, `fastapi`, `pywebview`, `pystray`, `cryptography>=43.0.0`.
-- **Hardware:** Scales cleanly from **8 GB RAM / 8 GB VRAM laptops** up to **1,000 GB workstation/server memory** via **Brain Picker** hardware profiles. CPU pure-ONNX embeddings + CPU ONNX reranking eliminate VRAM swapping on 8 GB GPUs.
+- **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (Windows: `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` | Ubuntu/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
+- **Core Runtime Stack (installed automatically via `uv sync`):** `duckdb>=1.2.0`, `sqlite-vec>=0.1.6`, `onnxruntime`, `tokenizers`, `huggingface-hub`, `rapidocr-onnxruntime`, `pymupdf4llm`, `openpyxl`, `python-docx`, `python-pptx`, `rank-bm25`, `fastapi`, `pywebview`, `pystray`, `cryptography>=43.0.0`, `pydantic-monty>=1.0.0`.
+- **Hardware:** Scales cleanly from **8 GB RAM / 8 GB VRAM laptops** (or CPU-only machines) up to **1,000 GB workstation/server memory** via **Brain Picker** hardware profiles. Supports **NVIDIA CUDA** and **AMD/Intel Vulkan** GPUs on both Windows and Linux. CPU pure-ONNX embeddings + CPU ONNX reranking eliminate VRAM swapping on 8 GB GPUs.
 
-### Step 1: Clone & Bootstrap Nullis on Windows
+### Step 1A: Clone & Bootstrap Nullis on Windows 11
 ```powershell
 git clone https://github.com/SiddhantRattu/Nullis.git
 cd Nullis
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
 
-Manual `uv` setup:
+Manual `uv` setup (Windows):
 ```powershell
 uv sync --python-preference only-system
 .\.venv\Scripts\python.exe -m rag_agent status
@@ -50,9 +50,37 @@ uv sync --python-preference only-system
 .\.venv\Scripts\python.exe -m rag_agent ingest --workspace default
 ```
 
-Confirm `Vector Backend` reports `sqlite-vec` in `status`.
+### Step 1B: Clone & Bootstrap Nullis on Linux (Ubuntu 22.04 / 24.04 LTS)
+```bash
+git clone https://github.com/SiddhantRattu/Nullis.git
+cd Nullis
+
+# Installs OpenCV/RapidOCR runtime libraries, uv, Python 3.12, and syncs .venv
+bash scripts/install_linux.sh
+
+# Optional: also install native GTK3/WebKit2GTK window support & Ubuntu Applications menu entry
+# bash scripts/install_linux.sh --native --desktop-entry
+```
+
+Manual `uv` setup (Ubuntu / Debian):
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  git curl ca-certificates libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"
+
+uv sync --python 3.12
+uv run --no-sync python -m rag_agent status
+uv run --no-sync python -m rag_agent init-samples
+uv run --no-sync python -m rag_agent ingest --workspace default
+```
+
+Confirm `Vector Backend` reports `sqlite-vec` in `status`. On Linux, settings live in `~/.config/nullis/config.json` (respecting `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME`).
 
 ### Step 2: Launch Desktop App (Single-Instance)
+
+#### Windows 11
 ```powershell
 # Native PyWebView desktop window + tray icon (closing X exits cleanly)
 .\.venv\Scripts\python.exe -m rag_agent desktop
@@ -64,7 +92,19 @@ Confirm `Vector Backend` reports `sqlite-vec` in `status`.
 .\.venv\Scripts\python.exe -m rag_agent desktop --browser
 ```
 
-Nullis enforces a single-instance lock per port (`8420`): launching the app while it is already running brings the open window to the foreground instead of spawning a second tray icon or server.
+#### Linux (Ubuntu / Debian)
+```bash
+# Recommended: launch server and open Web UI in default browser (http://127.0.0.1:8420)
+./launch_linux.sh
+
+# Native GTK3 / WebKit2GTK desktop window (requires scripts/install_linux.sh --native)
+./launch_linux.sh --native
+
+# Headless FastAPI backend + Web UI (for SSH/servers)
+./launch_linux.sh --serve
+```
+
+Nullis enforces a single-instance lock per port (`8420`) using a Win32 named mutex on Windows and POSIX `flock` on Linux: launching the app while it is already running focuses the existing instance instead of spawning a duplicate server.
 
 Optional Windows shortcuts & Explorer menu:
 - **Start Menu & Desktop Shortcuts:** `powershell -ExecutionPolicy Bypass -File .\scripts\create_shortcuts.ps1`
@@ -81,8 +121,8 @@ Nullis serves a **Warm Editorial Proof Studio** interface (**Auto / Light / Dark
 - **Interactive Tour (`Proof Tour`):** Built-in walkthrough highlighting citations, source previews, and mode controls.
 
 ### General Mode (Default) vs. Developer Mode
-- **General Mode (Default):** Minimal, plain-English UI presenting clean hardware-safe **Brain Picker** profiles, simple toggles, model/template pickers, **AI Models**, and unlimited **Extract to Table**.
-- **Developer Mode:** Switch anytime in **Settings** (`ui_mode = "developer"`) or via `Ctrl+K` Command Palette to unlock full context/chunk/OCR parameters, Retrieval Debugger, **Benchmarks**, **Self-Improve (HF)**, and **Templates & Admin**.
+- **General Mode (Default — Zero-Config):** Automatically pre-configures everything except your AI model choice — CPU pure-ONNX embeddings & reranking, `RapidOCR` scanned-PDF reading, hardware-safe `num_ctx` (clamped `4096–16384`), `auto` RAG routing, sandboxed Python math, and offline-by-default privacy — while presenting a clean 4-item sidebar (**Chat**, **My Files**, **AI Models**, **Settings**). You can still open **Extract to Table** or **User Guide** anytime via `Ctrl+K` or Settings.
+- **Developer Mode:** Switch anytime in **Settings** (`ui_mode = "developer"`) or via `Ctrl+K` Command Palette to unlock full context/chunk/OCR parameters, the **Magnitude** connect card, **Extract to Table** and **User Guide** sidebar tabs, Retrieval Debugger, **Benchmarks**, **Self-Improve (HF)**, and **Templates & Admin**. Switching back to **General Mode** automatically restores optimal non-model defaults while preserving your chosen AI provider and model.
 
 ### Views Overview
 
@@ -90,10 +130,10 @@ Nullis serves a **Warm Editorial Proof Studio** interface (**Auto / Light / Dark
 | --- | :---: | --- |
 | **Chat** | All Modes | Streaming **4-Mode Switch** (**General Chat** default, **Ask My Files**, **Spreadsheets & Charts**, **Deep Research** with editable plan checkpoint), **Quick Replies**, follow-up steer chips, **Trust Score** + **CiteFix** badges, **User Memory** drawer, interactive SVG charts, visual PDF Source Inspector, **Evidence Locker**, & Art. 50 signed exports |
 | **Knowledge Base (`My Files`)** | All Modes | Workspace/Project management (create/activate/delete), drag-and-drop upload, OCR/Vision/Contextual/Late Chunking toggles, Watchdog sync status, indexed files, and (Dev Mode) Retrieval Debugger |
-| **Models (HF) (`AI Models`)** | All Modes | Built-in Hugging Face GGUF Model Hub, live HF repo search, custom quant selector + **Brain Picker** hardware fit badges (`8 GB`–`1,000 GB`), `llama-server` backend installer (`CUDA`/`Vulkan`/`Metal`/`CPU`, `--mmproj`), and `Switch Back to Ollama` |
+| **Models (HF) (`AI Models`)** | All Modes | Built-in Hugging Face GGUF Model Hub, live HF repo search, custom quant selector + **Brain Picker** hardware fit badges (`8 GB`–`1,000 GB`), `llama-server` backend installer (`CUDA`/`Vulkan`/`Metal`/`CPU`, `--mmproj`), optional **Magnitude** local engine connection card, and `Switch Back to Ollama` |
 | **Batch Extract (`Extract to Table`)** | All Modes | Structured schema extraction across all active documents in your workspace into downloadable CSV tables |
 | **Nullis Geo** | All Modes | Toggleable On/Off scientific & geospatial suite (`enable_nullis_geo`), Five-Pillar workflows, `-9999` sentinel QA/QC, Watershed Sample Lab, and local **Nullis Apex Geo** checkpoint bridge |
-| **Settings** | All Modes | Hardware **Brain Picker** & General presets vs. Developer parameter form, Ollama/HF/OpenAI-Compat switching, CPU ONNX & OCR presets, **Ollama KV Cache** tuning, **Reconnect**, and Theme |
+| **Settings** | All Modes | Hardware **Brain Picker** & General presets vs. Developer parameter form, Ollama/HF/Magnitude/OpenAI-Compat switching, CPU ONNX & OCR presets, **Ollama KV Cache** tuning, **Reconnect**, and Theme |
 | **Self-Improve (HF)** | Developer Mode | Inspect 👍/👎 & corrected answers and export restraint-safe GRPO / SEAL / ShareGPT / Alpaca / OpenAI / SFT / DPO ZIP bundles for Unsloth |
 | **Benchmarks** | Developer Mode | Displays the verified `v0.2.2` performance baseline (`eval/results_performance.json`) and runs live single-file ablations or the **4-Pillar Public Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`) |
 | **Templates & Admin** | Developer Mode | Domain templates, Windows Explorer integration, and SHA-256 audit log viewer/verifier |
@@ -122,6 +162,13 @@ If Ollama is not installed or is offline, Nullis can download and run GGUF model
    - If your workspace uses `embed_provider = "ollama"` on an empty workspace while Ollama is offline, Nullis automatically switches embeddings to CPU pure-ONNX (`nomic-ai/nomic-embed-text-v1.5`) so you can index documents immediately with zero external dependencies.
 5. **Switching Back to Ollama:**
    - Click **Switch Back to Ollama** at the top of **Models (HF)**. Nullis stops `llama-server`, switches `provider` to `ollama`, and automatically replaces any `.gguf` filename in `llm_model` with a valid installed Ollama chat model.
+
+### Using Magnitude (VRAM + RAM + NVMe SSD Local Engine)
+If you want to run large 30B–100B+ dense or MoE models on a laptop or desktop with limited VRAM, you can connect Nullis to an external [Magnitude](https://github.com/magnitudedev/magnitude) (`Apache-2.0`) local inference server. Magnitude spreads model weights across GPU VRAM, system RAM, and NVMe SSD while exposing a standard OpenAI-compatible API.
+
+1. Start **Magnitude** locally and load a model (default OpenAI-compatible URL: `http://127.0.0.1:10100/inference/v1`).
+2. In Nullis, open **AI Models** (`Models (HF)`) -> **Magnitude Local Engine**, verify the Base URL (`http://127.0.0.1:10100/inference/v1`), and paste your optional **Network Key** if authentication is enabled in Magnitude.
+3. Click **Connect Magnitude** (or configure `provider = magnitude` in **Settings** via `RAG_MAGNITUDE_BASE_URL` and `RAG_MAGNITUDE_API_KEY`). Nullis probes `/models` first before saving or switching providers, so your active chat engine never breaks if Magnitude is offline.
 
 ---
 
@@ -210,7 +257,12 @@ Nullis provides a **4-Mode Chat Switch** directly above the composer (persisted 
 
 - **Restraint-Safe GRPO/SEAL Self-Improvement (`Self-Improve (HF)` / `finetune-export`):** Rate messages (`1–5` stars), record expected corrections, and export bundles defaulting to verifiable-reward **GRPO** with **SEAL** atomic study edits (`seal_study_edits.jsonl`), automatic PII scrubbing, benchmark prompt hash decontamination (`eval/` + `eval/pillars/`), and restraint balance warnings.
 - **Verified `v0.2.2` Benchmark Baseline & 4-Pillar Suite:** Run custom benchmark JSON sets, the built-in **4-Pillar Suite** (`FRAMES`, `Legal`, `FinanceBench`, `KramaBench`), or the full reproducible suite via `.\.venv\Scripts\python.exe scripts\run_benchmarks.py` -> [eval/results_performance.json](../eval/results_performance.json) (surfaced inside Developer **Benchmarks**). Measured `v0.2.2` baseline (`qwen3.5:4b`, `think=False`, `rag_mode=direct`, `cross-encoder/ettin-reranker-32m-v1`): **100.0%** Retrieval Recall@5 (`MRR@5 = 1.000`), **100.0%** Sample QA Answerable Keyword Accuracy (vs. **31.9%** raw baseline), **100.0%** Unanswerable Refusal Accuracy (`0` hallucinations), **75.0%** 4-Pillar Avg Pass Rate (**100.0%** on KramaBench), and sub-millisecond (`0.041 ms`) CiteFix + Trust Score calibration.
-- **Zero-VRAM CPU Embeddings & KV Cache Auto-Tuning:** Keep Ollama/GGUF chat weights pinned in 8 GB GPU VRAM by setting `embed_provider = "onnx"` and `reranker_device = "cpu"`. On Ollama, setting `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`) lets **Settings** safely unlock `16K–32K` context (`recommended_num_ctx`) while preventing CUDA crash `0xc0000409`. On high-memory machines (`64 GB–1,000 GB`), **Brain Picker** unlocks larger context windows and heavyweight GGUF quants automatically.
+- **Zero-VRAM CPU Embeddings & KV Cache Auto-Tuning:** Keep Ollama/GGUF chat weights pinned in 8 GB GPU VRAM by setting `embed_provider = "onnx"` and `reranker_device = "cpu"`. On Ollama, setting `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`) lets **Settings** safely unlock `16K–32K` context (`recommended_num_ctx`) while preventing CUDA crash `0xc0000409`. On Ubuntu Linux with `systemd`, add those variables via `sudo systemctl edit ollama` under `[Service]` (`Environment="OLLAMA_FLASH_ATTENTION=1"` and `Environment="OLLAMA_KV_CACHE_TYPE=q8_0"`) then run `sudo systemctl restart ollama`. On high-memory machines (`64 GB–1,000 GB`), **Brain Picker** unlocks larger context windows and heavyweight GGUF quants automatically.
+
+### Local Security & Privacy Hardening
+- **Loopback Isolation & Optional API Auth (`RAG_API_TOKEN`):** Nullis binds to `127.0.0.1:8420`, validates browser `Origin`/`Referer` headers on mutating endpoints to block cross-site CSRF from other browser tabs, and supports optional `RAG_API_TOKEN` Bearer authentication for shared workstations or headless Linux servers.
+- **Sandboxed Tool Execution:** DuckDB locks configuration (`enable_external_access = false`, `lock_configuration = true`) *before* scanning any table, `run_python_calc` enforces AST allowlists plus `pydantic-monty` / POSIX `RLIMIT_*` memory & timeout caps, and Hugging Face / `llama-server` downloads enforce trusted-host redirect checks and safe archive extraction (blocking path traversal and symlink escapes).
+- **Private Local Storage & Secret Hygiene:** Sensitive credentials (`HF_TOKEN`, OpenAI/Magnitude API keys) are masked in API responses (`***set***`) and saved with restrictive owner-only permissions (`0600` on Linux/macOS) inside `config.json`.
 
 ---
 
@@ -242,8 +294,11 @@ Nullis includes a dedicated **Nullis Geo** section in the sidebar that stays cle
 | --- | --- |
 | **Clicking `X` hides to tray vs. exits** | Closing `X` exits cleanly by default. Use `--minimize-to-tray` if you want background tray minimization. Relaunching focuses the open instance. |
 | **Smart App Control blocks `.venv\Scripts\*.exe` (`os error 4551`)** | Always run `.\.venv\Scripts\python.exe -m rag_agent ...` with leading `.\`, or sign release binaries per [SIGNING_AND_RELEASE.md](SIGNING_AND_RELEASE.md). |
+| **Ubuntu Linux: `libGL.so.1` missing or OpenCV import fails** | Run `bash scripts/install_linux.sh` (or `sudo apt-get install -y libgl1 libglib2.0-0 libsm6 libxext6 libxrender1`). |
+| **Ubuntu Linux: native desktop window fails on Wayland / headless SSH** | Launch with `./launch_linux.sh` (defaults to `--browser` at `http://127.0.0.1:8420`), or install GTK/WebKit2 deps with `bash scripts/install_linux.sh --native`. |
+| **Ubuntu Linux: AMD / Intel Vulkan GPU not detected** | Ensure your user is in the `render` and `video` groups (`sudo usermod -aG render,video "$USER"` and log back in) so `/dev/dri/renderD*` is readable. |
 | **General Chat says live web search is off** | Click the **Web** toggle below the composer box, or switch to **Deep Research** for multi-source web + local synthesis. |
-| **Thinking models feel slow on simple greetings/chat** | **Quick Replies** in `v0.2.5` automatically disables hidden reasoning for greetings, capability questions, and short General Chat turns; for heavy prompts, you can also toggle **Thinking** off in the composer. |
+| **Thinking models feel slow on simple greetings/chat** | **Quick Replies** (`v0.2.5+`) automatically disables hidden reasoning for greetings, capability questions, and short General Chat turns; for heavy prompts, you can also toggle **Thinking** off in the composer. |
 | **Ollama offline or switching back from HF `.gguf`** | Click **Reconnect** in the sidebar/Settings or **Switch Back to Ollama** in **Models (HF)** (automatically clears `.gguf` from `llm_model`), or stay offline with **Models (HF)** + CPU ONNX embeddings. |
 | **`EmbeddingMismatchError` after switching embedder** | Rebuild the workspace index once: `.\.venv\Scripts\python.exe -m rag_agent ingest --workspace default --force`. |
 | **Ollama `exit status 0xc0000409` on 8 GB VRAM** | Use `embed_provider = "onnx"`, `reranker_device = "cpu"`, keep `num_ctx = 8192`, or enable `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0`. |

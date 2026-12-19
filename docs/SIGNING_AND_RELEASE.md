@@ -17,9 +17,12 @@ Once `AZURE_SIGNING_ACCOUNT` is set, `.github/workflows/release.yml` pins `.NET 
 ### Microsoft Store MSIX Builds (Policy 10.2.3 Compliant)
 Run [`scripts/build_msix.ps1`](../scripts/build_msix.ps1) against [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) (optionally with `-FetchVulkanLlamaServer`) to bundle a Store-compliant Vulkan `llama-server` runtime inside `runtime/llama-server` while disabling in-app runtime installers.
 
-### Cutting a Release (`v0.2.5`)
+### Linux (Ubuntu / Debian) Release Bundle
+The `build-linux-ubuntu-bundle` job in [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on `ubuntu-latest`, validates shell script syntax and LF line endings, runs the full offline test suite, builds a Python wheel (`.whl`) and portable Ubuntu archive (`nullis-<ver>-linux-ubuntu.tar.gz` containing `scripts/install_linux.sh` and `launch_linux.sh`), generates `SHA256SUMS-linux.txt`, and attaches them to the GitHub Release alongside the Windows installers.
+
+### Cutting a Release (`v0.2.6`)
 ```powershell
-git tag v0.2.5
-git push origin v0.2.5
+git tag v0.2.6
+git push origin v0.2.6
 ```
 You can also trigger a test build anytime via **Actions → Release Nullis Installers → Run workflow** (`workflow_dispatch`).

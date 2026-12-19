@@ -429,10 +429,10 @@ class Phase12HuggingFaceModelsTests(unittest.TestCase):
         self.assertEqual(extract_quant_label("plain-weights.gguf"), "GGUF")
 
         sample_assets = [
-            {"name": "llama-b5000-bin-win-cpu-x64.zip", "size": 100, "browser_download_url": "https://x/cpu.zip"},
-            {"name": "llama-b5000-bin-win-vulkan-x64.zip", "size": 200, "browser_download_url": "https://x/vulkan.zip"},
-            {"name": "llama-b5000-bin-win-cuda-12.4-x64.zip", "size": 300, "browser_download_url": "https://x/cuda.zip"},
-            {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "size": 50, "browser_download_url": "https://x/cudart.zip"},
+            {"name": "llama-b5000-bin-win-cpu-x64.zip", "size": 100, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/cpu.zip"},
+            {"name": "llama-b5000-bin-win-vulkan-x64.zip", "size": 200, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/vulkan.zip"},
+            {"name": "llama-b5000-bin-win-cuda-12.4-x64.zip", "size": 300, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/cuda.zip"},
+            {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "size": 50, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/cudart.zip"},
         ]
         with patch("rag_agent.model_hub.os.name", "nt"):
             be_cuda, picked_cuda = _select_llama_release_assets(

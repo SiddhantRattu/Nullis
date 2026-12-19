@@ -135,6 +135,107 @@ _GEO_MULTI_TABLE_RE = re.compile(
     r"\b(?:join|across\s+(?:tables|files|stations)|multi[- ]table|correlat\w*|compare\s+.*\b(?:datasets?|tables?|stations?))\b",
     re.IGNORECASE,
 )
+_EXPLICIT_THINK_CMD_RE = re.compile(r"(?:^|\s)/think(?:\s|$)", re.IGNORECASE)
+_EXPLICIT_NO_THINK_CMD_RE = re.compile(r"(?:^|\s)/no_think(?:\s|$)", re.IGNORECASE)
+_GEO_TIER2_CODE_RE = re.compile(
+    r"(?:\b(?:python|rasterio|geopandas|xarray|rioxarray|pyqgis|shapely|fiona|numpy|pandas|scipy|matplotlib|"
+    r"folium|cartopy|script|function|def\s+[a-z_]\w*|import\s+[a-z_]\w*|"
+    r"write\s+(?:a\s+)?(?:code|script|function|program|pipeline|cli|command)|code\s+(?:to|for)|"
+    r"gdalwarp|gdal_translate|gdal_calc|ogr2ogr|r\s+spatial|(?:terra|sf)\s+package)\b|```)",
+    re.IGNORECASE,
+)
+_GEO_TIER2_SQL_RE = re.compile(
+    r"\b(?:duckdb|postgis|sql|select\b[\s\S]{1,120}\bfrom|group\s+by|having\b|order\s+by|"
+    r"(?:inner|left|right|full|cross)\s+join|st_transform|st_intersects|st_buffer|st_within|"
+    r"st_distance|create\s+table|with\s+[a-z_]\w*\s+as\s*\()\b",
+    re.IGNORECASE,
+)
+_GEO_TIER2_MATH_RE = re.compile(
+    r"(?:\d[\d,.]*\s*[-+*/^×÷]\s*\d|\d+(?:\.\d+)?%|"
+    r"\b(?:calculate|compute|exceedance|exceed\w*\s+by|how\s+many\s+times|"
+    r"percent(?:age)?\s+(?:above|below|over|exceed|of)|mean\s+of|median\s+of|average\s+of|"
+    r"sum\s+of|ratio\s+of|convert\s+\d+(?:\.\d+)?|equation|formula|solve\s+for)\b)",
+    re.IGNORECASE,
+)
+_APEX_REPEAT_LOOP_RE = re.compile(r"(.{24,}?)\1{3,}", re.DOTALL)
+_APEX_GREETING_COLLAPSE_RE = re.compile(
+    r"^(?:hi|hello|hey|greetings)[\s,!.]*(?:how\s+can\s+i\s+(?:help|assist)|"
+    r"what\s+can\s+i\s+(?:help|do)|i(?:'m|\s+am)\s+(?:here|ready)\s+to\s+help)",
+    re.IGNORECASE,
+)
+_GEO_AXIS_CONTRADICTION_RE = re.compile(
+    r"(?:\blongitude\s+(?:of|=|:)?\s*(?:approximately|approx\.?|about|around)?\s*-?\d+(?:\.\d+)?\s*°?\s*[NS]\b|"
+    r"\blatitude\s+(?:of|=|:)?\s*(?:approximately|approx\.?|about|around)?\s*-?\d+(?:\.\d+)?\s*°?\s*[EW]\b)",
+    re.IGNORECASE,
+)
+_APEX_COMPACT_SYSTEM_PROMPT = (
+    "You are Nullis Apex Geo, a concise geospatial and environmental assistant. "
+    "Answer directly and accurately using the provided verified reference or workspace context. "
+    "Quote exact codes, units, bounds, and limits verbatim; never invent facts."
+)
+
+
+def _adapt_messages_for_apex(
+    messages: list[dict[str, Any]],
+    *,
+    max_history_msgs: int = 2,
+) -> list[dict[str, Any]]:
+    """Trim Nullis's long general/agent system prompt to a compact SFT-native prompt for 135M ONNX."""
+    non_sys = [
+        dict(m)
+        for m in messages
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() != "system"
+    ]
+    if len(non_sys) > max_history_msgs + 1:
+        non_sys = non_sys[-(max_history_msgs + 1) :]
+    return [{"role": "system", "content": _APEX_COMPACT_SYSTEM_PROMPT}, *non_sys]
+
+
+def _should_escalate_apex_answer(question: str, answer: str) -> str | None:
+    """Return a short escalation reason when a Tier-1 Apex-135M reply should re-run on Geo-4B."""
+    text = str(answer or "").strip()
+    if len(re.sub(r"\s+", "", text)) < 4:
+        return "empty_or_too_short"
+    if not _GREETING_ONLY_RE.match(str(question or "").strip()) and _APEX_GREETING_COLLAPSE_RE.match(text):
+        return "greeting_collapse"
+    if re.search(r"(?:^|\n)\s*(?:User|System|Assistant)\s*:\s*(?:\n|$)", text):
+        return "prompt_role_leak"
+    norm_q = re.sub(r"\s+", " ", str(question or "").strip()).lower()
+    norm_a = re.sub(r"\s+", " ", text).lower()
+    if norm_q and len(norm_q) >= 12:
+        if norm_a == norm_q or (norm_a.startswith(norm_q) and len(norm_a) - len(norm_q) < 8):
+            return "prompt_echo"
+    if _APEX_REPEAT_LOOP_RE.search(text):
+        return "repetition_loop"
+    sent_chunks = [
+        re.sub(r"\s+", " ", s.strip()).lower()
+        for s in re.split(r"[\n.!?]+", text)
+        if len(s.strip()) >= 28
+    ]
+    if len(sent_chunks) >= 3 and len(sent_chunks) - len(set(sent_chunks)) >= 2:
+        return "repetition_loop"
+    if _GEO_AXIS_CONTRADICTION_RE.search(text):
+        return "geo_axis_contradiction"
+    if validate_geo_output(question, text):
+        return "geo_qaqc_failed"
+    return None
+
+
+def _resolve_geo_model_think(model_name: str, question: str, base_think: bool) -> bool:
+    """Resolve effective thinking flag: /think forces ON; ONNX and Nullis-Geo-4B default OFF."""
+    q = str(question or "")
+    low_model = str(model_name or "").strip().lower()
+    if low_model.endswith(".onnx") or "apex-geo-135m" in low_model or "apex_geo_135m" in low_model:
+        return False
+    if _EXPLICIT_THINK_CMD_RE.search(q):
+        return True
+    if _EXPLICIT_NO_THINK_CMD_RE.search(q):
+        return False
+    # Nullis-Geo-4B was SFT-trained in direct non-thinking mode; enabling <think> by default
+    # causes llama-server to capture the opening sentences inside reasoning_content.
+    if "nullis-geo-4b" in low_model or "nullis_geo_4b" in low_model:
+        return False
+    return bool(base_think)
 
 
 def matches_geo_intent(question: str) -> bool:
@@ -158,94 +259,173 @@ def _select_geo_provider(
     *,
     think: bool | None = None,
     assistant_mode: str = "general",
+    needs_tools: bool = False,
     apex_available: bool | None = None,
     geo_4b_available: bool | None = None,
 ) -> dict[str, Any]:
-    """Select Tier-1 (Apex-135M) vs Tier-2 (Nullis-Geo-4B) for `auto | apex_instant | geo_4b_pro`."""
+    """Select Tier-1 (Apex-135M CPU ONNX) vs Tier-2 (Nullis-Geo-4B GPU GGUF)."""
     raw_mode = str(getattr(cfg, "geo_engine_mode", "auto") or "auto").strip().lower()
     engine_mode = raw_mode if raw_mode in {"auto", "apex_instant", "geo_4b_pro"} else "auto"
 
+    models_dir: Path | None = None
+    try:
+        models_dir = resolve_hf_models_dir(cfg)
+    except Exception:
+        models_dir = None
+
     if geo_4b_available is None:
         try:
-            geo_4b_available = (resolve_hf_models_dir(cfg) / "Nullis-Geo-4B-Q4_K_M.gguf").is_file()
+            geo_4b_available = bool(models_dir and (models_dir / "Nullis-Geo-4B-Q4_K_M.gguf").is_file())
         except Exception:
             geo_4b_available = False
 
+    apex_onnx_installed = False
+    try:
+        apex_onnx_installed = bool(models_dir and (models_dir / "nullis_apex_geo_135m_int8.onnx").is_file())
+    except Exception:
+        apex_onnx_installed = False
+
     if apex_available is None:
         try:
-            models_dir = resolve_hf_models_dir(cfg)
-            apex_gguf_default = default_data_root() / "models" / "nullis-apex-geo-135m-q8_0.gguf"
-            apex_gguf_hf = models_dir / "nullis-apex-geo-135m-q8_0.gguf"
+            apex_gguf_installed = bool(models_dir and (models_dir / "nullis-apex-geo-135m-q8_0.gguf").is_file())
             apex_active = (
-                str(getattr(cfg, "provider", "") or "").lower() == "openai_compatible"
+                str(getattr(cfg, "provider", "") or "").lower() in {"openai_compatible", "huggingface"}
                 and "apex" in str(getattr(cfg, "llm_model", "") or "").lower()
             )
-            apex_available = apex_gguf_default.is_file() or apex_gguf_hf.is_file() or apex_active
+            apex_available = (
+                apex_onnx_installed
+                or apex_gguf_installed
+                or apex_active
+            )
         except Exception:
             apex_available = False
 
-    eff_think = bool(getattr(cfg, "think", False) if think is None else think)
+    apex_model_name = "nullis_apex_geo_135m_int8.onnx"
+    apex_provider_name = (
+        "huggingface"
+        if apex_onnx_installed
+        else ("openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")))
+    )
+
     msg_str = str(user_msg or "")
-    turn_count_gt_4 = len(history or []) > 8
+    explicit_think_cmd = bool(_EXPLICIT_THINK_CMD_RE.search(msg_str))
+    explicit_no_think_cmd = bool(_EXPLICIT_NO_THINK_CMD_RE.search(msg_str))
+    eff_think = (
+        True
+        if explicit_think_cmd
+        else (False if explicit_no_think_cmd else bool(getattr(cfg, "think", False) if think is None else think))
+    )
+    turn_count_gt_2 = len(history or []) > 4
+    needs_code = bool(_GEO_TIER2_CODE_RE.search(msg_str))
+    needs_sql = bool(_GEO_TIER2_SQL_RE.search(msg_str))
+    needs_math = bool(_GEO_TIER2_MATH_RE.search(msg_str))
     multi_table_duckdb = assistant_mode == "analyst" and bool(_GEO_MULTI_TABLE_RE.search(msg_str))
-    needs_tier2 = bool(has_multi_doc_ctx or turn_count_gt_4 or eff_think or multi_table_duckdb)
+    is_exact_geo_lookup = bool(_GEO_EXACT_HINT_RE.search(msg_str))
+
+    tier2_reasons: list[str] = []
+    if has_multi_doc_ctx:
+        tier2_reasons.append("multi-doc RAG")
+    if turn_count_gt_2:
+        tier2_reasons.append("multi-turn (>2)")
+    if eff_think:
+        tier2_reasons.append("thinking")
+    if needs_code:
+        tier2_reasons.append("Python/GIS code")
+    if needs_sql or multi_table_duckdb or assistant_mode == "analyst":
+        tier2_reasons.append("SQL/DuckDB")
+    if needs_math:
+        tier2_reasons.append("arithmetic/exceedance math")
+    if needs_tools:
+        tier2_reasons.append("tools")
+    if not is_exact_geo_lookup:
+        tier2_reasons.append("general/open-domain")
+    needs_tier2 = bool(tier2_reasons)
+
+    def _pack(
+        *,
+        tier: str,
+        model: str,
+        provider: str,
+        fallback: bool,
+        reason: str,
+    ) -> dict[str, Any]:
+        return {
+            "tier": tier,
+            "engine_mode": engine_mode,
+            "model": model,
+            "provider": provider,
+            "fallback": fallback,
+            "reason": reason,
+            "apex_available": bool(apex_available),
+            "apex_onnx_installed": bool(apex_onnx_installed),
+            "geo_4b_available": bool(geo_4b_available),
+            "can_escalate_to_geo_4b": bool(
+                engine_mode == "auto" and tier == "apex_135m" and geo_4b_available
+            ),
+        }
 
     if engine_mode == "apex_instant":
-        return {
-            "tier": "apex_135m",
-            "engine_mode": engine_mode,
-            "model": "nullis-apex-geo-135m-q8_0.gguf",
-            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
-            "fallback": not bool(apex_available),
-            "reason": "Forced Tier-1 Instant mode (Apex-135M)",
-        }
+        return _pack(
+            tier="apex_135m",
+            model=apex_model_name,
+            provider=apex_provider_name,
+            fallback=not bool(apex_available),
+            reason="Forced Tier-1 Instant mode (Apex-135M)",
+        )
 
     if engine_mode == "geo_4b_pro":
         if geo_4b_available:
-            return {
-                "tier": "geo_4b",
-                "engine_mode": engine_mode,
-                "model": "Nullis-Geo-4B-Q4_K_M.gguf",
-                "provider": "huggingface",
-                "fallback": False,
-                "reason": "Geo Pro (4B) selected",
-            }
-        return {
-            "tier": "apex_135m",
-            "engine_mode": engine_mode,
-            "model": "nullis-apex-geo-135m-q8_0.gguf",
-            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
-            "fallback": True,
-            "reason": "Nullis-Geo-4B not installed locally; falling back to Tier-1 Apex-135M",
-        }
+            return _pack(
+                tier="geo_4b",
+                model="Nullis-Geo-4B-Q4_K_M.gguf",
+                provider="huggingface",
+                fallback=False,
+                reason="Geo Pro (4B) selected",
+            )
+        return _pack(
+            tier="apex_135m",
+            model=apex_model_name,
+            provider=apex_provider_name,
+            fallback=True,
+            reason="Nullis-Geo-4B not installed locally; falling back to Tier-1 Apex-135M",
+        )
 
     if needs_tier2:
         if geo_4b_available:
-            return {
-                "tier": "geo_4b",
-                "engine_mode": engine_mode,
-                "model": "Nullis-Geo-4B-Q4_K_M.gguf",
-                "provider": "huggingface",
-                "fallback": False,
-                "reason": "Auto routed deep/multi-doc/think query to Tier-2 Nullis-Geo-4B",
-            }
-        return {
-            "tier": "apex_135m",
-            "engine_mode": engine_mode,
-            "model": "nullis-apex-geo-135m-q8_0.gguf",
-            "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
-            "fallback": True,
-            "reason": "Complex Geo query fell back to Tier-1 Apex-135M because Nullis-Geo-4B is not installed",
-        }
+            return _pack(
+                tier="geo_4b",
+                model="Nullis-Geo-4B-Q4_K_M.gguf",
+                provider="huggingface",
+                fallback=False,
+                reason=f"Auto routed {', '.join(tier2_reasons)} query to Tier-2 Nullis-Geo-4B",
+            )
+        return _pack(
+            tier="apex_135m",
+            model=apex_model_name,
+            provider=apex_provider_name,
+            fallback=True,
+            reason=(
+                f"Complex Geo query ({', '.join(tier2_reasons)}) fell back to Tier-1 Apex-135M "
+                "because Nullis-Geo-4B is not installed"
+            ),
+        )
 
-    return {
-        "tier": "apex_135m",
-        "engine_mode": engine_mode,
-        "model": "nullis-apex-geo-135m-q8_0.gguf",
-        "provider": "openai_compatible" if apex_available else str(getattr(cfg, "provider", "ollama")),
-        "fallback": not bool(apex_available),
-        "reason": "Auto routed fast single-turn Geo lookup to Tier-1 Apex-135M",
-    }
+    if not apex_available and geo_4b_available:
+        return _pack(
+            tier="geo_4b",
+            model="Nullis-Geo-4B-Q4_K_M.gguf",
+            provider="huggingface",
+            fallback=True,
+            reason="Apex-135M not installed locally; routed Geo lookup to Tier-2 Nullis-Geo-4B",
+        )
+
+    return _pack(
+        tier="apex_135m",
+        model=apex_model_name,
+        provider=apex_provider_name,
+        fallback=not bool(apex_available),
+        reason="Auto routed fast single-turn Geo lookup to Tier-1 Apex-135M",
+    )
 _MATH_CALC_HINT_RE = re.compile(
     r"(?:\d[\d,.]*\s*[-+*/^×÷]\s*\d|\d+(?:\.\d+)?%|\b(?:calculate|compute|solve|equation|formula|percentage|percent\s+of|convert\b.*\bto\b|compound\s+interest|mortgage|probability|ratio|square\s+root|factorial|sum\s+of|average\s+of|run\s+python)\b)",
     re.IGNORECASE,
@@ -1396,6 +1576,143 @@ class RagAgent:
             )
         return hits, latency_ms, block
 
+    def _geo_tier_label(
+        self,
+        decision: dict[str, Any] | None,
+        *,
+        escalated: bool = False,
+    ) -> str:
+        if escalated:
+            return "geo_4b (escalated)"
+        if not decision:
+            return ""
+        tier_label = str(decision.get("tier") or "")
+        if decision.get("fallback") and tier_label:
+            tier_label = f"{tier_label} (fallback)"
+        return tier_label
+
+    def _resolve_geo_llm_target(
+        self,
+        question: str,
+        *,
+        history: list[dict[str, Any]] | None = None,
+        has_multi_doc_ctx: bool = False,
+        base_think: bool = False,
+        assistant_mode: str = "general",
+        needs_tools: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve actual model + thinking flag for Nullis Geo dual-model execution."""
+        default_model = str(self.config.llm_model or "")
+        if not bool(getattr(self.config, "enable_nullis_geo", False)):
+            return {
+                "model": default_model,
+                "think": _resolve_geo_model_think(default_model, question, base_think),
+                "decision": None,
+                "can_escalate": False,
+                "escalate_model": "Nullis-Geo-4B-Q4_K_M.gguf",
+                "tier_label": "",
+            }
+
+        decision = _select_geo_provider(
+            self.config,
+            question,
+            history=history,
+            has_multi_doc_ctx=has_multi_doc_ctx,
+            think=bool(_EXPLICIT_THINK_CMD_RE.search(str(question or ""))),
+            assistant_mode=assistant_mode,
+            needs_tools=needs_tools,
+        )
+        target_model = default_model
+        is_hf_local = str(getattr(self.provider, "name", "") or "").lower() == "huggingface"
+        if is_hf_local:
+            if decision["tier"] == "apex_135m" and decision.get("apex_onnx_installed"):
+                target_model = "nullis_apex_geo_135m_int8.onnx"
+            elif decision["tier"] == "geo_4b" and decision.get("geo_4b_available"):
+                target_model = "Nullis-Geo-4B-Q4_K_M.gguf"
+
+        target_think = _resolve_geo_model_think(target_model, question, base_think)
+        can_escalate = bool(
+            is_hf_local
+            and decision.get("can_escalate_to_geo_4b")
+            and target_model.lower().endswith(".onnx")
+        )
+        return {
+            "model": target_model,
+            "think": target_think,
+            "decision": decision,
+            "can_escalate": can_escalate,
+            "escalate_model": "Nullis-Geo-4B-Q4_K_M.gguf",
+            "tier_label": self._geo_tier_label(decision),
+        }
+
+    def _apex_rewrite_query(
+        self,
+        question: str,
+        history: list[dict[str, Any]] | None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Use CPU ONNX Apex-135M to rewrite follow-up retrieval queries without touching GPU VRAM."""
+        fallback_q = _contextualize_followup_query(question, history)
+        if (
+            not history
+            or not bool(getattr(self.config, "enable_nullis_geo", False))
+            or not bool(getattr(self.config, "geo_enable_apex_background", True))
+            or str(getattr(self.provider, "name", "") or "").lower() != "huggingface"
+        ):
+            return fallback_q, None
+        try:
+            apex_path = resolve_hf_models_dir(self.config) / "nullis_apex_geo_135m_int8.onnx"
+            if not apex_path.is_file():
+                return fallback_q, None
+        except Exception:
+            return fallback_q, None
+
+        recent_turns = [
+            f"{m.get('role', 'user')}: {str(m.get('content') or '')[:220]}"
+            for m in (history[-4:] if history else [])
+            if isinstance(m, dict) and str(m.get("content") or "").strip()
+        ]
+        if not recent_turns:
+            return fallback_q, None
+
+        t0 = time.perf_counter()
+        try:
+            resp = self.provider.chat(
+                "nullis_apex_geo_135m_int8.onnx",
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Rewrite the user's follow-up into one concise standalone search query "
+                            "for technical/geospatial document retrieval. Output ONLY the rewritten query."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": "Recent turns:\n"
+                        + "\n".join(recent_turns)
+                        + f"\n\nFollow-up: {question}\nStandalone search query:",
+                    },
+                ],
+                tools=None,
+                temperature=0.0,
+                num_ctx=1024,
+                think=False,
+            )
+            rewritten = re.sub(r"\s+", " ", str(resp.content or "").strip()).strip("\"'` ")
+            if (
+                6 <= len(rewritten) <= 220
+                and not re.search(r"(?:^|\n)\s*(?:User|System|Assistant)\s*:", rewritten)
+            ):
+                ms = (time.perf_counter() - t0) * 1000.0
+                return rewritten, _progress_step(
+                    "geo_rewrite",
+                    "Rewrote retrieval query (Apex-135M CPU)",
+                    ms=ms,
+                )
+        except Exception:
+            pass
+        return fallback_q, None
+
     def _finalize_geo_result(
         self,
         question: str,
@@ -2177,7 +2494,9 @@ class RagAgent:
                     )
                 )
             else:
-                retrieval_q = _contextualize_followup_query(question, history)
+                retrieval_q, rw_step = self._apex_rewrite_query(question, history)
+                if rw_step is not None:
+                    steps.append(rw_step)
                 cands, hits, hyb_ms, rr_ms = self.retrieve_with_stages(
                     retrieval_q, top_k=self.config.final_top_k, doc_ids=doc_ids
                 )
@@ -2218,17 +2537,58 @@ class RagAgent:
             geo_context=geo_ctx,
         )
 
+        unique_docs = {
+            str(c.get("doc_id") or c.get("filename") or "")
+            for c in hits
+            if c.get("doc_id") or c.get("filename")
+        }
+        geo_target = self._resolve_geo_llm_target(
+            question,
+            history=history,
+            has_multi_doc_ctx=len(unique_docs) > 1 or len(hits) > 1,
+            base_think=self.config.think,
+            assistant_mode="rag",
+            needs_tools=False,
+        )
+        geo_tier_used = geo_target["tier_label"]
         pseudo_state: dict[str, Any] = {}
+        prepared_msgs = self._prepare_llm_messages(
+            messages, purpose="direct_rag", pseudo_state=pseudo_state
+        )
+        is_apex_onnx = geo_target["model"].lower().endswith(".onnx")
         resp = self.provider.chat(
-            self.config.llm_model,
-            self._prepare_llm_messages(messages, purpose="direct_rag", pseudo_state=pseudo_state),
+            geo_target["model"],
+            _adapt_messages_for_apex(prepared_msgs) if is_apex_onnx else prepared_msgs,
             tools=None,
-            temperature=self.config.temperature,
+            temperature=0.0 if is_apex_onnx else self.config.temperature,
             num_ctx=self.config.num_ctx,
-            think=self.config.think,
+            think=geo_target["think"],
             **self._whitebox_nprobs_kwargs("chat", include_n_probs=True),
         )
         raw_content = self._restore_pseudonymized_text(resp.content, pseudo_state)
+        if geo_target["can_escalate"]:
+            esc_reason = _should_escalate_apex_answer(question, raw_content)
+            if esc_reason:
+                t_esc = time.perf_counter()
+                esc_model = geo_target["escalate_model"]
+                resp = self.provider.chat(
+                    esc_model,
+                    prepared_msgs,
+                    tools=None,
+                    temperature=self.config.temperature,
+                    num_ctx=self.config.num_ctx,
+                    think=_resolve_geo_model_think(esc_model, question, self.config.think),
+                    **self._whitebox_nprobs_kwargs("chat", include_n_probs=True),
+                )
+                raw_content = self._restore_pseudonymized_text(resp.content, pseudo_state)
+                geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                steps.append(
+                    _progress_step(
+                        "geo_escalate",
+                        f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                        ms=(time.perf_counter() - t_esc) * 1000.0,
+                    )
+                )
         allowed_urls = _collect_allowed_urls(
             chunks=hits,
             texts=[
@@ -2269,6 +2629,7 @@ class RagAgent:
                 auto_attributed_count=attr_count,
                 geo_reference_hits=geo_hits,
                 geo_reference_latency_ms=geo_latency_ms,
+                geo_tier_used=geo_tier_used,
             ),
             history=history,
             assistant_mode="rag",
@@ -2391,16 +2752,56 @@ class RagAgent:
             local_context=local_ctx,
             geo_context=geo_ctx,
         )
+        unique_local_docs = {
+            str(c.get("doc_id") or c.get("filename") or "")
+            for c in local_hits
+            if c.get("doc_id") or c.get("filename")
+        }
+        geo_target = self._resolve_geo_llm_target(
+            question,
+            history=history,
+            has_multi_doc_ctx=len(unique_local_docs) > 1 or len(local_hits) > 1,
+            base_think=eff_think,
+            assistant_mode=assistant_mode,
+            needs_tools=False,
+        )
+        geo_tier_used = geo_target["tier_label"]
         pseudo_state: dict[str, Any] = {}
+        prepared_msgs = self._prepare_llm_messages(
+            messages, purpose="direct_rag", pseudo_state=pseudo_state
+        )
+        is_apex_onnx = geo_target["model"].lower().endswith(".onnx")
         resp = self.provider.chat(
-            self.config.llm_model,
-            self._prepare_llm_messages(messages, purpose="direct_rag", pseudo_state=pseudo_state),
+            geo_target["model"],
+            _adapt_messages_for_apex(prepared_msgs) if is_apex_onnx else prepared_msgs,
             tools=None,
-            temperature=eff_temp,
+            temperature=0.0 if is_apex_onnx else eff_temp,
             num_ctx=self.config.num_ctx,
-            think=eff_think,
+            think=geo_target["think"],
         )
         restored = self._restore_pseudonymized_text(resp.content, pseudo_state)
+        if geo_target["can_escalate"]:
+            esc_reason = _should_escalate_apex_answer(question, restored)
+            if esc_reason:
+                t_esc = time.perf_counter()
+                esc_model = geo_target["escalate_model"]
+                resp = self.provider.chat(
+                    esc_model,
+                    prepared_msgs,
+                    tools=None,
+                    temperature=eff_temp,
+                    num_ctx=self.config.num_ctx,
+                    think=_resolve_geo_model_think(esc_model, question, eff_think),
+                )
+                restored = self._restore_pseudonymized_text(resp.content, pseudo_state)
+                geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                steps.append(
+                    _progress_step(
+                        "geo_escalate",
+                        f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                        ms=(time.perf_counter() - t_esc) * 1000.0,
+                    )
+                )
         restored, _ = _normalize_chart_blocks_in_answer(restored)
         allowed_urls = _collect_allowed_urls(
             web_sources=web_hits,
@@ -2447,6 +2848,7 @@ class RagAgent:
                 web_sources=web_hits,
                 geo_reference_hits=geo_hits,
                 geo_reference_latency_ms=geo_latency_ms,
+                geo_tier_used=geo_tier_used,
             ),
             history=history,
             assistant_mode=assistant_mode,
@@ -2636,6 +3038,18 @@ class RagAgent:
             if a_mode == "general"
             else self._active_tools(assistant_mode=a_mode)
         )
+        geo_target = self._resolve_geo_llm_target(
+            question,
+            history=history,
+            has_multi_doc_ctx=bool(collected_chunks),
+            base_think=eff_think,
+            assistant_mode=a_mode,
+            needs_tools=bool(active_tools),
+        )
+        geo_tier_used = geo_target["tier_label"]
+        agent_model = geo_target["model"]
+        agent_think = geo_target["think"]
+        step_tools = None if agent_model.lower().endswith(".onnx") else (active_tools or None)
         parse_retries = 0
         last_table_json = ""
         for step in range(self.config.max_agent_steps):
@@ -2644,15 +3058,17 @@ class RagAgent:
             abort_to_synthesis = False
             while True:
                 try:
+                    prepared_step_msgs = self._prepare_llm_messages(
+                        messages, purpose=f"agent_step_{step + 1}", pseudo_state=pseudo_state
+                    )
+                    is_apex_onnx = agent_model.lower().endswith(".onnx")
                     resp = self.provider.chat(
-                        self.config.llm_model,
-                        self._prepare_llm_messages(
-                            messages, purpose=f"agent_step_{step + 1}", pseudo_state=pseudo_state
-                        ),
-                        tools=active_tools or None,
-                        temperature=step_temp,
+                        agent_model,
+                        _adapt_messages_for_apex(prepared_step_msgs) if is_apex_onnx else prepared_step_msgs,
+                        tools=step_tools,
+                        temperature=0.0 if is_apex_onnx else step_temp,
                         num_ctx=self.config.num_ctx,
-                        think=eff_think,
+                        think=agent_think,
                         **self._whitebox_nprobs_kwargs("chat", include_n_probs=(a_mode == "rag")),
                     )
                     break
@@ -2692,6 +3108,34 @@ class RagAgent:
             if not resp.tool_calls:
                 final_answer = (resp.content or "").strip()
                 final_logprobs = list(getattr(resp, "logprobs", None) or [])
+                if step == 0 and geo_target["can_escalate"]:
+                    esc_reason = _should_escalate_apex_answer(
+                        question, self._restore_pseudonymized_text(final_answer, pseudo_state)
+                    )
+                    if esc_reason:
+                        t_esc = time.perf_counter()
+                        esc_model = geo_target["escalate_model"]
+                        esc_resp = self.provider.chat(
+                            esc_model,
+                            prepared_step_msgs,
+                            tools=None,
+                            temperature=step_temp,
+                            num_ctx=self.config.num_ctx,
+                            think=_resolve_geo_model_think(esc_model, question, eff_think),
+                            **self._whitebox_nprobs_kwargs("chat", include_n_probs=(a_mode == "rag")),
+                        )
+                        final_answer = (esc_resp.content or "").strip()
+                        final_logprobs = list(getattr(esc_resp, "logprobs", None) or [])
+                        if esc_resp.thinking:
+                            thinking_parts.append(esc_resp.thinking)
+                        geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                        steps.append(
+                            _progress_step(
+                                "geo_escalate",
+                                f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                                ms=(time.perf_counter() - t_esc) * 1000.0,
+                            )
+                        )
                 break
 
             for tc in resp.tool_calls:
@@ -2824,7 +3268,7 @@ class RagAgent:
                 )
             messages.append({"role": "user", "content": synth_prompt})
             resp = self.provider.chat(
-                self.config.llm_model,
+                agent_model,
                 self._prepare_llm_messages(
                     messages, purpose="agent_synthesis", pseudo_state=pseudo_state
                 ),
@@ -2894,6 +3338,7 @@ class RagAgent:
                 web_sources=web_sources,
                 geo_reference_hits=geo_hits,
                 geo_reference_latency_ms=geo_latency_ms,
+                geo_tier_used=geo_tier_used,
             ),
             history=history,
             assistant_mode=a_mode,
@@ -3052,7 +3497,9 @@ class RagAgent:
                     "step": _progress_step("search", "Searching workspace files"),
                 }
                 t_hyb = time.perf_counter()
-                retrieval_q = _contextualize_followup_query(question, history)
+                retrieval_q, rw_step = self._apex_rewrite_query(question, history)
+                if rw_step is not None:
+                    steps.append(rw_step)
                 q_vec = self.embedder.embed_query(retrieval_q)
                 candidates = self.store.hybrid_search(
                     query=retrieval_q,
@@ -3110,10 +3557,24 @@ class RagAgent:
             geo_context=geo_ctx,
         )
 
+        unique_docs = {
+            str(c.get("doc_id") or c.get("filename") or "")
+            for c in hits
+            if c.get("doc_id") or c.get("filename")
+        }
+        geo_target = self._resolve_geo_llm_target(
+            question,
+            history=history,
+            has_multi_doc_ctx=len(unique_docs) > 1 or len(hits) > 1,
+            base_think=self.config.think,
+            assistant_mode="rag",
+            needs_tools=False,
+        )
+        geo_tier_used = geo_target["tier_label"]
         yield {
             "type": "status",
             "stage": "generating",
-            "text": f"Generating answer ({self.config.llm_model})...",
+            "text": f"Generating answer ({geo_target['model']})...",
             "step": _progress_step("generate", "Writing answer"),
         }
         thinking_buf: list[str] = []
@@ -3121,13 +3582,17 @@ class RagAgent:
         logprobs_buf: list[dict[str, Any]] = []
         thinking_notified = False
         pseudo_state: dict[str, Any] = {}
+        prepared_msgs = self._prepare_llm_messages(
+            messages, purpose="stream_direct", pseudo_state=pseudo_state
+        )
+        is_apex_onnx = geo_target["model"].lower().endswith(".onnx")
         for chunk in self.provider.stream_chat(
-            self.config.llm_model,
-            self._prepare_llm_messages(messages, purpose="stream_direct", pseudo_state=pseudo_state),
+            geo_target["model"],
+            _adapt_messages_for_apex(prepared_msgs) if is_apex_onnx else prepared_msgs,
             tools=None,
-            temperature=self.config.temperature,
+            temperature=0.0 if is_apex_onnx else self.config.temperature,
             num_ctx=self.config.num_ctx,
-            think=self.config.think,
+            think=geo_target["think"],
             **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=True),
         ):
             if chunk.kind == "thinking":
@@ -3143,6 +3608,55 @@ class RagAgent:
                 yield {"type": "token", "text": chunk.text}
 
         raw_answer = self._restore_pseudonymized_text("".join(answer_buf).strip(), pseudo_state)
+        if geo_target["can_escalate"]:
+            esc_reason = _should_escalate_apex_answer(question, raw_answer)
+            if esc_reason:
+                t_esc = time.perf_counter()
+                esc_model = geo_target["escalate_model"]
+                yield {"type": "answer_reset"}
+                yield {
+                    "type": "status",
+                    "stage": "generating",
+                    "text": f"Escalating to {esc_model}...",
+                }
+                thinking_buf = []
+                answer_buf = []
+                logprobs_buf = []
+                thinking_notified = False
+                for chunk in self.provider.stream_chat(
+                    esc_model,
+                    prepared_msgs,
+                    tools=None,
+                    temperature=self.config.temperature,
+                    num_ctx=self.config.num_ctx,
+                    think=_resolve_geo_model_think(esc_model, question, self.config.think),
+                    **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=True),
+                ):
+                    if chunk.kind == "thinking":
+                        if not thinking_notified:
+                            thinking_notified = True
+                            yield {"type": "status", "stage": "thinking", "text": "Thinking..."}
+                        thinking_buf.append(chunk.text)
+                        yield {"type": "thinking", "text": chunk.text}
+                    elif chunk.kind == "token":
+                        answer_buf.append(chunk.text)
+                        if getattr(chunk, "logprob", None):
+                            logprobs_buf.append(chunk.logprob)
+                        yield {"type": "token", "text": chunk.text}
+                raw_answer = self._restore_pseudonymized_text("".join(answer_buf).strip(), pseudo_state)
+                geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                esc_step = _progress_step(
+                    "geo_escalate",
+                    f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                    ms=(time.perf_counter() - t_esc) * 1000.0,
+                )
+                steps.append(esc_step)
+                yield {
+                    "type": "status",
+                    "stage": "generating",
+                    "text": esc_step["label"],
+                    "step": esc_step,
+                }
         allowed_urls = _collect_allowed_urls(
             chunks=hits,
             texts=[
@@ -3190,6 +3704,7 @@ class RagAgent:
                 auto_attributed_count=attr_count,
                 geo_reference_hits=geo_hits,
                 geo_reference_latency_ms=geo_latency_ms,
+                geo_tier_used=geo_tier_used,
             ),
             history=history,
             assistant_mode="rag",
@@ -3272,23 +3787,41 @@ class RagAgent:
             local_context=local_ctx,
             geo_context=geo_ctx,
         )
+        unique_local_docs = {
+            str(c.get("doc_id") or c.get("filename") or "")
+            for c in local_hits
+            if c.get("doc_id") or c.get("filename")
+        }
+        geo_target = self._resolve_geo_llm_target(
+            question,
+            history=history,
+            has_multi_doc_ctx=len(unique_local_docs) > 1 or len(local_hits) > 1,
+            base_think=eff_think,
+            assistant_mode=assistant_mode,
+            needs_tools=False,
+        )
+        geo_tier_used = geo_target["tier_label"]
         yield {
             "type": "status",
             "stage": "generating",
-            "text": f"Generating response ({self.config.llm_model})...",
+            "text": f"Generating response ({geo_target['model']})...",
         }
         thinking_buf: list[str] = []
         answer_buf: list[str] = []
         thinking_notified = False
         allow_emoji = _user_requested_emojis(question)
         pseudo_state: dict[str, Any] = {}
+        prepared_msgs = self._prepare_llm_messages(
+            messages, purpose="stream_direct", pseudo_state=pseudo_state
+        )
+        is_apex_onnx = geo_target["model"].lower().endswith(".onnx")
         for chunk in self.provider.stream_chat(
-            self.config.llm_model,
-            self._prepare_llm_messages(messages, purpose="stream_direct", pseudo_state=pseudo_state),
+            geo_target["model"],
+            _adapt_messages_for_apex(prepared_msgs) if is_apex_onnx else prepared_msgs,
             tools=None,
-            temperature=eff_temp,
+            temperature=0.0 if is_apex_onnx else eff_temp,
             num_ctx=self.config.num_ctx,
-            think=eff_think,
+            think=geo_target["think"],
         ):
             if chunk.kind == "thinking":
                 if not thinking_notified:
@@ -3303,6 +3836,53 @@ class RagAgent:
                     yield {"type": "token", "text": tok_out}
 
         final_ans = self._restore_pseudonymized_text("".join(answer_buf).strip(), pseudo_state)
+        if geo_target["can_escalate"]:
+            esc_reason = _should_escalate_apex_answer(question, final_ans)
+            if esc_reason:
+                t_esc = time.perf_counter()
+                esc_model = geo_target["escalate_model"]
+                yield {"type": "answer_reset"}
+                yield {
+                    "type": "status",
+                    "stage": "generating",
+                    "text": f"Escalating to {esc_model}...",
+                }
+                thinking_buf = []
+                answer_buf = []
+                thinking_notified = False
+                for chunk in self.provider.stream_chat(
+                    esc_model,
+                    prepared_msgs,
+                    tools=None,
+                    temperature=eff_temp,
+                    num_ctx=self.config.num_ctx,
+                    think=_resolve_geo_model_think(esc_model, question, eff_think),
+                ):
+                    if chunk.kind == "thinking":
+                        if not thinking_notified:
+                            thinking_notified = True
+                            yield {"type": "status", "stage": "thinking", "text": "Thinking..."}
+                        thinking_buf.append(chunk.text)
+                        yield {"type": "thinking", "text": chunk.text}
+                    elif chunk.kind == "token":
+                        answer_buf.append(chunk.text)
+                        tok_out = chunk.text if allow_emoji else _EMOJI_STRIP_RE.sub("", chunk.text)
+                        if tok_out:
+                            yield {"type": "token", "text": tok_out}
+                final_ans = self._restore_pseudonymized_text("".join(answer_buf).strip(), pseudo_state)
+                geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                esc_step = _progress_step(
+                    "geo_escalate",
+                    f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                    ms=(time.perf_counter() - t_esc) * 1000.0,
+                )
+                steps.append(esc_step)
+                yield {
+                    "type": "status",
+                    "stage": "generating",
+                    "text": esc_step["label"],
+                    "step": esc_step,
+                }
         final_ans, _ = _normalize_chart_blocks_in_answer(final_ans)
         allowed_urls = _collect_allowed_urls(
             web_sources=web_hits,
@@ -3352,6 +3932,7 @@ class RagAgent:
                 web_sources=web_hits,
                 geo_reference_hits=geo_hits,
                 geo_reference_latency_ms=geo_latency_ms,
+                geo_tier_used=geo_tier_used,
             ),
             history=history,
             assistant_mode=assistant_mode,
@@ -3601,14 +4182,26 @@ class RagAgent:
                 if a_mode == "general"
                 else self._active_tools(assistant_mode=a_mode)
             )
+            geo_target = self._resolve_geo_llm_target(
+                question,
+                history=history,
+                has_multi_doc_ctx=bool(collected_chunks),
+                base_think=eff_think,
+                assistant_mode=a_mode,
+                needs_tools=bool(active_tools),
+            )
+            geo_tier_used = geo_target["tier_label"]
+            agent_model = geo_target["model"]
+            agent_think = geo_target["think"]
+            step_tools = None if agent_model.lower().endswith(".onnx") else (active_tools or None)
             parse_retries = 0
             last_table_json = ""
             for step in range(self.config.max_agent_steps):
-                if step == 0 and a_mode == "general" and not active_tools:
+                if step == 0 and a_mode == "general" and not step_tools:
                     yield {
                         "type": "status",
                         "stage": "generating",
-                        "text": f"Generating response ({self.config.llm_model})...",
+                        "text": f"Generating response ({agent_model})...",
                     }
                 else:
                     yield {
@@ -3625,15 +4218,17 @@ class RagAgent:
                     step_calls: list[ToolCall] = []
                     thinking_notified = False
                     try:
+                        prepared_step_msgs = self._prepare_llm_messages(
+                            messages, purpose=f"stream_agent_step_{step + 1}", pseudo_state=pseudo_state
+                        )
+                        is_apex_onnx = agent_model.lower().endswith(".onnx")
                         for chunk in self.provider.stream_chat(
-                            self.config.llm_model,
-                            self._prepare_llm_messages(
-                                messages, purpose=f"stream_agent_step_{step + 1}", pseudo_state=pseudo_state
-                            ),
-                            tools=active_tools or None,
-                            temperature=step_temp,
+                            agent_model,
+                            _adapt_messages_for_apex(prepared_step_msgs) if is_apex_onnx else prepared_step_msgs,
+                            tools=step_tools,
+                            temperature=0.0 if is_apex_onnx else step_temp,
                             num_ctx=self.config.num_ctx,
-                            think=eff_think,
+                            think=agent_think,
                             **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=(a_mode == "rag")),
                         ):
                             if chunk.kind == "thinking":
@@ -3702,6 +4297,62 @@ class RagAgent:
                 if not step_calls:
                     final_answer = content_str
                     final_logprobs = step_logprobs
+                    if step == 0 and geo_target["can_escalate"]:
+                        esc_reason = _should_escalate_apex_answer(
+                            question, self._restore_pseudonymized_text(final_answer, pseudo_state)
+                        )
+                        if esc_reason:
+                            t_esc = time.perf_counter()
+                            esc_model = geo_target["escalate_model"]
+                            yield {"type": "answer_reset"}
+                            yield {
+                                "type": "status",
+                                "stage": "generating",
+                                "text": f"Escalating to {esc_model}...",
+                            }
+                            esc_thinking: list[str] = []
+                            esc_tokens: list[str] = []
+                            esc_logprobs: list[dict[str, Any]] = []
+                            esc_think_notified = False
+                            for chunk in self.provider.stream_chat(
+                                esc_model,
+                                prepared_step_msgs,
+                                tools=None,
+                                temperature=step_temp,
+                                num_ctx=self.config.num_ctx,
+                                think=_resolve_geo_model_think(esc_model, question, eff_think),
+                                **self._whitebox_nprobs_kwargs("stream_chat", include_n_probs=(a_mode == "rag")),
+                            ):
+                                if chunk.kind == "thinking":
+                                    if not esc_think_notified:
+                                        esc_think_notified = True
+                                        yield {"type": "status", "stage": "thinking", "text": "Thinking..."}
+                                    esc_thinking.append(chunk.text)
+                                    yield {"type": "thinking", "text": chunk.text}
+                                elif chunk.kind == "token":
+                                    esc_tokens.append(chunk.text)
+                                    if getattr(chunk, "logprob", None):
+                                        esc_logprobs.append(chunk.logprob)
+                                    tok_out = chunk.text if allow_emoji else _EMOJI_STRIP_RE.sub("", chunk.text)
+                                    if tok_out:
+                                        yield {"type": "token", "text": tok_out}
+                            if esc_thinking:
+                                thinking_parts.append("".join(esc_thinking).strip())
+                            final_answer = "".join(esc_tokens).strip()
+                            final_logprobs = esc_logprobs
+                            geo_tier_used = self._geo_tier_label(geo_target["decision"], escalated=True)
+                            esc_step = _progress_step(
+                                "geo_escalate",
+                                f"Escalated to Nullis-Geo-4B ({esc_reason})",
+                                ms=(time.perf_counter() - t_esc) * 1000.0,
+                            )
+                            steps.append(esc_step)
+                            yield {
+                                "type": "status",
+                                "stage": "generating",
+                                "text": esc_step["label"],
+                                "step": esc_step,
+                            }
                     break
 
                 if content_str:
@@ -3936,7 +4587,7 @@ class RagAgent:
                 step_tokens = []
                 step_logprobs = []
                 for chunk in self.provider.stream_chat(
-                    self.config.llm_model,
+                    agent_model,
                     self._prepare_llm_messages(
                         messages, purpose="stream_agent_synthesis", pseudo_state=pseudo_state
                     ),
@@ -4026,6 +4677,7 @@ class RagAgent:
                     web_sources=web_sources,
                     geo_reference_hits=geo_hits,
                     geo_reference_latency_ms=geo_latency_ms,
+                    geo_tier_used=geo_tier_used,
                 ),
                 history=history,
                 assistant_mode=a_mode,

@@ -35,6 +35,7 @@ extra_hiddenimports = [
     "pymupdf4llm",
     "rag_agent.research",
     "rag_agent.geo_reference",
+    "rag_agent.providers.apex_onnx",
 ]
 
 for submod_pkg in (
@@ -47,6 +48,7 @@ for pkg_name in (
     "sqlite_vec",
     "rapidocr_onnxruntime",
     "onnxruntime",
+    "tokenizers",
     "pydantic_monty",
     "webview",
     "pythonnet",

@@ -7,6 +7,8 @@ const GEO_EXTRACT_SCHEMA =
 
 const GEO_4B_FILENAME = "Nullis-Geo-4B-Q4_K_M.gguf";
 const GEO_4B_REPO = "siddhantrattu/Nullis-Geo-4B-GGUF";
+const APEX_ONNX_FILENAME = "nullis_apex_geo_135m_int8.onnx";
+const APEX_REPO = "siddhantrattu/Nullis-Apex-Geo-135M";
 const ACTIVE_JOB_STATUSES = new Set(["queued", "downloading", "extracting"]);
 
 let _geoPollTimer = null;
@@ -17,7 +19,9 @@ let _geoState = {
   activeModel: "",
   openaiBaseUrl: "http://127.0.0.1:8088/v1",
   activeJobId: "",
+  activeApexJobId: "",
   lastErrorJobId: "",
+  lastApexErrorJobId: "",
 };
 
 function stopGeoJobPolling() {
@@ -36,6 +40,15 @@ function findGeo4bJob(jobs) {
   );
 }
 
+function findApexJob(jobs) {
+  return (jobs || []).find(
+    (j) =>
+      j.model_id === "nullis-apex-geo-135m" ||
+      j.repo_id === APEX_REPO ||
+      j.filename === APEX_ONNX_FILENAME
+  );
+}
+
 function formatMb(bytes) {
   const mb = Number(bytes || 0) / (1024 * 1024);
   return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
@@ -50,13 +63,76 @@ function renderGeo4bDownloadUi(geoStatus, jobs) {
   const activeSpan = $("geo-active-4b-badge");
   const progEl = $("geo-4b-progress");
 
+  const apexInstalled = Boolean(geoStatus?.apex_135m?.onnx_installed || geoStatus?.apex_135m?.installed);
+  const apexReady = Boolean(geoStatus?.apex_135m?.ready || apexInstalled);
+  const apexBadge = $("geo-badge-apex");
+  const apexDlBtn = $("btn-geo-install-apex");
+  const apexCancelBtn = $("btn-geo-cancel-apex");
+  const apexActBtn = $("btn-geo-activate-apex");
+  const apexActiveSpan = $("geo-active-apex-badge");
+  const apexProgEl = $("geo-apex-progress");
+
   const prov = _geoState.activeProvider || appState.provider || "";
   const mdl = _geoState.activeModel || appState.activeModel || "";
   const isActive = installed && prov === "huggingface" && mdl === GEO_4B_FILENAME;
+  const isApexActive = apexInstalled && prov === "huggingface" && mdl === APEX_ONNX_FILENAME;
 
   const job = findGeo4bJob(jobs);
   const isRunning = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
   _geoState.activeJobId = isRunning ? String(job.job_id || "") : "";
+
+  const apexJob = findApexJob(jobs);
+  const isApexRunning = Boolean(apexJob && ACTIVE_JOB_STATUSES.has(apexJob.status));
+  _geoState.activeApexJobId = isApexRunning ? String(apexJob.job_id || "") : "";
+
+  if (apexBadge) {
+    apexBadge.textContent = apexReady ? "Apex 135M: Ready (ONNX)" : "Apex 135M: Available (0.20 GB ONNX)";
+    apexBadge.className = `badge ${apexReady ? "badge-ok" : ""}`;
+  }
+  if (apexDlBtn) {
+    apexDlBtn.classList.toggle("hidden", apexInstalled || isApexRunning);
+    apexDlBtn.disabled = false;
+    apexDlBtn.textContent = "Download Apex 135M";
+  }
+  if (apexCancelBtn) {
+    apexCancelBtn.classList.toggle("hidden", !isApexRunning);
+    apexCancelBtn.disabled = false;
+  }
+  if (apexActBtn) {
+    apexActBtn.classList.toggle("hidden", !apexInstalled || isApexActive);
+    apexActBtn.disabled = false;
+    apexActBtn.textContent = "Use Apex 135M";
+  }
+  if (apexActiveSpan) {
+    apexActiveSpan.classList.toggle("hidden", !isApexActive);
+  }
+
+  if (apexProgEl) {
+    if (isApexRunning && apexJob) {
+      const pct = Math.min(100, Math.max(0, Number(apexJob.progress_pct || 0)));
+      const totText = apexJob.total_bytes
+        ? `${formatMb(apexJob.downloaded_bytes)} / ${formatMb(apexJob.total_bytes)}`
+        : `${formatMb(apexJob.downloaded_bytes)}`;
+      apexProgEl.classList.remove("hidden");
+      apexProgEl.innerHTML = `
+        <div class="row-between small muted">
+          <span>Apex 135M · ${esc(apexJob.status)} · ${esc(totText)}</span>
+          <span>${pct.toFixed(1)}%${apexJob.speed_mb_s ? ` (${esc(apexJob.speed_mb_s)} MB/s)` : ""}</span>
+        </div>
+        <div class="score-bar" style="margin-top:4px;"><div class="score-fill score-high" style="width:${pct}%;"></div></div>
+      `;
+    } else if (!apexInstalled && apexJob && apexJob.status === "failed" && apexJob.error) {
+      apexProgEl.classList.remove("hidden");
+      apexProgEl.innerHTML = `<div class="small" style="color:var(--err, #ef4444);">Apex 135M download failed: ${esc(apexJob.error)}</div>`;
+      if (_geoState.lastApexErrorJobId !== apexJob.job_id) {
+        _geoState.lastApexErrorJobId = String(apexJob.job_id || "");
+        showToast(apexJob.error, "err", 5500);
+      }
+    } else {
+      apexProgEl.classList.add("hidden");
+      apexProgEl.innerHTML = "";
+    }
+  }
 
   if (g4Badge) {
     g4Badge.textContent = installed ? "Geo 4B: Ready" : "Geo 4B: Available (2.33 GB)";
@@ -107,7 +183,7 @@ function renderGeo4bDownloadUi(geoStatus, jobs) {
     }
   }
 
-  const shouldPoll = isRunning && appState.activeView === "geo" && !document.hidden;
+  const shouldPoll = (isRunning || isApexRunning) && appState.activeView === "geo" && !document.hidden;
   if (shouldPoll && !_geoPollTimer) {
     _geoPollTimer = setInterval(async () => {
       if (_geoPollInFlight || appState.activeView !== "geo" || document.hidden) {
@@ -119,12 +195,28 @@ function renderGeo4bDownloadUi(geoStatus, jobs) {
         const res = await apiJson("/api/hf/jobs");
         const nextJobs = res.jobs || [];
         const curJob = findGeo4bJob(nextJobs);
-        const stillRunning = Boolean(curJob && ACTIVE_JOB_STATUSES.has(curJob.status));
-        renderGeo4bDownloadUi({ geo_4b: { installed: curJob?.status === "completed" } }, nextJobs);
+        const curApexJob = findApexJob(nextJobs);
+        const stillRunning = Boolean(
+          (curJob && ACTIVE_JOB_STATUSES.has(curJob.status)) ||
+            (curApexJob && ACTIVE_JOB_STATUSES.has(curApexJob.status))
+        );
+        renderGeo4bDownloadUi(
+          {
+            geo_4b: { installed: installed || curJob?.status === "completed" },
+            apex_135m: {
+              onnx_installed: apexInstalled || curApexJob?.status === "completed",
+              ready: apexReady || curApexJob?.status === "completed",
+            },
+          },
+          nextJobs
+        );
         if (!stillRunning) {
           stopGeoJobPolling();
           if (curJob?.status === "completed") {
             showToast(`Downloaded ${GEO_4B_FILENAME}`, "ok");
+          }
+          if (curApexJob?.status === "completed") {
+            showToast(`Downloaded ${APEX_ONNX_FILENAME}`, "ok");
           }
           await loadGeoView();
           emit("app:refresh");
@@ -214,12 +306,6 @@ async function loadGeoView() {
           : "Standards DB: Optional";
         refBadge.className = `badge ${ref.ready ? "badge-ok" : ""}`;
       }
-      const apexBadge = $("geo-badge-apex");
-      if (apexBadge) {
-        const ax = gs.apex_135m || {};
-        apexBadge.textContent = ax.ready ? "Apex 135M: Ready" : "Apex 135M: In Training";
-        apexBadge.className = `badge ${ax.ready ? "badge-ok" : "badge-warn"}`;
-      }
       const jobs = jobsRes.status === "fulfilled" ? (jobsRes.value?.jobs || []) : [];
       renderGeo4bDownloadUi(gs, jobs);
     }
@@ -278,15 +364,20 @@ export function registerGeoView() {
                 </div>
                 <div class="row-gap wrap mt-sm">
                   <span class="badge" id="geo-badge-refdb">Standards DB: Optional</span>
-                  <span class="badge badge-warn" id="geo-badge-apex">Apex 135M: In Training</span>
+                  <span class="badge" id="geo-badge-apex">Apex 135M: Available (0.20 GB ONNX)</span>
+                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-install-apex">Download Apex 135M</button>
+                  <button type="button" class="btn btn-danger btn-xs hidden" id="btn-geo-cancel-apex">Cancel</button>
+                  <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-activate-apex">Use Apex 135M</button>
+                  <span class="badge badge-ok hidden" id="geo-active-apex-badge">ACTIVE IN CHAT</span>
                   <span class="badge" id="geo-badge-geo4b">Geo 4B: Available (2.33 GB)</span>
                   <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-install-4b">Download Geo 4B</button>
                   <button type="button" class="btn btn-danger btn-xs hidden" id="btn-geo-cancel-4b">Cancel</button>
                   <button type="button" class="btn btn-primary btn-xs hidden" id="btn-geo-activate-4b">Use Geo 4B</button>
                   <span class="badge badge-ok hidden" id="geo-active-4b-badge">ACTIVE IN CHAT</span>
                 </div>
+                <div id="geo-apex-progress" class="hidden mt-sm"></div>
                 <div id="geo-4b-progress" class="hidden mt-sm"></div>
-                <p class="muted small mt-sm" style="margin-bottom:0;">Nullis Geo 4B (2.33 GB) is ready for 1-click download in AI Models or above; Nullis Apex 135M is still in training.</p>
+                <p class="muted small mt-sm" style="margin-bottom:0;">Nullis Apex 135M (0.20 GB ONNX, runs natively on CPU without llama-server) and Nullis Geo 4B (2.33 GB GGUF) are both ready for 1-click download above or in AI Models.</p>
               </div>
 
               <div class="card-divider"></div>
@@ -397,6 +488,75 @@ export function registerGeoView() {
             showToast(err.message || "Failed to update Geo engine mode", "err");
           }
         });
+      });
+
+      $("btn-geo-install-apex")?.addEventListener("click", async () => {
+        const btn = $("btn-geo-install-apex");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Starting...";
+        }
+        try {
+          await apiJson("/api/hf/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model_id: "nullis-apex-geo-135m" }),
+          });
+          showToast("Started Nullis Apex Geo 135M (ONNX) download", "ok", 2200);
+          await loadGeoView();
+        } catch (err) {
+          showToast(err.message || "Failed to start Apex 135M download", "err");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Download Apex 135M";
+          }
+        }
+      });
+
+      $("btn-geo-cancel-apex")?.addEventListener("click", async () => {
+        if (!_geoState.activeApexJobId) return;
+        const btn = $("btn-geo-cancel-apex");
+        if (btn) btn.disabled = true;
+        try {
+          await apiJson(`/api/hf/jobs/${encodeURIComponent(_geoState.activeApexJobId)}`, {
+            method: "DELETE",
+          });
+          stopGeoJobPolling();
+          showToast("Cancelled Apex 135M download", "info");
+          await loadGeoView();
+        } catch (err) {
+          showToast(err.message || "Failed to cancel download", "err");
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      $("btn-geo-activate-apex")?.addEventListener("click", async () => {
+        const btn = $("btn-geo-activate-apex");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Activating...";
+        }
+        try {
+          const res = await apiJson("/api/hf/activate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: APEX_ONNX_FILENAME, start_server: true }),
+          });
+          if (res?.server_error) {
+            showToast(`Activated Apex 135M, note: ${res.server_error}`, "warn", 5500);
+          } else {
+            showToast("Activated Nullis Apex Geo 135M (built-in ONNX Runtime)", "ok");
+          }
+          await loadGeoView();
+          emit("app:refresh");
+        } catch (err) {
+          showToast(err.message || "Failed to activate Apex 135M", "err");
+        } finally {
+          if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "Use Apex 135M";
+          }
+        }
       });
 
       $("btn-geo-install-4b")?.addEventListener("click", async () => {

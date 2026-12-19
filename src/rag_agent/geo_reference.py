@@ -75,10 +75,21 @@ _STOP_WORDS = frozenset(
 )
 
 _FENCED_JSON_RE = re.compile(r"```(?:json|geojson)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
-_LAT_PROSE_RE = re.compile(r"\b(?:lat|latitude)\b\s*(?:=|:|is|of)?\s*(-?\d+(?:\.\d+)?)\b", re.IGNORECASE)
-_LON_PROSE_RE = re.compile(r"\b(?:lon|lng|longitude)\b\s*(?:=|:|is|of)?\s*(-?\d+(?:\.\d+)?)\b", re.IGNORECASE)
-_PH_PROSE_RE = re.compile(r"\bpH\b\s*(?:=|:|is|of)?\s*(-?\d+(?:\.\d+)?)\b")
-_NDVI_PROSE_RE = re.compile(r"\bNDVI\b\s*(?:=|:|is|of)?\s*(-?\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_LAT_PROSE_RE = re.compile(
+    r"\b(?:lat|latitude)\b\s*(?:=|:|is|of)?\s*(?:approximately|approx\.?|about|around)?\s*(-?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_LON_PROSE_RE = re.compile(
+    r"\b(?:lon|lng|longitude)\b\s*(?:=|:|is|of)?\s*(?:approximately|approx\.?|about|around)?\s*(-?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_PH_PROSE_RE = re.compile(
+    r"\bpH\b\s*(?:=|:|is|of)?\s*(?:approximately|approx\.?|about|around)?\s*(-?\d+(?:\.\d+)?)\b"
+)
+_NDVI_PROSE_RE = re.compile(
+    r"\bNDVI\b\s*(?:=|:|is|of)?\s*(?:approximately|approx\.?|about|around)?\s*(-?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
 
 
 def resolve_geo_reference_db_path(
@@ -162,6 +173,16 @@ def create_reference_db(db_path: Path | str, entries: list[dict[str, Any]]) -> P
     return target
 
 
+_DOMAIN_LABELS: dict[str, str] = {
+    "epsg_crs": "EPSG",
+    "cf_standard_name": "CF-1.8",
+    "cf_standard_names": "CF-1.8",
+    "darwin_core": "DwC",
+    "stac_spec": "STAC",
+    "who_epa": "WHO/EPA",
+}
+
+
 def format_lookup_block(hits: list[dict[str, Any]], max_chars: int = 900) -> str:
     """Format compact `Nullis Reference Lookup:` lines safe for 2K-context 135M and 4B models."""
     if not hits or max_chars <= 0:
@@ -170,7 +191,8 @@ def format_lookup_block(hits: list[dict[str, Any]], max_chars: int = 900) -> str
     lines: list[str] = [header]
     used = len(header)
     for hit in hits:
-        domain = str(hit.get("domain") or "geo").strip()
+        raw_domain = str(hit.get("domain") or "geo").strip()
+        domain = _DOMAIN_LABELS.get(raw_domain.lower(), raw_domain)
         code = str(hit.get("code") or "").strip()
         title = str(hit.get("title") or "").strip()
         summary = str(hit.get("summary") or "").strip()
@@ -178,6 +200,9 @@ def format_lookup_block(hits: list[dict[str, Any]], max_chars: int = 900) -> str
         head = f"- [{domain}] {code}"
         if title and title.lower() != code.lower():
             head = f"{head} ({title})"
+            dup_prefix = f"{code} ({title})"
+            if summary.lower().startswith(dup_prefix.lower()):
+                summary = summary[len(dup_prefix) :].lstrip(" .:-")
         body_parts = [p for p in (summary, details) if p]
         body = " ".join(body_parts).strip()
         line = f"{head}: {body}" if body else head
@@ -378,7 +403,8 @@ class GeoReferenceStore:
                 self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 return {"query": q, "hits": [], "latency_ms": self.last_latency_ms}
             code_col = "code" if "code" in self._entry_cols else self._entry_cols[0]
-            for code in self._extract_exact_codes(q):
+            exact_codes = self._extract_exact_codes(q)
+            for code in exact_codes:
                 if len(hits) >= cap:
                     break
                 try:
@@ -400,7 +426,42 @@ class GeoReferenceStore:
                         seen_codes.add(c_key)
                         hits.append(norm)
 
-            if len(hits) < cap and self._fts_cols:
+            skip_fts_after_exact = False
+            if exact_codes and len(hits) >= len(exact_codes):
+                stripped = q
+                for code in exact_codes:
+                    stripped = re.sub(re.escape(code), " ", stripped, flags=re.IGNORECASE)
+                rem_tokens = [
+                    tok.lower()
+                    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_:-]{1,}", stripped)
+                    if tok.lower() not in _STOP_WORDS
+                    and tok.lower()
+                    not in {
+                        "epsg",
+                        "crs",
+                        "code",
+                        "projection",
+                        "datum",
+                        "define",
+                        "explain",
+                        "describe",
+                        "details",
+                        "info",
+                        "information",
+                        "standard",
+                        "reference",
+                        "meaning",
+                        "tell",
+                        "give",
+                        "show",
+                        "compare",
+                        "vs",
+                        "versus",
+                    }
+                ]
+                skip_fts_after_exact = len(rem_tokens) == 0
+
+            if not skip_fts_after_exact and len(hits) < cap and self._fts_cols:
                 bm25_sql = self._bm25_expr()
                 for fts_q in self._build_fts_queries(q):
                     if len(hits) >= cap:

@@ -548,6 +548,14 @@ class HFLocalProvider(LLMProvider):
 
     def get_capabilities(self, model: str) -> ModelCapabilities:
         low = str(model or "").lower()
+        if low.endswith(".onnx"):
+            try:
+                from rag_agent.providers.apex_onnx import ApexOnnxProvider
+
+                p = safe_model_path(self.models_dir, model)
+                return ApexOnnxProvider(p).get_capabilities(model)
+            except Exception:
+                return ModelCapabilities(tools=False, thinking=False, vision=False, context_length=2048)
         has_mmproj = False
         try:
             has_mmproj = resolve_mmproj_path(safe_model_path(self.models_dir, model)) is not None
@@ -561,11 +569,15 @@ class HFLocalProvider(LLMProvider):
         )
 
     def list_models(self, include_capabilities: bool = False) -> list[ModelInfo]:
-        if find_llama_server_binary(self.runtime_dir) is None:
-            raise RuntimeError(
-                "Built-in Hugging Face engine (llama-server) is not installed yet. Install it in AI Models."
-            )
         installed = list_installed_models(self.models_dir)
+        has_llama = find_llama_server_binary(self.runtime_dir) is not None
+        if not has_llama:
+            onnx_only = [e for e in installed if str(e.get("filename", "")).lower().endswith(".onnx")]
+            if not onnx_only:
+                raise RuntimeError(
+                    "Built-in Hugging Face engine (llama-server) is not installed yet. Install it in AI Models."
+                )
+            installed = onnx_only
         if not installed:
             return []
         return [
@@ -586,13 +598,15 @@ class HFLocalProvider(LLMProvider):
 
     def _resolve_model_path(self, model: str) -> Path:
         req_name = str(model or "").strip()
-        if req_name and req_name.lower().endswith(".gguf"):
+        if req_name and (req_name.lower().endswith(".gguf") or req_name.lower().endswith(".onnx")):
             p = safe_model_path(self.models_dir, req_name)
             if not p.is_file():
-                raise RuntimeError(f"Requested GGUF model '{req_name}' not found in {self.models_dir}.")
+                raise RuntimeError(f"Requested model '{req_name}' not found in {self.models_dir}.")
             return p
 
-        if self.active_model and self.active_model.lower().endswith(".gguf"):
+        if self.active_model and (
+            self.active_model.lower().endswith(".gguf") or self.active_model.lower().endswith(".onnx")
+        ):
             try:
                 p = safe_model_path(self.models_dir, self.active_model)
                 if p.is_file():
@@ -604,7 +618,7 @@ class HFLocalProvider(LLMProvider):
         if installed:
             return Path(installed[0]["path"])
         raise RuntimeError(
-            "No local .gguf model found. Download a model in Models (HF) before chatting with Hugging Face."
+            "No local .gguf or .onnx model found. Download a model in Models (HF) before chatting with Hugging Face."
         )
 
     def _get_delegate(
@@ -666,6 +680,18 @@ class HFLocalProvider(LLMProvider):
                 "Speculative decoding (spec_type) and n_probs logprob scoring are "
                 "mutually exclusive in llama-server (llama.cpp Issue #27972)."
             )
+        resolved_path = self._resolve_model_path(model)
+        if resolved_path.suffix.lower() == ".onnx":
+            from rag_agent.providers.apex_onnx import ApexOnnxProvider
+
+            return ApexOnnxProvider(resolved_path).chat(
+                resolved_path.name,
+                messages,
+                tools=tools,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                think=think,
+            )
         model_name, client = self._get_delegate(
             model,
             num_ctx=num_ctx,
@@ -710,6 +736,19 @@ class HFLocalProvider(LLMProvider):
                 "Speculative decoding (spec_type) and n_probs logprob scoring are "
                 "mutually exclusive in llama-server (llama.cpp Issue #27972)."
             )
+        resolved_path = self._resolve_model_path(model)
+        if resolved_path.suffix.lower() == ".onnx":
+            from rag_agent.providers.apex_onnx import ApexOnnxProvider
+
+            yield from ApexOnnxProvider(resolved_path).stream_chat(
+                resolved_path.name,
+                messages,
+                tools=tools,
+                temperature=temperature,
+                num_ctx=num_ctx,
+                think=think,
+            )
+            return
         model_name, client = self._get_delegate(
             model,
             num_ctx=num_ctx,

@@ -140,14 +140,16 @@ class ServerRuntime:
         ref_count = ref_store.row_count() if ref_ready else 0
 
         models_dir = resolve_hf_models_dir(cfg)
+        apex_onnx_filename = "nullis_apex_geo_135m_int8.onnx"
+        apex_onnx_path = models_dir / apex_onnx_filename
+        apex_onnx_installed = apex_onnx_path.is_file()
+
         apex_filename = "nullis-apex-geo-135m-q8_0.gguf"
-        apex_default_path = default_data_root() / "models" / apex_filename
-        apex_hf_path = models_dir / apex_filename
-        apex_gguf_path = apex_hf_path if apex_hf_path.is_file() else apex_default_path
+        apex_gguf_path = models_dir / apex_filename
         apex_gguf_installed = apex_gguf_path.is_file()
         endpoint = str(getattr(cfg, "apex_sidecar_url", "http://127.0.0.1:8088/v1") or "http://127.0.0.1:8088/v1").rstrip("/")
         apex_sidecar_up = self._probe_apex_sidecar(endpoint) if (probe_apex and bool(cfg.enable_nullis_geo)) else False
-        apex_ready = apex_gguf_installed or apex_sidecar_up
+        apex_ready = apex_onnx_installed or apex_gguf_installed or apex_sidecar_up
 
         geo4b_filename = "Nullis-Geo-4B-Q4_K_M.gguf"
         geo4b_path = models_dir / geo4b_filename
@@ -164,7 +166,13 @@ class ServerRuntime:
             },
             "apex_135m": {
                 "ready": apex_ready,
-                "status": "ready" if apex_ready else "in_training",
+                "installed": apex_onnx_installed or apex_gguf_installed,
+                "onnx_installed": apex_onnx_installed,
+                "onnx_path": str(apex_onnx_path),
+                "repo_id": "siddhantrattu/Nullis-Apex-Geo-135M",
+                "filename": apex_onnx_filename,
+                "engine": "onnx",
+                "status": "ready" if apex_ready else "available",
                 "endpoint": endpoint,
                 "gguf_installed": apex_gguf_installed,
                 "gguf_path": str(apex_gguf_path),

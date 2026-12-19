@@ -153,7 +153,7 @@ const GUIDE_SECTIONS = [
     summary: "Toggle Nullis Geo independently for scientific, student, and geospatial workflows.",
     bullets: [
       "Dedicated Section: Open Nullis Geo in the sidebar to turn Geo Mode On or Off anytime without cluttering standard Nullis.",
-      "Nullis Apex Geo Bridge: Connect your local PyTorch checkpoint server (serve_apex.py) right inside the Nullis Geo view, or use any open GGUF / Ollama model.",
+      "1-Click Geo Models (ONNX & GGUF): Download Nullis Apex Geo 135M (0.20 GB INT8 ONNX, runs natively on CPU without llama-server) or Nullis Geo 4B (2.33 GB GGUF) right inside Nullis Geo or AI Models, or connect an optional local serve_apex.py bridge.",
       "Built-In Geo Tools: Includes CF-1.8/STAC/Darwin Core normalization, -9999 sentinel handling, GDAL/PyQGIS/GeoPandas scripts, watershed sample data, and step-by-step instructions.",
     ],
     actions: [{ label: "Open Nullis Geo", view: "geo" }],

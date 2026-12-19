@@ -502,11 +502,23 @@ function renderGeoGroundingBadges(botEl, meta) {
   if (!slot) return;
   const hits = Array.isArray(meta?.geo_reference_hits) ? meta.geo_reference_hits : [];
   const warnings = Array.isArray(meta?.geo_qa_warnings) ? meta.geo_qa_warnings : [];
-  if (!hits.length && !warnings.length) {
+  const rawTier = String(meta?.geo_tier_used || "").trim();
+  if (!hits.length && !warnings.length && !rawTier) {
     slot.innerHTML = "";
     return;
   }
   const parts = [];
+  if (rawTier) {
+    const tierDisplay =
+      rawTier === "apex_135m"
+        ? "Apex-135M (CPU ONNX)"
+        : rawTier === "geo_4b"
+          ? "Nullis-Geo-4B"
+          : rawTier === "geo_4b (escalated)"
+            ? "Nullis-Geo-4B (Escalated)"
+            : rawTier;
+    parts.push(`<span class="badge geo-tier-pill" title="Nullis Geo routed engine">${esc(tierDisplay)}</span>`);
+  }
   if (hits.length) {
     const lat = Number(meta?.geo_reference_latency_ms || 0).toFixed(1);
     const itemsHtml = hits

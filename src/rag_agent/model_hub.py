@@ -22,19 +22,26 @@ import httpx
 CURATED_HF_MODELS: tuple[dict[str, Any], ...] = (
     {
         "id": "nullis-apex-geo-135m",
-        "name": "Nullis Apex Geo 135M (In Training)",
-        "repo_id": "siddhantrattu/nullis-apex-geo-135m",
-        "filename": "nullis-apex-geo-135m-q8_0.gguf",
-        "size_gb": 0.15,
-        "quant": "Q8_0",
+        "name": "Nullis Apex Geo 135M",
+        "repo_id": "siddhantrattu/Nullis-Apex-Geo-135M",
+        "filename": "nullis_apex_geo_135m_int8.onnx",
+        "repo_path": "onnx/nullis_apex_geo_135m_int8.onnx",
+        "companion_files": [
+            "onnx/nullis_apex_geo_135m_int8.onnx.json",
+            "tokenizer_geo_32k.json",
+        ],
+        "engine": "onnx",
+        "size_gb": 0.20,
+        "quant": "INT8 ONNX",
         "min_vram_gb": 0.0,
         "min_ram_gb": 2.0,
         "license": "Apache-2.0",
-        "capabilities": ["chat", "geo", "fast"],
+        "capabilities": ["chat", "geo", "fast", "onnx"],
         "geo_tier": "tier1_instant",
-        "status": "in_training",
-        "downloadable": False,
-        "description": "In training (weights coming soon). Custom 135M Geo/Env co-processor for <1s CPU lookups.",
+        "default_think": False,
+        "status": "ready",
+        "downloadable": True,
+        "description": "Custom 135M Geo/Env co-processor running natively on CPU via built-in ONNX Runtime (no llama-server needed).",
     },
     {
         "id": "nullis-geo-4b",
@@ -48,6 +55,7 @@ CURATED_HF_MODELS: tuple[dict[str, Any], ...] = (
         "license": "Apache-2.0",
         "capabilities": ["chat", "geo", "tools", "thinking"],
         "geo_tier": "tier2_pro",
+        "default_think": False,
         "status": "ready",
         "downloadable": True,
         "description": "Qwen3-4B fine-tune for cited Geo RAG, DuckDB SQL, standards QA/QC, and /think.",
@@ -139,8 +147,16 @@ _VALID_BACKENDS = frozenset({"auto", "cuda", "vulkan", "cpu", "metal"})
 
 
 def extract_quant_label(filename: str) -> str:
-    """Extract a normalized GGUF quantization label from a model filename."""
-    stem = Path(str(filename or "")).stem
+    """Extract a normalized GGUF or ONNX quantization label from a model filename."""
+    name = str(filename or "")
+    low = name.lower()
+    if low.endswith(".onnx"):
+        if "int8" in low or "q8" in low:
+            return "INT8 ONNX"
+        if "fp16" in low or "f16" in low:
+            return "FP16 ONNX"
+        return "ONNX"
+    stem = Path(name).stem
     m = _QUANT_RE.search(stem)
     return m.group(1).upper() if m else "GGUF"
 
@@ -194,9 +210,67 @@ def validate_gguf_filename(filename: str) -> str:
     return cleaned
 
 
+def validate_model_filename(filename: str) -> str:
+    """Validate a single-segment .gguf or .onnx model filename."""
+    cleaned = str(filename or "").strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError("Invalid model filename.")
+    if Path(cleaned).stem.upper() in _WINDOWS_RESERVED_STEMS:
+        raise ValueError("Invalid model filename (reserved system name).")
+    low = cleaned.lower()
+    if not (low.endswith(".gguf") or low.endswith(".onnx")):
+        raise ValueError("Only .gguf and .onnx model files are supported.")
+    return cleaned
+
+
+def validate_repo_subpath(subpath: str) -> str:
+    """Validate a safe relative Hugging Face repository path (.gguf, .onnx, .json)."""
+    cleaned = str(subpath or "").strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+        raise ValueError("Invalid Hugging Face repository file path.")
+    parts = cleaned.split("/")
+    for seg in parts:
+        if not seg or seg in {".", ".."} or ".." in seg:
+            raise ValueError("Invalid Hugging Face repository file path.")
+        if Path(seg).stem.upper() in _WINDOWS_RESERVED_STEMS:
+            raise ValueError("Invalid Hugging Face repository file path (reserved name).")
+    low = parts[-1].lower()
+    if not (low.endswith(".gguf") or low.endswith(".onnx") or low.endswith(".json")):
+        raise ValueError("Unsupported Hugging Face repository file extension.")
+    return "/".join(parts)
+
+
+def safe_companion_path(models_dir: Path, filename: str) -> Path:
+    """Resolve a validated single-segment .json companion file safely inside models_dir."""
+    cleaned = str(filename or "").strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or Path(cleaned).name != cleaned
+        or Path(cleaned).stem.upper() in _WINDOWS_RESERVED_STEMS
+        or not cleaned.lower().endswith(".json")
+    ):
+        raise ValueError("Invalid companion metadata filename.")
+    base_dir = Path(models_dir).resolve()
+    target = (base_dir / cleaned).resolve()
+    if target.parent != base_dir:
+        raise ValueError("Invalid companion path.")
+    return target
+
+
 def safe_model_path(models_dir: Path, filename: str) -> Path:
-    """Resolve a validated GGUF model path safely inside models_dir."""
-    clean_name = validate_gguf_filename(filename)
+    """Resolve a validated GGUF or ONNX model path safely inside models_dir."""
+    clean_name = validate_model_filename(filename)
     base_dir = Path(models_dir).resolve()
     target = (base_dir / clean_name).resolve()
     if target.parent != base_dir:
@@ -205,13 +279,14 @@ def safe_model_path(models_dir: Path, filename: str) -> Path:
 
 
 def list_installed_models(models_dir: Path) -> list[dict[str, Any]]:
-    """List locally downloaded .gguf files inside models_dir."""
+    """List locally downloaded .gguf and .onnx model files inside models_dir."""
     root = Path(models_dir)
     if not root.exists():
         return []
     items: list[dict[str, Any]] = []
     for path in sorted(root.iterdir()):
-        if not path.is_file() or path.suffix.lower() != ".gguf":
+        suffix = path.suffix.lower()
+        if not path.is_file() or suffix not in {".gguf", ".onnx"}:
             continue
         if "mmproj" in path.name.lower():
             continue
@@ -219,6 +294,7 @@ def list_installed_models(models_dir: Path) -> list[dict[str, Any]]:
         items.append(
             {
                 "filename": path.name,
+                "engine": "onnx" if suffix == ".onnx" else "llama-server",
                 "size_bytes": int(stat.st_size),
                 "size_gb": round(stat.st_size / (1024.0**3), 2),
                 "path": str(path),
@@ -470,7 +546,11 @@ def refresh_catalog_from_url(
         if not isinstance(item, dict):
             continue
         validate_repo_id(str(item.get("repo_id") or ""))
-        validate_gguf_filename(str(item.get("filename") or ""))
+        validate_model_filename(str(item.get("filename") or ""))
+        if item.get("repo_path"):
+            validate_repo_subpath(str(item.get("repo_path") or ""))
+        for cf in item.get("companion_files") or []:
+            validate_repo_subpath(str(cf or ""))
         if item.get("mmproj_filename"):
             validate_gguf_filename(str(item.get("mmproj_filename") or ""))
         valid_models.append(item)
@@ -1065,11 +1145,19 @@ class HFDownloadManager:
         filename: str | None = None,
         model_id: str | None = None,
         mmproj_filename: str | None = None,
+        repo_path: str | None = None,
+        companion_files: list[str] | None = None,
         token: str = "",
     ) -> dict[str, Any]:
         clean_repo = validate_repo_id(repo_id)
-        clean_filename = validate_gguf_filename(filename) if filename and str(filename).strip() else ""
+        clean_filename = validate_model_filename(filename) if filename and str(filename).strip() else ""
         clean_mmproj = validate_gguf_filename(mmproj_filename) if mmproj_filename and str(mmproj_filename).strip() else ""
+        clean_repo_path = validate_repo_subpath(repo_path) if repo_path and str(repo_path).strip() else ""
+        clean_companions = [
+            validate_repo_subpath(str(cf))
+            for cf in (companion_files or [])
+            if str(cf or "").strip()
+        ]
         base_dir = models_dir if isinstance(models_dir, Path) else Path(models_dir)
         base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1109,7 +1197,17 @@ class HFDownloadManager:
 
         thread = threading.Thread(
             target=self._run_model_download,
-            args=(job_id, base_dir, clean_repo, clean_filename, token, cancel_ev, clean_mmproj),
+            args=(
+                job_id,
+                base_dir,
+                clean_repo,
+                clean_filename,
+                token,
+                cancel_ev,
+                clean_mmproj,
+                clean_repo_path,
+                clean_companions,
+            ),
             name=f"nullis-hf-dl-{job_id}",
             daemon=True,
         )
@@ -1125,15 +1223,22 @@ class HFDownloadManager:
         token: str,
         cancel_ev: threading.Event,
         mmproj_filename: str = "",
+        repo_path: str = "",
+        companion_files: list[str] | None = None,
     ) -> None:
         part_path: Path | None = None
+        companions = list(companion_files or [])
         try:
-            resolved_name = resolve_repo_gguf_filename(repo_id, filename or None, token=token)
+            if filename and filename.lower().endswith(".onnx"):
+                resolved_name = validate_model_filename(filename)
+            else:
+                resolved_name = resolve_repo_gguf_filename(repo_id, filename or None, token=token)
+            remote_rel_path = repo_path or resolved_name
             target_path = safe_model_path(models_dir, resolved_name)
             part_path = Path(str(target_path) + ".part")
             self._update_job(job_id, filename=resolved_name, status="downloading")
 
-            url = f"https://huggingface.co/{repo_id}/resolve/main/{resolved_name}"
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{remote_rel_path}"
             timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
             with httpx.Client(follow_redirects=True, timeout=timeout) as client:
                 completed_via_416 = False
@@ -1158,7 +1263,7 @@ class HFDownloadManager:
                                 else:
                                     part_path.unlink(missing_ok=True)
                                 final_size = target_path.stat().st_size
-                                if not mmproj_filename:
+                                if not mmproj_filename and not companions:
                                     self._update_job(
                                         job_id,
                                         status="completed",
@@ -1210,29 +1315,37 @@ class HFDownloadManager:
                                         job_id,
                                         downloaded_bytes=downloaded,
                                         total_bytes=total_bytes,
-                                        progress_pct=min(99.9 if total_bytes > downloaded else 100.0, pct),
+                                        progress_pct=min(99.9 if (total_bytes > downloaded or companions) else 100.0, pct),
                                         speed_mb_s=speed,
                                     )
                                     last_tick = now_t
                         break
 
-                if completed_via_416 and not mmproj_filename:
+                if completed_via_416 and not mmproj_filename and not companions:
                     return
 
             def _replace_model_file(src_part: Path, dst_file: Path) -> None:
-                try:
-                    from rag_agent.providers.hf_local import get_llama_server_manager
+                if dst_file.suffix.lower() == ".onnx":
+                    try:
+                        from rag_agent.providers.apex_onnx import get_apex_onnx_manager
 
-                    mgr = get_llama_server_manager()
-                    st = mgr.status()
-                    active_paths = {
-                        str(st.get("model_path") or ""),
-                        str(st.get("mmproj_path") or ""),
-                    }
-                    if st.get("running") and str(dst_file.resolve()) in active_paths:
-                        mgr.stop()
-                except Exception:
-                    pass
+                        get_apex_onnx_manager().unload(dst_file)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        from rag_agent.providers.hf_local import get_llama_server_manager
+
+                        mgr = get_llama_server_manager()
+                        st = mgr.status()
+                        active_paths = {
+                            str(st.get("model_path") or ""),
+                            str(st.get("mmproj_path") or ""),
+                        }
+                        if st.get("running") and str(dst_file.resolve()) in active_paths:
+                            mgr.stop()
+                    except Exception:
+                        pass
                 for attempt in range(5):
                     try:
                         os.replace(src_part, dst_file)
@@ -1244,6 +1357,41 @@ class HFDownloadManager:
 
             if not completed_via_416:
                 _replace_model_file(part_path, target_path)
+
+            if companions:
+                cf_headers = {"Authorization": f"Bearer {token}"} if token else {}
+                timeout_cf = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=10.0)
+                with httpx.Client(follow_redirects=True, timeout=timeout_cf) as cf_client:
+                    for cf_repo_rel in companions:
+                        local_cf_name = Path(cf_repo_rel).name
+                        cf_target = safe_companion_path(models_dir, local_cf_name)
+                        cf_part = Path(str(cf_target) + ".part")
+                        try:
+                            cf_url = f"https://huggingface.co/{repo_id}/resolve/main/{cf_repo_rel}"
+                            with cf_client.stream("GET", cf_url, headers=cf_headers) as cf_resp:
+                                if cf_resp.status_code in {401, 403}:
+                                    raise _gated_access_error(repo_id, cf_resp.status_code)
+                                cf_resp.raise_for_status()
+                                with open(cf_part, "wb") as cf_fh:
+                                    for cf_chunk in cf_resp.iter_bytes(chunk_size=_MODEL_DOWNLOAD_CHUNK):
+                                        if cancel_ev.is_set():
+                                            cf_fh.close()
+                                            cf_part.unlink(missing_ok=True)
+                                            self._update_job(
+                                                job_id,
+                                                status="cancelled",
+                                                error="Cancelled by user.",
+                                            )
+                                            return
+                                        if cf_chunk:
+                                            cf_fh.write(cf_chunk)
+                            _replace_model_file(cf_part, cf_target)
+                        except Exception as cf_exc:
+                            cf_part.unlink(missing_ok=True)
+                            raise RuntimeError(
+                                f"Companion file '{local_cf_name}' download failed: {cf_exc}"
+                            ) from cf_exc
+
             if mmproj_filename:
                 mm_target = safe_model_path(models_dir, mmproj_filename)
                 mm_part = Path(str(mm_target) + ".part")

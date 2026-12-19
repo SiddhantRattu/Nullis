@@ -33,7 +33,13 @@ function formatBytesMb(bytes) {
 }
 
 function extractQuantBadge(filename) {
-  const match = String(filename || "").match(/(?:^|[-_.])(IQ\d+_[A-Z0-9]+|Q\d+_[A-Z0-9_]+|BF16|F16|MXFP4)(?:[.-]|$)/i);
+  const raw = String(filename || "");
+  if (raw.toLowerCase().endsWith(".onnx")) {
+    if (/int8|q8/i.test(raw)) return "INT8 ONNX";
+    if (/fp16|f16/i.test(raw)) return "FP16 ONNX";
+    return "ONNX";
+  }
+  const match = raw.match(/(?:^|[-_.])(IQ\d+_[A-Z0-9]+|Q\d+_[A-Z0-9_]+|BF16|F16|MXFP4)(?:[.-]|$)/i);
   return match ? match[1].toUpperCase() : "GGUF";
 }
 
@@ -728,8 +734,9 @@ export function registerModelsView() {
           triggerBtn.textContent = "Starting...";
         }
         try {
-          if (_hfLatestState && !_hfLatestState.runtime?.binary_found) {
-            showToast("Install llama-server above before chatting with HF models.", "info");
+          const isOnnx = String(filename || "").toLowerCase().endsWith(".onnx");
+          if (!isOnnx && _hfLatestState && !_hfLatestState.runtime?.binary_found) {
+            showToast("Install llama-server above before chatting with GGUF models.", "info");
           }
           const res = await apiJson("/api/hf/activate", {
             method: "POST",
@@ -738,6 +745,8 @@ export function registerModelsView() {
           });
           if (res.server_error) {
             showToast(`Activated ${filename}, engine note: ${res.server_error}`, "err", 5000);
+          } else if (isOnnx) {
+            showToast(`Activated ${filename} (built-in ONNX Runtime)`, "ok");
           } else {
             showToast(`Switched active provider to Hugging Face (${filename})`, "ok");
           }
@@ -1002,7 +1011,7 @@ export function registerModelsView() {
         if (dlBtn) {
           await startModelDownload(
             { model_id: dlBtn.dataset.hfDownloadId },
-            "Started GGUF download"
+            "Started model download"
           );
           return;
         }

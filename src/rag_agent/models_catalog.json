@@ -43,24 +43,31 @@
   "models": [
     {
       "id": "nullis-apex-geo-135m",
-      "name": "Nullis Apex Geo 135M (In Training)",
-      "repo_id": "siddhantrattu/nullis-apex-geo-135m",
-      "filename": "nullis-apex-geo-135m-q8_0.gguf",
-      "size_gb": 0.15,
+      "name": "Nullis Apex Geo 135M",
+      "repo_id": "siddhantrattu/Nullis-Apex-Geo-135M",
+      "filename": "nullis_apex_geo_135m_int8.onnx",
+      "repo_path": "onnx/nullis_apex_geo_135m_int8.onnx",
+      "companion_files": [
+        "onnx/nullis_apex_geo_135m_int8.onnx.json",
+        "tokenizer_geo_32k.json"
+      ],
+      "engine": "onnx",
+      "size_gb": 0.20,
       "total_params_b": 0.135,
       "active_params_b": 0.135,
       "is_moe": false,
-      "quant": "Q8_0",
+      "quant": "INT8 ONNX",
       "min_vram_gb": 0.0,
       "min_ram_gb": 2.0,
       "min_tier": "tier_8gb_cpu",
       "max_tier": "tier_16gb_ram_or_6gb_gpu",
       "geo_tier": "tier1_instant",
-      "status": "in_training",
-      "downloadable": false,
+      "default_think": false,
+      "status": "ready",
+      "downloadable": true,
       "license": "Apache-2.0",
-      "capabilities": ["chat", "geo", "fast"],
-      "description": "In training (weights coming soon). Custom 135M Geo co-processor (~145 MB) for CRS lookups and WHO/EPA QA-QC."
+      "capabilities": ["chat", "geo", "fast", "onnx"],
+      "description": "Custom 135M Geo/Env co-processor running natively on CPU via built-in ONNX Runtime (no llama-server needed)."
     },
     {
       "id": "nullis-geo-4b",
@@ -77,6 +84,7 @@
       "min_tier": "tier_16gb_ram_or_6gb_gpu",
       "max_tier": "tier_24gb_gpu",
       "geo_tier": "tier2_pro",
+      "default_think": false,
       "status": "ready",
       "downloadable": true,
       "license": "Apache-2.0",

@@ -1621,6 +1621,12 @@ def create_app(
         runtime_dir = resolve_hf_runtime_dir()
         mgr = get_llama_server_manager()
         mgr.stop()
+        try:
+            from rag_agent.providers.apex_onnx import get_apex_onnx_manager
+
+            get_apex_onnx_manager().unload()
+        except Exception:
+            pass
         return {"ok": True, "runtime": mgr.status(runtime_dir)}
 
     @app.post("/api/hf/download")
@@ -1631,6 +1637,8 @@ def create_app(
         filename = (req.filename or "").strip() or None
         model_id = (req.model_id or "").strip() or None
         mmproj_filename: str | None = None
+        repo_path: str | None = None
+        companion_files: list[str] | None = None
         if model_id:
             catalog_items = load_models_catalog(models_dir)
             match = next((m for m in catalog_items if m["id"] == model_id), None)
@@ -1644,6 +1652,10 @@ def create_app(
             repo_id = match["repo_id"]
             filename = match["filename"]
             mmproj_filename = (match.get("mmproj_filename") or "").strip() or None
+            repo_path = (match.get("repo_path") or "").strip() or None
+            raw_companions = match.get("companion_files")
+            if isinstance(raw_companions, list):
+                companion_files = [str(cf).strip() for cf in raw_companions if str(cf or "").strip()]
         if not repo_id:
             raise HTTPException(status_code=400, detail="Specify model_id or repo_id.")
         try:
@@ -1653,6 +1665,8 @@ def create_app(
                 filename=filename,
                 model_id=model_id,
                 mmproj_filename=mmproj_filename,
+                repo_path=repo_path,
+                companion_files=companion_files,
                 token=cfg.hf_token,
             )
         except ValueError as exc:
@@ -1711,6 +1725,9 @@ def create_app(
 
         set_user_setting("provider", "huggingface", path=cfg.config_file)
         set_user_setting("llm_model", model_path.name, path=cfg.config_file)
+        low_fname = model_path.name.lower()
+        if ("nullis-geo-4b" in low_fname or low_fname.endswith(".onnx")) and "think" not in locked:
+            set_user_setting("think", False, path=cfg.config_file)
 
         # Auto-configure zero-VRAM ONNX embeddings if embedder still points to offline Ollama on an empty workspace
         if (
@@ -1751,9 +1768,25 @@ def create_app(
         _record_audit("hf_model_activate", details={"filename": model_path.name})
 
         mgr = get_llama_server_manager()
+        is_onnx = model_path.suffix.lower() == ".onnx"
         server_started = False
         server_error: str | None = None
-        if req.start_server and find_llama_server_binary(runtime_dir) is not None:
+        if is_onnx:
+            # Native in-process ONNX Runtime model: no llama-server binary needed.
+            try:
+                from rag_agent.providers.apex_onnx import resolve_apex_companion_paths
+
+                _, tok_path = resolve_apex_companion_paths(model_path)
+                if tok_path is None:
+                    server_error = (
+                        "Companion tokenizer JSON not found alongside ONNX weights. "
+                        "Re-download the model in AI Models."
+                    )
+                else:
+                    server_started = True
+            except Exception as exc:
+                server_error = str(exc)
+        elif req.start_server and find_llama_server_binary(runtime_dir) is not None:
             try:
                 mgr.ensure_running(
                     model_path,
@@ -1769,6 +1802,7 @@ def create_app(
             "ok": True,
             "provider": "huggingface",
             "llm_model": model_path.name,
+            "engine": "onnx" if is_onnx else "llama-server",
             "runtime": mgr.status(runtime_dir),
             "server_started": server_started,
             "server_error": server_error,
@@ -1798,6 +1832,13 @@ def create_app(
         mgr = get_llama_server_manager()
         if mgr.status(runtime_dir).get("loaded_model") == target.name:
             mgr.stop()
+        if target.suffix.lower() == ".onnx":
+            try:
+                from rag_agent.providers.apex_onnx import get_apex_onnx_manager
+
+                get_apex_onnx_manager().unload(target)
+            except Exception:
+                pass
         try:
             target.unlink(missing_ok=True)
         except PermissionError as exc:
@@ -1808,6 +1849,8 @@ def create_app(
         try:
             Path(str(target) + ".part").unlink(missing_ok=True)
             Path(str(target) + ".mmproj").unlink(missing_ok=True)
+            if target.suffix.lower() == ".onnx":
+                Path(str(target) + ".json").unlink(missing_ok=True)
         except OSError:
             pass
         _record_audit("hf_model_delete", details={"filename": target.name})

@@ -1,5 +1,6 @@
 """Model-agnostic LLM provider abstraction."""
 
+from rag_agent.providers.apex_onnx import ApexOnnxProvider
 from rag_agent.providers.base import (
     ChatResponse,
     LLMProvider,
@@ -16,6 +17,7 @@ from rag_agent.providers.ollama_provider import OllamaProvider
 from rag_agent.providers.openai_compat import OpenAICompatibleProvider
 
 __all__ = [
+    "ApexOnnxProvider",
     "ChatResponse",
     "HFLocalProvider",
     "LLMProvider",

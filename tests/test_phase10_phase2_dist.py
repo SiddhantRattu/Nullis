@@ -30,13 +30,15 @@ class Phase10DistributionCiteFixAndBenchmarksTests(unittest.TestCase):
         with patch.dict(os.environ, {"NULLIS_PACKAGED": "1"}, clear=False):
             self.assertTrue(is_packaged_windows_app())
             root_path = default_data_root()
-            self.assertEqual(root_path.name, "Nullis")
+            self.assertEqual(root_path.name.lower(), "nullis")
             with tempfile.TemporaryDirectory() as tmp:
                 local_dir = Path(tmp) / "LocalApp"
+                expected_root = (local_dir / "Nullis") if os.name == "nt" else (local_dir / "nullis")
                 with patch.dict(
                     os.environ,
                     {
                         "LOCALAPPDATA": str(local_dir),
+                        "XDG_DATA_HOME": str(local_dir),
                         "RAG_INDEX_DIR": "",
                         "RAG_LOGS_DIR": "",
                     },
@@ -45,8 +47,8 @@ class Phase10DistributionCiteFixAndBenchmarksTests(unittest.TestCase):
                     os.environ.pop("RAG_INDEX_DIR", None)
                     os.environ.pop("RAG_LOGS_DIR", None)
                     cfg = RagConfig(config_file=Path(tmp) / "cfg.json")
-                    self.assertEqual(cfg.index_dir, local_dir / "Nullis" / "index")
-                    self.assertEqual(cfg.logs_dir, local_dir / "Nullis" / "logs")
+                    self.assertEqual(cfg.index_dir, expected_root / "index")
+                    self.assertEqual(cfg.logs_dir, expected_root / "logs")
 
         manifest_path = ROOT / "packaging" / "msix" / "AppxManifest.xml"
         self.assertTrue(manifest_path.exists())

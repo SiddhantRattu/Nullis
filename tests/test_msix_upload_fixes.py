@@ -248,11 +248,13 @@ class MsixUploadFixesTests(unittest.TestCase):
                 json.dumps({"index_dir": "index", "logs_dir": "logs"}),
                 encoding="utf-8",
             )
+            expected_root = (local_dir / "Nullis") if os.name == "nt" else (local_dir / "nullis")
             with patch.dict(
                 os.environ,
                 {
                     "NULLIS_PACKAGED": "1",
                     "LOCALAPPDATA": str(local_dir),
+                    "XDG_DATA_HOME": str(local_dir),
                     "RAG_INDEX_DIR": "index",
                     "RAG_LOGS_DIR": "logs",
                 },
@@ -260,8 +262,8 @@ class MsixUploadFixesTests(unittest.TestCase):
             ):
                 cfg = RagConfig.load(config_path=cfg_file)
                 self.assertTrue(cfg.index_dir.is_absolute())
-                self.assertEqual(cfg.index_dir, local_dir / "Nullis" / "index")
-                self.assertEqual(cfg.logs_dir, local_dir / "Nullis" / "logs")
+                self.assertEqual(cfg.index_dir, expected_root / "index")
+                self.assertEqual(cfg.logs_dir, expected_root / "logs")
 
         # Magnitude provider must also route Ollama OCR to OllamaProvider
         mag_prov = OpenAICompatibleProvider(
@@ -318,11 +320,14 @@ class MsixUploadFixesTests(unittest.TestCase):
         self.assertIn('"python_multipart"', spec_src)
         self.assertIn('"rag_agent.geo_reference"', spec_src)
 
-        from PyInstaller.utils.hooks import collect_submodules
-
-        layout_mods = collect_submodules("pymupdf.layout")
-        self.assertIn("pymupdf.layout", layout_mods)
-        self.assertIn("pymupdf.layout.DocumentLayoutAnalyzer", layout_mods)
+        try:
+            from PyInstaller.utils.hooks import collect_submodules
+        except ImportError:
+            collect_submodules = None
+        if collect_submodules is not None:
+            layout_mods = collect_submodules("pymupdf.layout")
+            self.assertIn("pymupdf.layout", layout_mods)
+            self.assertIn("pymupdf.layout.DocumentLayoutAnalyzer", layout_mods)
 
         main_src = (ROOT / "src" / "rag_agent" / "__main__.py").read_text(encoding="utf-8")
         self.assertIn("multiprocessing.freeze_support()", main_src)

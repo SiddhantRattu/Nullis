@@ -91,13 +91,23 @@ class Wave1Phase3Tests(unittest.TestCase):
             self.assertEqual(fit, "fits")
             self.assertIn("MoE", label)
 
-            with patch("rag_agent.server.hardware._query_nvidia_gpus", return_value=[]):
-                with patch(
-                    "rag_agent.server.hardware._query_non_nvidia_gpus_windows",
-                    return_value=[{"name": "AMD Radeon RX 7900 XT", "vendor": "amd", "vram_total_gb": 20.0, "vram_used_gb": 0.0, "vram_free_gb": 20.0, "is_discrete": True}],
-                ):
-                    hw_amd = inspect_hardware(env={})
-                    self.assertEqual(hw_amd["guidance"]["hardware_profile"]["tier_id"], "tier_24gb_gpu")
+            fake_amd = [
+                {
+                    "name": "AMD Radeon RX 7900 XT",
+                    "vendor": "amd",
+                    "vram_total_gb": 20.0,
+                    "vram_used_gb": 0.0,
+                    "vram_free_gb": 20.0,
+                    "is_discrete": True,
+                }
+            ]
+            with (
+                patch("rag_agent.server.hardware._query_nvidia_gpus", return_value=[]),
+                patch("rag_agent.server.hardware._query_non_nvidia_gpus_windows", return_value=fake_amd),
+                patch("rag_agent.server.hardware._query_non_nvidia_gpus_linux", return_value=fake_amd),
+            ):
+                hw_amd = inspect_hardware(env={})
+                self.assertEqual(hw_amd["guidance"]["hardware_profile"]["tier_id"], "tier_24gb_gpu")
 
     def test_mmproj_resolution_and_llama_server_cli_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
